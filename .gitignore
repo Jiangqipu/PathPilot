@@ -1,0 +1,18 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Node.js
+node_modules/
+package.json
+package-lock.json
+ecosystem.config.js
+
+# Logs
+logs/
+*.log
+pm2-*.log
+
+# Environment variables
+.env
