@@ -70,4 +70,4 @@ if __name__ == "__main__":
         loop.run_until_complete(main_task)
     except asyncio.CancelledError: pass
     finally:
-        print("✅ 程序已优雅地退出。")
+        print("✅ 程序已退出")
