@@ -10,21 +10,38 @@ from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 
 async def main_loop(app: LangGraphApp):
+    """[已升级] 实现了“混合模式”动态输入提示。"""
     while True:
         try:
-            user_query = await asyncio.to_thread(input, "🗣️  请输入您的问题: ")
+            # 动态生成输入提示，告知用户当前对话状态
+            if app.conversation_history:
+                prompt_text = "🗣️  [继续对话中] 请输入您的问题 (或 'new' 开启新对话): "
+            else:
+                prompt_text = "🗣️  请输入您的问题: "
+
+            user_query = await asyncio.to_thread(input, prompt_text)
             user_query = user_query.strip()
             
-            if user_query.lower() in ['quit', 'exit', '退出', 'q']: break
-            if not user_query: continue
+            if user_query.lower() in ['quit', 'exit', '退出', 'q']:
+                break
+            
+            # 清空历史记录的指令
+            if user_query.lower() in ['new', 'clear', '重置', '新对话']:
+                app.clear_history()
+                continue
+
+            if not user_query:
+                continue
             
             print(f"\n{'='*50}")
             result = await app.run(user_query)
             print(f"\n🎯 查询结果:\n  📝 问题: {result.get('query')}\n  🤖 LLM: {result.get('llm_provider')}\n  🔧 使用工具: {', '.join(result.get('tools_used', []))}\n  💬 回答:\n{result.get('response')}")
             print(f"{'='*50}\n")
             
-        except (KeyboardInterrupt, asyncio.CancelledError): break
-        except Exception as e: print(f"❌ 处理过程中出现错误: {e}")
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            break
+        except Exception as e:
+            print(f"❌ 处理过程中出现错误: {e}")
 
 async def main():
     print("=== LangGraph + 高德MCP + 12306MCP 智能助手 ===")
@@ -44,7 +61,8 @@ async def main():
         app = LangGraphApp(llm_manager, mcp_manager)
         
         selected_model = llm_manager.display_model_menu()
-        if not selected_model: return
+        if not selected_model:
+            return
         
         print(f"\n🚀 启动智能助手，使用模型: {llm_manager.get_current_model().display_name}")
         
@@ -52,7 +70,8 @@ async def main():
 
     finally:
         print("\n👋 再见！正在清理所有资源...")
-        if mcp_manager: await mcp_manager.disconnect_all()
+        if mcp_manager:
+            await mcp_manager.disconnect_all()
         await asyncio.sleep(0.5)
 
 if __name__ == "__main__":
@@ -64,10 +83,12 @@ if __name__ == "__main__":
         try:
             loop.add_signal_handler(signal.SIGINT, main_task.cancel)
             loop.add_signal_handler(signal.SIGTERM, main_task.cancel)
-        except NotImplementedError: pass
+        except NotImplementedError:
+            pass
 
     try:
         loop.run_until_complete(main_task)
-    except asyncio.CancelledError: pass
+    except asyncio.CancelledError:
+        pass
     finally:
         print("✅ 程序已退出")
