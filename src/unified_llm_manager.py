@@ -2,7 +2,7 @@ import os
 import sys
 import json
 from typing import Dict, Any, Optional, List
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from openai import AsyncOpenAI
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
 from langchain_core.messages.tool import ToolCall
@@ -14,6 +14,7 @@ from config.llm_config import LLMConfig
 @dataclass
 class ModelInfo:
     name: str; display_name: str; provider: str; model_id: str; available: bool = False
+    def dict(self): return asdict(self)
 
 class UnifiedLLMManager:
     def __init__(self):
@@ -23,7 +24,6 @@ class UnifiedLLMManager:
         self._initialize_models()
     
     def _initialize_models(self):
-        # *** 最终调整：移除 Qwen Plus ***
         model_configs = [
             ModelInfo("gpt-4o", "GPT-4o", "openai", "gpt-4o"),
             ModelInfo("gpt-4o-mini", "GPT-4o Mini", "openai", "gpt-4o-mini"),
@@ -36,94 +36,95 @@ class UnifiedLLMManager:
         self._initialize_clients()
     
     def _check_model_availability(self, model: ModelInfo) -> bool:
-        # *** 最终调整：移除 Qwen 的检查 ***
         return (model.provider == "openai" and bool(LLMConfig.OPENAI_API_KEY)) or \
                (model.provider == "deepseek" and bool(LLMConfig.DEEPSEEK_API_KEY))
 
     def _initialize_clients(self):
-        # *** 最终调整：移除 Qwen 的客户端初始化 ***
         if LLMConfig.OPENAI_API_KEY: self.clients['openai'] = AsyncOpenAI(api_key=LLMConfig.OPENAI_API_KEY, base_url=LLMConfig.OPENAI_BASE_URL)
         if LLMConfig.DEEPSEEK_API_KEY: self.clients['deepseek'] = AsyncOpenAI(api_key=LLMConfig.DEEPSEEK_API_KEY, base_url=LLMConfig.DEEPSEEK_BASE_URL)
 
     def get_current_model(self) -> Optional[ModelInfo]:
         return self.current_model
     
+    def set_model_by_name(self, name: str):
+        model = next((m for m in self.available_models if m.name == name), None)
+        if model:
+            self.current_model = model
+            print(f"✅ Model switched to: {model.display_name}")
+        else:
+            print(f"❌ Model '{name}' not found.")
+            
     def display_model_menu(self) -> Optional[str]:
         print("\n🤖 可用的AI模型:")
-        
         model_map = {i + 1: model for i, model in enumerate(self.available_models)}
-
-        # *** 最终调整：将 DeepSeek Chat 设置为新的默认推荐 ***
-        default_choice = 1 # Fallback default
+        default_choice = 1
         for i, model in model_map.items():
-             if model.name == "deepseek-chat": 
-                 default_choice = i
-                 break
-        
+             if model.name == "deepseek-chat": default_choice = i; break
         for i, model in model_map.items():
             default_mark = " (默认推荐)" if i == default_choice else ""
             print(f"  {i}. {model.display_name}{default_mark}")
-        
         while True:
             try:
                 choice_str = input(f"请选择模型 (1-{len(self.available_models)}, 默认:{default_choice}): ").strip() or str(default_choice)
                 choice_num = int(choice_str)
                 model = model_map.get(choice_num)
                 if model:
-                    self.current_model = model
-                    print(f"✅ 切换到模型: {model.display_name}")
-                    return model.name
-                else:
-                     print(f"❌ 无效选择，请输入 1 到 {len(self.available_models)} 之间的数字。")
-            except (ValueError, IndexError):
-                print("❌ 无效输入，请输入一个数字。")
+                    self.current_model = model; return model.name
+                else: print(f"❌ 无效选择，请输入 1 到 {len(self.available_models)} 之间的数字。")
+            except (ValueError, IndexError): print("❌ 无效输入，请输入一个数字。")
 
     def _format_messages_for_api(self, messages: List[BaseMessage]) -> List[Dict[str, Any]]:
+        """[已修复] 健壮地处理 tool_calls，无论其为对象还是字典。"""
         formatted = []
         for msg in messages:
             if isinstance(msg, HumanMessage): formatted.append({"role": "user", "content": msg.content})
             elif isinstance(msg, AIMessage):
                 content_dict = {"role": "assistant", "content": msg.content or None}
-                tool_calls_list = []
-                if hasattr(msg, 'tool_calls') and msg.tool_calls:
-                    for tc in msg.tool_calls:
+                
+                raw_tool_calls = getattr(msg, 'tool_calls', []) or getattr(msg, 'additional_kwargs', {}).get('tool_calls', [])
+                
+                if raw_tool_calls:
+                    tool_calls_list = []
+                    for tc in raw_tool_calls:
+                        # 核心修复点：智能判断 tc 类型
                         if isinstance(tc, dict):
-                            call_id, call_name, call_args = tc.get('id'), tc.get('name'), tc.get('args')
+                            # Handle dictionary case
+                            tool_id = tc.get('id')
+                            tool_name = tc.get('name')
+                            tool_args = tc.get('args', {})
                         else:
-                            call_id, call_name, call_args = tc.id, tc.name, tc.args
-                        tool_calls_list.append({"type": "function", "id": call_id, "function": {"name": call_name, "arguments": json.dumps(call_args)}})
-                if tool_calls_list:
+                            # Handle ToolCall object case
+                            tool_id = tc.id
+                            tool_name = tc.name
+                            tool_args = tc.args
+                        
+                        args_str = json.dumps(tool_args) if isinstance(tool_args, dict) else str(tool_args)
+                        tool_calls_list.append({"type": "function", "id": tool_id, "function": {"name": tool_name, "arguments": args_str}})
+                    
                     content_dict["tool_calls"] = tool_calls_list
-                # 只有在内容不为空或有工具调用的情况下才添加消息
+
                 if content_dict["content"] is not None or "tool_calls" in content_dict:
                     formatted.append(content_dict)
             elif isinstance(msg, ToolMessage):
-                formatted.append({"role": "tool", "content": msg.content, "tool_call_id": msg.tool_call_id, "name": msg.name})
+                formatted.append({"role": "tool", "content": msg.content, "tool_call_id": msg.tool_call_id})
         return formatted
     
     async def tool_router_completion(self, messages: List[BaseMessage], **kwargs) -> AIMessage:
         if not self.current_model: raise ValueError("未设置当前模型")
+        provider, client = self.current_model.provider, self.clients.get(self.current_model.provider)
+        if not client: raise ValueError(f"客户端 for {provider} 未初始化")
         
-        provider = self.current_model.provider
         formatted_messages = self._format_messages_for_api(messages)
-        
         try:
-            client = self.clients.get(provider)
-            if not client: raise ValueError(f"客户端 for {provider} 未初始化")
-
             response = await client.chat.completions.create(model=self.current_model.model_id, messages=formatted_messages, **kwargs)
             response_message = response.choices[0].message
             tool_calls = []
             if response_message.tool_calls:
                 for tc in response_message.tool_calls:
-                    # 确保 args 是一个字典
-                    args = tc.function.arguments
-                    try:
-                        parsed_args = json.loads(args)
-                    except json.JSONDecodeError:
-                        parsed_args = {"raw_string": args} # 备用处理
+                    try: parsed_args = json.loads(tc.function.arguments)
+                    except json.JSONDecodeError: parsed_args = {"raw_string": tc.function.arguments}
                     tool_calls.append(ToolCall(name=tc.function.name, args=parsed_args, id=tc.id))
-            return AIMessage(content=response_message.content or "", tool_calls=tool_calls, id=response.id)
+            return AIMessage(content=response_message.content or "", tool_calls=tool_calls)
         except Exception as e:
-            print(f"  -> ❌ {provider} API 在工具路由时失败: {e}")
+            print(f"❌ {provider} API error: {e}")
             return AIMessage(content=f"抱歉，调用 {provider} 模型时出错: {e}")

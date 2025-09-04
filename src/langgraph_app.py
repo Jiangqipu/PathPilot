@@ -2,56 +2,58 @@ import sys
 import os
 import json
 import hashlib
+import asyncio
 from collections import Counter
-from typing import List, Dict, Any, TypedDict, Annotated
+from typing import List, Dict, Any, TypedDict, Annotated, Optional
+
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 
-# ==============================================================================
-# 1. 状态增强 (State Augmentation)
-# [新增] 增加了 call_history 用于检测重复调用循环
-# ==============================================================================
+# 状态定义
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
     last_tool_signature: str | None
     consecutive_failures: int
-    message_count_at_last_router: int
-    # 新增字段，用于追踪最近的工具调用历史
     call_history: List[str]
 
 # ==============================================================================
-# LangGraphApp 类 - 核心升级
+# LangGraphApp 类 - 高效简洁最终版
 # ==============================================================================
 class LangGraphApp:
-    def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 3, repetition_window: int = 4):
+    def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
         self.llm_manager = llm_manager
         self.mcp_manager = mcp_manager
         self.max_consecutive_failures = max_consecutive_failures
-        # [新增] 配置重复调用的检测窗口大小
         self.repetition_window = repetition_window
         self.graph = self._build_graph()
         self.conversation_history: List[BaseMessage] = []
+        self.last_query: str = ""
 
     def clear_history(self):
         self.conversation_history = []
-        print("\n✨ 已清空对话历史，让我们开始一段全新的对话吧！\n")
+        
+    async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
+        if queue: await queue.put({"type": type, "data": data})
+        elif type == 'log': print(data)
 
     def _build_graph(self):
-        # 图的布线保持不变
         workflow = StateGraph(AgentState)
-        workflow.add_node("llm_router", self.llm_router_node)
-        workflow.add_node("tool_executor", self.tool_executor_node)
+        workflow.add_node("router", self.router_node)
+        workflow.add_node("executor", self.executor_node)
         workflow.add_node("stagnation_check", self.stagnation_check_node)
-        workflow.set_entry_point("llm_router")
-        workflow.add_conditional_edges("llm_router", self.should_continue, {"continue": "tool_executor", "end": END})
-        workflow.add_edge("tool_executor", "stagnation_check")
-        workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "llm_router", "stagnate": END})
+        
+        workflow.set_entry_point("router")
+        workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
+        workflow.add_edge("executor", "stagnation_check")
+        workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "router", "stagnate": END})
+        
         return workflow.compile()
 
     # --- 辅助函数 ---
@@ -62,10 +64,10 @@ class LangGraphApp:
         return [tc.dict() for tc in raw_tool_calls]
 
     def _create_tool_signature(self, tool_name: str, tool_args: Dict) -> str:
-        sorted_args_str = json.dumps(tool_args, sort_keys=True)
-        return f"{tool_name}|{sorted_args_str}"
+        sorted_args_str = json.dumps(tool_args, sort_keys=True); return f"{tool_name}|{sorted_args_str}"
 
     def _summarize_message_for_log(self, msg: BaseMessage) -> str:
+        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
         if isinstance(msg, HumanMessage): return f"  -> 👤 Human: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
         elif isinstance(msg, AIMessage):
             tool_calls = self._get_tool_calls_from_message(msg)
@@ -80,143 +82,162 @@ class LangGraphApp:
             return f"  -> 🛠️  Tool Return ({msg.name.replace('__', '.')[:30]}): {summary}"
         return "  -> ❔ Unknown Message"
 
-    # --- 图的决策函数 (Conditional Edges) ---
-    def should_continue(self, state: AgentState) -> str:
+    # --- 决策函数 ---
+    def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
         return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
-
-    def check_for_stagnation(self, state: AgentState) -> str:
-        """[已升级] 执行双重停滞检查：连续失败 + 重复调用。"""
-        # 检查1: 连续失败
-        failures = state.get('consecutive_failures', 0)
-        if failures >= self.max_consecutive_failures:
-            print(f"\n--- 🚦 [循环健康检查] ---")
-            print(f"  -> 决策: 停滞！连续失败达到 {failures} 次上限。流程将强制结束。")
-            return "stagnate"
-
-        # 检查2: 重复调用
-        history = state.get('call_history', [])
-        if len(history) > self.repetition_window:
-            recent_calls = history[-self.repetition_window:]
-            counts = Counter(recent_calls)
-            if any(c > 1 for c in counts.values()):
-                print(f"\n--- 🚦 [循环健康检查] ---")
-                print(f"  -> 决策: 停滞！在最近 {self.repetition_window} 次调用中检测到重复行为。流程将强制结束。")
-                return "stagnate"
         
-        # 仅在有失败时打印“未停滞”日志，保持整洁
-        if failures > 0:
-            print(f"\n--- 🚦 [循环健康检查] ---")
-            print(f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。")
-
+    def check_for_stagnation(self, state: AgentState, config: RunnableConfig) -> str:
+        failures = state.get('consecutive_failures', 0)
+        if failures >= self.max_consecutive_failures: return "stagnate"
+        history = state.get('call_history', [])
+        if len(history) >= self.repetition_window and any(c > 1 for c in Counter(history[-self.repetition_window:]).values()):
+            return "stagnate"
         return "continue"
 
-    # --- 逻辑节点 (Logic Nodes) ---
-    async def stagnation_check_node(self, state: AgentState) -> Dict[str, Any]:
-        """[已升级] 现在同时更新失败计数器和调用历史。"""
-        last_ai_message_idx = -1
-        for i in range(len(state['messages']) - 1, -1, -1):
-            if isinstance(state['messages'][i], AIMessage) and self._get_tool_calls_from_message(state['messages'][i]): last_ai_message_idx = i; break
-        if last_ai_message_idx == -1: return {}
+    # --- 逻辑节点 ---
+    async def router_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get("configurable", {}).get("update_queue")
+        await self._log_update('progress', '🧠 思考中...', queue)
+        log_lines = ["\n--- 🧠 [路由节点] ---"]
         
-        ai_message = state['messages'][last_ai_message_idx]
-        tool_messages = state['messages'][last_ai_message_idx + 1:]
+        # 核心修复点：移除 dict.fromkeys，直接遍历，并手动去重
+        relevant_messages = []
+        unique_msgs_for_log = []
+        if state['messages']:
+            relevant_messages.append(state['messages'][0]) 
+            if len(state['messages']) > 1: relevant_messages.append(state['messages'][1])
+            if len(state['messages']) > 3: relevant_messages.extend(state['messages'][-2:])
+        
+        log_lines.append(f"  -> 输入: (共 {len(state['messages'])} 条消息)")
+        for msg in relevant_messages:
+            if msg not in unique_msgs_for_log:
+                unique_msgs_for_log.append(msg)
+        
+        for msg in unique_msgs_for_log:
+            log_lines.append(self._summarize_message_for_log(msg))
+        
+        tools_for_llm = [{"type": "function", "function": {"name": f"{server}__{tool_name}", "description": info.get("description"), "parameters": info.get("schema")}} for server, tool_dict in self.mcp_manager.tools_cache.items() for tool_name, info in tool_dict.items()]
+        response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
+        
+        tool_calls = self._get_tool_calls_from_message(response)
+        if tool_calls:
+            tool_names = [tc.get('name', 'unknown_tool').replace("__", ".") for tc in tool_calls]
+            log_lines.append(f"  <- 决策: 调用工具 -> [{', '.join(tool_names)}]")
+            await self._log_update('progress', f"🛠️ 准备调用工具: {', '.join(tool_names)}", queue)
+        else:
+            log_lines.append("  <- 决策: 信息充足，生成最终回答")
+            await self._log_update('progress', '💬 正在生成最终回答...', queue)
+        
+        await self._log_update('log', '\n'.join(log_lines), queue)
+        return {"messages": [response]}
+
+    async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, List[ToolMessage]]:
+        queue = config.get("configurable", {}).get("update_queue")
+        log_lines = ["\n--- 🛠️  [执行节点] ---"]
+        last_message = state['messages'][-1]
+        tool_call_results = []
+        tool_calls = self._get_tool_calls_from_message(last_message)
+        for i, tool_call in enumerate(tool_calls):
+            tool_id, tool_name_full, tool_args = tool_call.get('id'), tool_call.get('name'), tool_call.get('args', {})
+            if not tool_name_full: continue
+            server_name, tool_name = tool_name_full.split("__")
+            progress_msg = f"调用工具 ({i+1}/{len(tool_calls)}): {server_name}.{tool_name}"
+            await self._log_update('progress', progress_msg, queue)
+            log_lines.append(f"  -> 正在调用: {server_name}.{tool_name}")
+            log_lines.append(f"     参数: {tool_args}")
+            result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+            result_content = json.dumps(result, ensure_ascii=False)
+            log_lines.append(f"  <- 工具返回: {result_content}")
+            tool_call_results.append(ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full))
+        await self._log_update('log', '\n'.join(log_lines), queue)
+        return {"messages": tool_call_results}
+
+    async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get("configurable", {}).get("update_queue")
+        
+        failures = state.get('consecutive_failures', 0)
+        log_lines = []
+        if failures >= self.max_consecutive_failures:
+            log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 停滞！连续失败达到 {failures} 次上限。流程将强制结束。"])
+        else:
+            history = state.get('call_history', [])
+            if len(history) >= self.repetition_window and any(c > 1 for c in Counter(history[-self.repetition_window:]).values()):
+                log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 停滞！在最近 {self.repetition_window} 次调用中检测到重复行为。流程将强制结束。"])
+            elif failures > 0:
+                log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。"])
+        if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
+        
+        last_ai_message_idx = next((i for i in range(len(state['messages']) - 1, -1, -1) if isinstance(state['messages'][i], AIMessage) and self._get_tool_calls_from_message(state['messages'][i])), -1)
+        if last_ai_message_idx == -1: return {}
+        ai_message, tool_messages = state['messages'][last_ai_message_idx], state['messages'][last_ai_message_idx + 1:]
         if not tool_messages or not all(isinstance(m, ToolMessage) for m in tool_messages): return {}
         
-        last_signature = state.get('last_tool_signature')
-        consecutive_failures = state.get('consecutive_failures', 0)
-        call_history = state.get('call_history', [])
-        
-        new_signatures = []
-        batch_had_failure = False
-        first_failure_signature = None
-        
+        last_signature, call_history = state.get('last_tool_signature'), state.get('call_history', [])
+        batch_had_success, first_failure_signature, new_signatures = False, None, []
         tool_calls_made = self._get_tool_calls_from_message(ai_message)
 
         for tool_msg in tool_messages:
             original_call = next((tc for tc in tool_calls_made if tc.get('id') == tool_msg.tool_call_id), None)
             if not original_call: continue
-
             current_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
             new_signatures.append(current_signature)
-
             try:
                 result = json.loads(tool_msg.content)
                 is_failure = result.get("success") is False or (isinstance(result.get("result"), str) and ("失败" in result.get("result") or "error" in result.get("result").lower()))
-                if is_failure:
-                    batch_had_failure = True
-                    if not first_failure_signature: first_failure_signature = current_signature
+                if not is_failure:
+                    batch_had_success = True
+                elif not first_failure_signature:
+                    first_failure_signature = current_signature
             except Exception:
-                batch_had_failure = True
-                if not first_failure_signature: first_failure_signature = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
-
+                if not first_failure_signature:
+                    first_failure_signature = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
+        
         updated_history = call_history + new_signatures
         
-        if not batch_had_failure:
-            print("  -> [进展探测] ✅ 所有调用成功，重置失败计数器。")
+        if batch_had_success:
+            await self._log_update('log', "  -> [进展探测] ✅ 批处理有成功，重置失败计数器。", queue)
             return {"last_tool_signature": None, "consecutive_failures": 0, "call_history": updated_history}
         else:
+            consecutive_failures = state.get('consecutive_failures', 0)
             if first_failure_signature and first_failure_signature == last_signature:
                 new_failures = consecutive_failures + 1
-                print(f"  -> [进展探测] ⚠️ 连续失败。签名: {first_failure_signature}, 次数: {new_failures}")
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 连续失败。次数: {new_failures}", queue)
                 return {"consecutive_failures": new_failures, "call_history": updated_history}
             else:
-                print(f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}, 次数: 1")
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}", queue)
                 return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
 
-    async def llm_router_node(self, state: AgentState) -> Dict[str, Any]:
-        print("\n--- 🧠 [路由节点] ---")
-        last_count = state.get('message_count_at_last_router', 0)
-        new_messages = state['messages'][last_count:]
-        print(f"  -> 输入: {len(new_messages)} 条新消息 (共 {len(state['messages'])} 条)")
-        for msg in new_messages: print(self._summarize_message_for_log(msg))
-        tools_for_llm = [{"type": "function", "function": {"name": f"{server}__{tool_name}", "description": info.get("description"), "parameters": info.get("schema")}} for server, tool_dict in self.mcp_manager.tools_cache.items() for tool_name, info in tool_dict.items()]
-        response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
-        tool_calls = self._get_tool_calls_from_message(response)
-        if tool_calls:
-            tool_names = [tc.get('name', 'unknown_tool').replace("__", ".") for tc in tool_calls]
-            print(f"  <- 决策: 调用工具 -> [{', '.join(tool_names)}]")
-        else: print("  <- 决策: 直接生成最终回答")
-        return {"messages": [response], "message_count_at_last_router": len(state['messages'])}
+    async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
+        if not self.conversation_history:
+            system_prompt = (
+                "你是一个顶级的智能助手，任务是精确完整地回答用户问题。"
+                "核心原则1：当一个用于获取特定信息的工具（如地理编码）失败时，你应该主动分析工具列表，并切换到一个功能相似但更宽泛的工具（如文本或关键词搜索）来达成同样的目标。"
+                "核心原则2：你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于那些功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
+            )
+            self.conversation_history.append(SystemMessage(content=system_prompt))
 
-    async def tool_executor_node(self, state: AgentState) -> Dict[str, List[ToolMessage]]:
-        print("\n--- 🛠️  [执行节点] ---")
-        last_message = state['messages'][-1]
-        tool_call_results = []
-        tool_calls = self._get_tool_calls_from_message(last_message)
-        for tool_call in tool_calls:
-            tool_id, tool_name_full, tool_args = tool_call.get('id'), tool_call.get('name'), tool_call.get('args', {})
-            if not tool_name_full: continue
-            server_name, tool_name = tool_name_full.split("__")
-            print(f"  -> 正在调用: {server_name}.{tool_name}")
-            print(f"     参数: {tool_args}")
-            result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
-            result_content = json.dumps(result, ensure_ascii=False)
-            print(f"  <- 工具返回: {result_content}")
-            tool_call_results.append(ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full))
-        return {"messages": tool_call_results}
-
-    async def run(self, user_query: str) -> Dict[str, Any]:
-        """[已升级] 初始化状态时，增加调用历史字段。"""
         self.conversation_history.append(HumanMessage(content=user_query))
+        
         graph_input_state: AgentState = {
-            "messages": self.conversation_history,
-            "last_tool_signature": None,
-            "consecutive_failures": 0,
-            "message_count_at_last_router": len(self.conversation_history) - 1,
-            "call_history": [] # 初始化调用历史
+            "messages": self.conversation_history, "last_tool_signature": None,
+            "consecutive_failures": 0, "call_history": []
         }
-        print(f"\n{'='*50}\n🚀 开始处理查询: {user_query}")
-        final_state = await self.graph.ainvoke(graph_input_state, {"recursion_limit": 50})
+        config = {"recursion_limit": 50}
+        if update_queue: config["configurable"] = {"update_queue": update_queue}
+        if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
+        
+        final_state = await self.graph.ainvoke(graph_input_state, config=config)
         self.conversation_history = final_state["messages"]
-        final_response_content = "处理已结束。"
         last_message = final_state["messages"][-1]
-        if final_state.get('consecutive_failures', 0) >= self.max_consecutive_failures:
-            signature = final_state.get('last_tool_signature', 'unknown_tool|{}')
-            tool_name = signature.split('|')[0].replace('__', '.')
-            final_response_content = (f"抱歉，由于工具 '{tool_name}' 连续失败，我无法继续处理您的请求。请稍后重试或调整您的问题。")
-        elif 'stagnate' in final_state.get('__end__', ''): # 检查是否因重复而退出
-             final_response_content = ("抱歉，我在处理您的请求时似乎陷入了循环，未能取得有效进展。为了避免无效尝试，我已停止。请尝试换一种方式提问。")
+        final_response_content = "处理已结束。"
+        
+        if final_state.get('__end__') == 'stagnate':
+             final_response_content = "抱歉，我在处理请求时遇到了障碍，已提前终止。请尝试换一种方式提问。"
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
-        tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
-        return {"query": user_query, "llm_provider": self.llm_manager.get_current_model().name, "tools_used": tools_used, "response": final_response_content}
+            
+        if update_queue:
+            await self._log_update('final_answer', final_response_content, update_queue)
+        else:
+            tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
+            return {"query": user_query, "llm_provider": self.llm_manager.get_current_model().name, "tools_used": tools_used, "response": final_response_content}
