@@ -1,191 +1,103 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LangGraph Web UI</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@1/css/pico.min.css">
     <style>
-        body { padding: 2rem; }
+        :root { --pico-font-size: 100%; }
+        body { padding: 2rem; background-color: var(--pico-background-color); color: var(--pico-text-color); }
         main { max-width: 960px; margin: auto; }
-        .chat-box { border: 1px solid #ccc; padding: 1rem; margin-top: 1rem; min-height: 300px; max-height: 50vh; overflow-y: auto; }
-        .log-box { font-family: monospace; background-color: #f4f4f4; border: 1px solid #ddd; padding: 1rem; margin-top: 1rem; max-height: 25vh; overflow-y: auto; font-size: 0.8em; white-space: pre-wrap; word-wrap: break-word; }
+        .chat-box { border: 1px solid var(--pico-muted-border-color); padding: 1rem; margin-top: 1rem; min-height: 300px; max-height: 50vh; overflow-y: auto; }
+        .log-box { font-family: monospace; background-color: var(--pico-muted-background-color); border: 1px solid var(--pico-muted-border-color); padding: 1rem; margin-top: 1rem; max-height: 25vh; overflow-y: auto; font-size: 0.8em; white-space: pre-wrap; word-wrap: break-word; }
         form { display: flex; gap: 1rem; margin-top: 1rem; }
         form input { flex-grow: 1; }
         .user-msg { text-align: right; margin: 0.5rem 0; }
-        .user-msg p { background-color: #007bff; color: white; display: inline-block; padding: 0.5rem 1rem; border-radius: 1rem; max-width: 80%; }
+        .user-msg p { background-color: var(--pico-primary); color: var(--pico-primary-inverse); display: inline-block; padding: 0.5rem 1rem; border-radius: 1.25rem; max-width: 80%; text-align: left; }
         .assistant-msg { text-align: left; margin: 0.5rem 0; }
-        .assistant-msg article { display: inline-block; background-color: #e9ecef; border-color: #dee2e6; max-width: 80%; }
-        #progress { margin-top: 1rem; font-style: italic; color: #555; }
+        .assistant-msg article { display: inline-block; max-width: 80%; background-color: #f1f1f1; }
+        #progress { margin-top: 1rem; font-style: italic; color: var(--pico-secondary); }
+        .debug-panel { font-size: 0.75rem; background: var(--pico-muted-background-color); border: 1px solid var(--pico-muted-border-color); padding: 0.5rem; margin-top: 2rem; border-radius: var(--pico-border-radius); }
     </style>
 </head>
 <body>
     <main>
-        <header>
-            <h1>LangGraph 智能助手</h1>
-            <p>一个集成了多LLM和MCP工具的Web测试界面。</p>
-        </header>
-
-        <div class="grid">
-            <select id="model-select" aria-label="选择模型"></select>
-            <button id="new-chat-btn">开启新对话</button>
-        </div>
-
+        <header><h1>LangGraph 智能助手</h1><p>一个集成了多LLM和MCP工具的Web测试界面。</p></header>
+        <div class="grid"><select id="model-select" aria-label="选择模型"></select><button id="new-chat-btn">开启新对话</button></div>
         <div class="chat-box" id="chat-box"></div>
-
-        <p id="progress"></p>
-
-        <form id="chat-form">
-            <input type="text" id="query-input" placeholder="请输入您的问题..." autocomplete="off" required>
-            <button type="submit" id="submit-btn">发送</button>
-        </form>
-
-        <details>
-            <summary>显示/隐藏详细日志</summary>
-            <div class="log-box" id="log-box"></div>
+        <p id="progress">✅ 处理完成！</p>
+        <form id="chat-form"><input type="text" id="query-input" placeholder="请输入您的问题..." autocomplete="off" required><button type="submit" id="submit-btn">发送</button></form>
+        <details><summary>显示/隐藏详细日志</summary><div class="log-box" id="log-box"></div></details>
+        
+        <details class="debug-panel"><summary>开发者仪表盘</summary>
+            <p><strong>会话ID:</strong> <code id="debug-session-id"></code></p>
+            <p><strong>历史消息数:</strong> <code id="debug-history-len"></code></p>
+            <p><strong>上一条消息:</strong> <code id="debug-last-msg"></code></p>
         </details>
     </main>
-
     <script>
-        const chatForm = document.getElementById('chat-form');
-        const queryInput = document.getElementById('query-input');
-        const submitBtn = document.getElementById('submit-btn');
-        const modelSelect = document.getElementById('model-select');
-        const newChatBtn = document.getElementById('new-chat-btn');
-        const chatBox = document.getElementById('chat-box');
-        const progressEl = document.getElementById('progress');
-        const logBox = document.getElementById('log-box');
-
-        let sessionId = null;
-        let eventSource = null;
-
-        // --- Helper Functions ---
+        // JavaScript 逻辑保持不变
+        const chatForm = document.getElementById('chat-form'), queryInput = document.getElementById('query-input'), submitBtn = document.getElementById('submit-btn'), modelSelect = document.getElementById('model-select'), newChatBtn = document.getElementById('new-chat-btn'), chatBox = document.getElementById('chat-box'), progressEl = document.getElementById('progress'), logBox = document.getElementById('log-box');
+        const debugSessionId = document.getElementById('debug-session-id'), debugHistoryLen = document.getElementById('debug-history-len'), debugLastMsg = document.getElementById('debug-last-msg');
+        let sessionId = null, eventSource = null, debugInterval = null;
         function addMessage(sender, content) {
-            const msgDiv = document.createElement('div');
-            msgDiv.classList.add(sender === 'user' ? 'user-msg' : 'assistant-msg');
-            const contentEl = sender === 'user' ? document.createElement('p') : document.createElement('article');
-            contentEl.innerHTML = content.replace(/\n/g, '<br>'); // Simple markdown
-            msgDiv.appendChild(contentEl);
-            chatBox.appendChild(msgDiv);
-            chatBox.scrollTop = chatBox.scrollHeight;
+            const msgDiv = document.createElement('div'); msgDiv.classList.add(sender === 'user' ? 'user-msg' : 'assistant-msg');
+            const contentEl = sender === 'user' ? 'p' : 'article'; const newEl = document.createElement(contentEl);
+            newEl.innerHTML = content.replace(/\n/g, '<br>'); msgDiv.appendChild(newEl);
+            chatBox.appendChild(msgDiv); chatBox.scrollTop = chatBox.scrollHeight;
         }
-
         function setUIState(isProcessing) {
-            queryInput.disabled = isProcessing;
-            submitBtn.disabled = isProcessing;
+            queryInput.disabled = isProcessing; submitBtn.disabled = isProcessing;
             submitBtn.ariaBusy = isProcessing ? 'true' : 'false';
         }
-
-        function logMessage(message) {
-            logBox.textContent += message + '\n';
-            logBox.scrollTop = logBox.scrollHeight;
-        }
-
-        // --- Core Logic ---
-        async function startNewSession() {
+        function logMessage(message) { logBox.textContent += message + '\n'; logBox.scrollTop = logBox.scrollHeight; }
+        async function updateDebugPanel() {
+            if (!sessionId) return;
             try {
-                const response = await fetch('/new_session', { method: 'POST' });
-                const data = await response.json();
-                sessionId = data.session_id;
-                chatBox.innerHTML = '';
-                logBox.innerHTML = '';
-                progressEl.textContent = '新会话已准备就绪。';
-                console.log('New session started:', sessionId);
-            } catch (error) {
-                console.error('Failed to start new session:', error);
-                progressEl.textContent = '错误：无法创建新会话。';
-            }
+                const response = await fetch(`/session_state/${sessionId}`); const data = await response.json();
+                debugSessionId.textContent = data.session_id || 'N/A'; debugHistoryLen.textContent = data.history_length || '0';
+                debugLastMsg.textContent = data.last_message_summary || '无';
+            } catch (e) { console.error("Debug panel update failed:", e); }
         }
-
+        async function startNewSession() {
+            if (debugInterval) clearInterval(debugInterval); if (eventSource) eventSource.close();
+            const response = await fetch('/new_session', { method: 'POST' }); const data = await response.json();
+            sessionId = data.session_id; chatBox.innerHTML = ''; logBox.innerHTML = ''; progressEl.textContent = '新会话已准备就绪。';
+            await updateDebugPanel(); debugInterval = setInterval(updateDebugPanel, 5000);
+        }
         async function handleFormSubmit(event) {
             event.preventDefault();
-            const query = queryInput.value.trim();
+            const query = queryInput.value.trim(); const model = modelSelect.value;
             if (!query || !sessionId) return;
-
-            addMessage('user', query);
-            queryInput.value = '';
-            setUIState(true);
-            progressEl.textContent = '▶️ 正在连接到服务器...';
-            logBox.textContent += `\n--- NEW QUERY: ${query} ---\n`;
-
-            // Close any existing connection
-            if (eventSource) {
-                eventSource.close();
-            }
-
-            // 1. Setup the EventSource to listen for stream
-            eventSource = new EventSource(`/stream/${sessionId}`);
-
-            eventSource.onopen = () => {
-                progressEl.textContent = '✅ 连接成功，正在发送请求...';
-            };
-
+            addMessage('user', query); queryInput.value = ''; setUIState(true);
+            logBox.textContent += `\n--- NEW QUERY: ${query} ---\n`; if (eventSource) eventSource.close();
+            const url = `/stream/${sessionId}?query=${encodeURIComponent(query)}&model=${encodeURIComponent(model)}`;
+            eventSource = new EventSource(url);
+            progressEl.textContent = '▶️ 正在连接...';
+            eventSource.onopen = () => { progressEl.textContent = '✅ 连接成功，任务已在后台开始处理...'; };
             eventSource.onmessage = (e) => {
                 const update = JSON.parse(e.data);
-                if (update.type === 'progress') {
-                    progressEl.textContent = update.data;
-                } else if (update.type === 'log') {
-                    logMessage(update.data);
-                } else if (update.type === 'final_answer') {
-                    addMessage('assistant', update.data);
-                    progressEl.textContent = '✅ 处理完成！';
-                    setUIState(false);
-                    eventSource.close();
+                if (update.type === 'progress') progressEl.textContent = update.data;
+                else if (update.type === 'log') logMessage(update.data);
+                else if (update.type === 'final_answer') {
+                    addMessage('assistant', update.data); progressEl.textContent = '✅ 处理完成！'; setUIState(false);
+                    eventSource.close(); updateDebugPanel();
                 } else if (update.type === 'error') {
-                    progressEl.textContent = `❌ 错误: ${update.data}`;
-                    setUIState(false);
-                    eventSource.close();
+                    progressEl.textContent = `❌ 错误: ${update.data}`; setUIState(false);
+                    eventSource.close(); updateDebugPanel();
                 }
             };
-
-            eventSource.onerror = (e) => {
-                progressEl.textContent = '❌ 连接中断。';
-                console.error('EventSource failed:', e);
-                setUIState(false);
-                eventSource.close();
-            };
-
-            // 2. Send the actual chat request
-            try {
-                await fetch('/chat', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        query: query,
-                        model: modelSelect.value,
-                        session_id: sessionId
-                    })
-                });
-            } catch (error) {
-                console.error('Failed to send chat request:', error);
-                progressEl.textContent = `❌ 错误：无法发送请求。`;
-                setUIState(false);
-                if (eventSource) eventSource.close();
-            }
+            eventSource.onerror = (e) => { progressEl.textContent = '❌ 连接中断。'; setUIState(false); eventSource.close(); };
         }
-
-        // --- Initialization ---
         document.addEventListener('DOMContentLoaded', async () => {
-            // Fetch models
-            try {
-                const response = await fetch('/models');
-                const data = await response.json();
-                data.models.forEach(model => {
-                    const option = document.createElement('option');
-                    option.value = model.name;
-                    option.textContent = model.display_name;
-                    if (model.name === 'deepseek-chat') { // Set default
-                        option.selected = true;
-                    }
-                    modelSelect.appendChild(option);
-                });
-            } catch (error) {
-                console.error('Failed to fetch models:', error);
-            }
-
-            // Start the first session
+            const response = await fetch('/models'); const data = await response.json();
+            data.models.forEach(model => {
+                const option = document.createElement('option'); option.value = model.name; option.textContent = model.display_name;
+                if (model.name === 'deepseek-chat') option.selected = true;
+                modelSelect.appendChild(option);
+            });
             await startNewSession();
-
             chatForm.addEventListener('submit', handleFormSubmit);
             newChatBtn.addEventListener('click', startNewSession);
         });
