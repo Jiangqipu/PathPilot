@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import hashlib
+from collections import Counter
 from typing import List, Dict, Any, TypedDict, Annotated
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
@@ -12,21 +13,28 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 
-# 状态定义保持不变
+# ==============================================================================
+# 1. 状态增强 (State Augmentation)
+# [新增] 增加了 call_history 用于检测重复调用循环
+# ==============================================================================
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
     last_tool_signature: str | None
     consecutive_failures: int
     message_count_at_last_router: int
+    # 新增字段，用于追踪最近的工具调用历史
+    call_history: List[str]
 
 # ==============================================================================
-# LangGraphApp 类 - 输出优化
+# LangGraphApp 类 - 核心升级
 # ==============================================================================
 class LangGraphApp:
-    def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 3):
+    def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 3, repetition_window: int = 4):
         self.llm_manager = llm_manager
         self.mcp_manager = mcp_manager
         self.max_consecutive_failures = max_consecutive_failures
+        # [新增] 配置重复调用的检测窗口大小
+        self.repetition_window = repetition_window
         self.graph = self._build_graph()
         self.conversation_history: List[BaseMessage] = []
 
@@ -74,60 +82,88 @@ class LangGraphApp:
 
     # --- 图的决策函数 (Conditional Edges) ---
     def should_continue(self, state: AgentState) -> str:
-        """[已优化] 移除冗余日志，成为一个安静的决策者。"""
-        if self._get_tool_calls_from_message(state['messages'][-1]):
-            return "continue"
-        else:
-            return "end"
+        return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
 
     def check_for_stagnation(self, state: AgentState) -> str:
-        """[已优化] 只在出现连续失败时才打印健康检查日志。"""
+        """[已升级] 执行双重停滞检查：连续失败 + 重复调用。"""
+        # 检查1: 连续失败
         failures = state.get('consecutive_failures', 0)
+        if failures >= self.max_consecutive_failures:
+            print(f"\n--- 🚦 [循环健康检查] ---")
+            print(f"  -> 决策: 停滞！连续失败达到 {failures} 次上限。流程将强制结束。")
+            return "stagnate"
+
+        # 检查2: 重复调用
+        history = state.get('call_history', [])
+        if len(history) > self.repetition_window:
+            recent_calls = history[-self.repetition_window:]
+            counts = Counter(recent_calls)
+            if any(c > 1 for c in counts.values()):
+                print(f"\n--- 🚦 [循环健康检查] ---")
+                print(f"  -> 决策: 停滞！在最近 {self.repetition_window} 次调用中检测到重复行为。流程将强制结束。")
+                return "stagnate"
+        
+        # 仅在有失败时打印“未停滞”日志，保持整洁
         if failures > 0:
             print(f"\n--- 🚦 [循环健康检查] ---")
-            if failures >= self.max_consecutive_failures:
-                print(f"  -> 决策: 停滞！连续失败达到 {failures} 次上限。流程将强制结束。")
-                return "stagnate"
-            else:
-                print(f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。")
+            print(f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。")
+
         return "continue"
 
     # --- 逻辑节点 (Logic Nodes) ---
     async def stagnation_check_node(self, state: AgentState) -> Dict[str, Any]:
-        """[已优化] 使用图标来表示停滞检测结果。"""
+        """[已升级] 现在同时更新失败计数器和调用历史。"""
         last_ai_message_idx = -1
         for i in range(len(state['messages']) - 1, -1, -1):
             if isinstance(state['messages'][i], AIMessage) and self._get_tool_calls_from_message(state['messages'][i]): last_ai_message_idx = i; break
         if last_ai_message_idx == -1: return {}
-        ai_message, tool_messages = state['messages'][last_ai_message_idx], state['messages'][last_ai_message_idx + 1:]
+        
+        ai_message = state['messages'][last_ai_message_idx]
+        tool_messages = state['messages'][last_ai_message_idx + 1:]
         if not tool_messages or not all(isinstance(m, ToolMessage) for m in tool_messages): return {}
-        last_signature, consecutive_failures = state.get('last_tool_signature'), state.get('consecutive_failures', 0)
-        batch_had_success, first_failure_signature = False, None
+        
+        last_signature = state.get('last_tool_signature')
+        consecutive_failures = state.get('consecutive_failures', 0)
+        call_history = state.get('call_history', [])
+        
+        new_signatures = []
+        batch_had_failure = False
+        first_failure_signature = None
+        
+        tool_calls_made = self._get_tool_calls_from_message(ai_message)
+
         for tool_msg in tool_messages:
+            original_call = next((tc for tc in tool_calls_made if tc.get('id') == tool_msg.tool_call_id), None)
+            if not original_call: continue
+
+            current_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
+            new_signatures.append(current_signature)
+
             try:
                 result = json.loads(tool_msg.content)
                 is_failure = result.get("success") is False or (isinstance(result.get("result"), str) and ("失败" in result.get("result") or "error" in result.get("result").lower()))
-                if not is_failure: batch_had_success = True; break
-                elif not first_failure_signature:
-                    tool_calls = self._get_tool_calls_from_message(ai_message)
-                    original_call = next((tc for tc in tool_calls if tc.get('id') == tool_msg.tool_call_id), None)
-                    if original_call: first_failure_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
+                if is_failure:
+                    batch_had_failure = True
+                    if not first_failure_signature: first_failure_signature = current_signature
             except Exception:
+                batch_had_failure = True
                 if not first_failure_signature: first_failure_signature = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
-        if batch_had_success:
-            print("  -> [停滞检测] ✅ 成功，重置失败计数器。")
-            return {"last_tool_signature": None, "consecutive_failures": 0}
+
+        updated_history = call_history + new_signatures
+        
+        if not batch_had_failure:
+            print("  -> [进展探测] ✅ 所有调用成功，重置失败计数器。")
+            return {"last_tool_signature": None, "consecutive_failures": 0, "call_history": updated_history}
         else:
             if first_failure_signature and first_failure_signature == last_signature:
                 new_failures = consecutive_failures + 1
-                print(f"  -> [停滞检测] ⚠️ 连续失败。签名: {first_failure_signature}, 次数: {new_failures}")
-                return {"consecutive_failures": new_failures}
+                print(f"  -> [进展探测] ⚠️ 连续失败。签名: {first_failure_signature}, 次数: {new_failures}")
+                return {"consecutive_failures": new_failures, "call_history": updated_history}
             else:
-                print(f"  -> [停滞检测] ⚠️ 新的失败。签名: {first_failure_signature}, 次数: 1")
-                return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1}
+                print(f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}, 次数: 1")
+                return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
 
     async def llm_router_node(self, state: AgentState) -> Dict[str, Any]:
-        """[已优化] 节点图标更新，并将决策日志合并于此。"""
         print("\n--- 🧠 [路由节点] ---")
         last_count = state.get('message_count_at_last_router', 0)
         new_messages = state['messages'][last_count:]
@@ -143,7 +179,6 @@ class LangGraphApp:
         return {"messages": [response], "message_count_at_last_router": len(state['messages'])}
 
     async def tool_executor_node(self, state: AgentState) -> Dict[str, List[ToolMessage]]:
-        # 节点图标保持不变
         print("\n--- 🛠️  [执行节点] ---")
         last_message = state['messages'][-1]
         tool_call_results = []
@@ -161,9 +196,15 @@ class LangGraphApp:
         return {"messages": tool_call_results}
 
     async def run(self, user_query: str) -> Dict[str, Any]:
-        # 该方法逻辑保持不变
+        """[已升级] 初始化状态时，增加调用历史字段。"""
         self.conversation_history.append(HumanMessage(content=user_query))
-        graph_input_state: AgentState = {"messages": self.conversation_history, "last_tool_signature": None, "consecutive_failures": 0, "message_count_at_last_router": len(self.conversation_history) - 1}
+        graph_input_state: AgentState = {
+            "messages": self.conversation_history,
+            "last_tool_signature": None,
+            "consecutive_failures": 0,
+            "message_count_at_last_router": len(self.conversation_history) - 1,
+            "call_history": [] # 初始化调用历史
+        }
         print(f"\n{'='*50}\n🚀 开始处理查询: {user_query}")
         final_state = await self.graph.ainvoke(graph_input_state, {"recursion_limit": 50})
         self.conversation_history = final_state["messages"]
@@ -172,7 +213,9 @@ class LangGraphApp:
         if final_state.get('consecutive_failures', 0) >= self.max_consecutive_failures:
             signature = final_state.get('last_tool_signature', 'unknown_tool|{}')
             tool_name = signature.split('|')[0].replace('__', '.')
-            final_response_content = (f"抱歉，我在处理您的请求时遇到了一个无法解决的障碍。\n具体来说，我在反复尝试使用工具 '{tool_name}' 时持续遇到失败。\n这可能是一个暂时的网络问题或输入地址无法识别。请您稍后重试或尝试换一种问法。")
+            final_response_content = (f"抱歉，由于工具 '{tool_name}' 连续失败，我无法继续处理您的请求。请稍后重试或调整您的问题。")
+        elif 'stagnate' in final_state.get('__end__', ''): # 检查是否因重复而退出
+             final_response_content = ("抱歉，我在处理您的请求时似乎陷入了循环，未能取得有效进展。为了避免无效尝试，我已停止。请尝试换一种方式提问。")
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
         tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
