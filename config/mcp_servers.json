@@ -1,0 +1,16 @@
+[
+  {
+    "name": "amap",
+    "url_env_var": "AMAP_MCP_URL",
+    "default_url": "https://mcp.amap.com/mcp",
+    "description": "高德地图 MCP 云端服务",
+    "api_key_env_var": "AMAP_API_KEY"
+  },
+  {
+    "name": "12306",
+    "url_env_var": "TICKET_MCP_URL",
+    "default_url": "http://localhost:3001/mcp",
+    "description": "12306 MCP 本地服务",
+    "api_key_env_var": null
+  }
+]
