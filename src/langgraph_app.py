@@ -1,3 +1,4 @@
+# ... (所有 import 和类定义保持不变，直到 LangGraphApp 类的 run 方法) ...
 import sys
 import os
 import json
@@ -177,7 +178,7 @@ class LangGraphApp:
             new_signatures.append(current_signature)
             try:
                 result = json.loads(tool_msg.content)
-                is_failure = result.get("success") is False or (isinstance(result.get("result"), str) and ("失败" in result.get("result") or "error" in result.get("result").lower()))
+                is_failure = result.get("success") is False
                 if not is_failure: batch_had_success = True
                 elif not first_failure_signature: first_failure_signature = current_signature
             except Exception:
@@ -200,15 +201,24 @@ class LangGraphApp:
         if not self.conversation_history:
             # --- 核心修改点: 全面重构 system_prompt ---
             system_prompt = (
-                "你是一个追求极致效率的顶级智能助手。"
+                "你是一个追求极致效率和高稳定性的顶级智能助手。"
+                
                 "**首要指令：效率最大化**。在每一步思考中，你都必须优先选择能够最快、最直接地解决用户问题的路径。因此，在决定调用任何工具之前，你必须遵循以下思考模式："
                 "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
                 "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
                 "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
-                "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**先查询A的坐标，等待返回后，再发起第二次调用查询B的坐标，因为这是低效的。"
-                "\n**其他重要原则:**"
-                "1. **失败恢复**: 当一个用于获取特定信息的工具（如地理编码）失败时，你应该主动分析工具列表，并切换到一个功能相似但更宽泛的工具（如文本或关键词搜索）来达成同样的目标。"
-                "2. **任务导向**: 你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于那些功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
+                "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**串行调用。"
+                
+                "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
+                "你必须遵循以下恢复策略："
+                "- **IF `error_type` is `INVALID_PARAMETERS`**: "
+                "  仔细阅读 `error_details` 和 `suggestion`，分析是哪个参数错了。结合用户原始问题和工具的 schema 描述，**修正参数** 后重试。例如，如果提示`city`不能为空，就从用户问题中找到城市信息并加上。"
+                "- **IF `error_type` is `RESOURCE_NOT_FOUND`**: "
+                "  这意味着当前工具无法找到用户指定的资源。**不要**用同一个工具重试。你应该切换到一个功能相关但**更宽泛**或**不同角度**的工具。例如，当 `get-station-code-of-citys` 找不到 '曲阜' 时，你应该切换到 `get-station-code-by-names` 去直接查 '曲阜' 这个站名。"
+                "- **IF `error_type` is `API_FAILURE` or `NETWORK_ERROR`**: "
+                "  这通常是外部服务暂时不可用。**不要**立即重试同一个工具。如果工具列表里有功能类似的替代品，请尝试替代品。如果没有，请向用户报告该服务暂时无法使用，并询问是否需要其他帮助。"
+                
+                "**基本原则：任务导向**。你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
             )
             self.conversation_history.append(SystemMessage(content=system_prompt))
         self.conversation_history.append(HumanMessage(content=user_query))
@@ -229,4 +239,3 @@ class LangGraphApp:
         else:
             tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
             return {"query": user_query, "llm_provider": self.llm_manager.get_current_model().name, "tools_used": tools_used, "response": final_response_content}
-
