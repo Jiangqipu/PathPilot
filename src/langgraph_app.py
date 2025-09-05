@@ -1,4 +1,3 @@
-# ... (所有 import 和类定义保持不变，直到 LangGraphApp 类的 run 方法) ...
 import sys
 import os
 import json
@@ -33,7 +32,7 @@ class LangGraphApp:
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
 
-    # ... (前面的所有辅助函数和节点逻辑都保持不变) ...
+    # ... (前面的辅助函数和 router_node, executor_node 保持不变) ...
     def clear_history(self):
         self.conversation_history = []
         
@@ -151,8 +150,10 @@ class LangGraphApp:
         await self._log_update('log', '\n'.join(log_lines), queue)
         return {"messages": tool_messages}
 
-    async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-        queue = config.get("configurable", {}).get("update_queue")
+    # --- 核心修改点: stagnation_check_node 被重构 ---
+
+    async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
+        """专门负责记录停滞状态的日志。"""
         failures = state.get('consecutive_failures', 0)
         log_lines = []
         if failures >= self.max_consecutive_failures:
@@ -164,31 +165,57 @@ class LangGraphApp:
             elif failures > 0:
                 log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。"])
         if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
-        last_ai_message_idx = next((i for i in range(len(state['messages']) - 1, -1, -1) if isinstance(state['messages'][i], AIMessage) and self._get_tool_calls_from_message(state['messages'][i])), -1)
-        if last_ai_message_idx == -1: return {}
-        ai_message, tool_messages = state['messages'][last_ai_message_idx], state['messages'][last_ai_message_idx + 1:]
-        if not tool_messages or not all(isinstance(m, ToolMessage) for m in tool_messages): return {}
-        last_signature, call_history = state.get('last_tool_signature'), state.get('call_history', [])
-        batch_had_success, first_failure_signature, new_signatures = False, None, []
+
+    def _find_last_tool_cycle(self, state: AgentState) -> tuple[Optional[AIMessage], List[ToolMessage]]:
+        """从状态中找到最后一个工具调用周期（AI请求 + 工具返回）。"""
+        messages = state['messages']
+        last_ai_message_idx = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage) and self._get_tool_calls_from_message(messages[i])), -1)
+        if last_ai_message_idx == -1:
+            return None, []
+        
+        tool_messages = messages[last_ai_message_idx + 1:]
+        if not all(isinstance(m, ToolMessage) for m in tool_messages):
+            return None, []
+            
+        return messages[last_ai_message_idx], tool_messages
+
+    def _analyze_tool_results(self, ai_message: AIMessage, tool_messages: List[ToolMessage]) -> Dict[str, Any]:
+        """分析工具调用结果，判断成功/失败，并提取签名。"""
+        analysis = {'had_success': False, 'first_failure_signature': None, 'new_signatures': []}
         tool_calls_made = self._get_tool_calls_from_message(ai_message)
+
         for tool_msg in tool_messages:
             original_call = next((tc for tc in tool_calls_made if tc.get('id') == tool_msg.tool_call_id), None)
             if not original_call: continue
+
             current_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
-            new_signatures.append(current_signature)
+            analysis['new_signatures'].append(current_signature)
+
             try:
                 result = json.loads(tool_msg.content)
                 is_failure = result.get("success") is False
-                if not is_failure: batch_had_success = True
-                elif not first_failure_signature: first_failure_signature = current_signature
-            except Exception:
-                if not first_failure_signature: first_failure_signature = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
-        updated_history = call_history + new_signatures
-        if batch_had_success:
+                if not is_failure:
+                    analysis['had_success'] = True
+                elif not analysis['first_failure_signature']:
+                    analysis['first_failure_signature'] = current_signature
+            except (json.JSONDecodeError, TypeError):
+                # 如果返回的不是有效的JSON，也视为失败
+                if not analysis['first_failure_signature']:
+                    analysis['first_failure_signature'] = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
+        return analysis
+
+    async def _update_failure_state(self, state: AgentState, analysis: Dict[str, Any], queue: Optional[asyncio.Queue]) -> Dict[str, Any]:
+        """根据分析结果，计算并返回更新后的失败状态。"""
+        updated_history = state.get('call_history', []) + analysis['new_signatures']
+
+        if analysis['had_success']:
             await self._log_update('log', "  -> [进展探测] ✅ 成功", queue)
             return {"last_tool_signature": None, "consecutive_failures": 0, "call_history": updated_history}
         else:
             consecutive_failures = state.get('consecutive_failures', 0)
+            last_signature = state.get('last_tool_signature')
+            first_failure_signature = analysis['first_failure_signature']
+
             if first_failure_signature and first_failure_signature == last_signature:
                 new_failures = consecutive_failures + 1
                 await self._log_update('log', f"  -> [进展探测] ⚠️ 连续失败。次数: {new_failures}", queue)
@@ -197,18 +224,35 @@ class LangGraphApp:
                 await self._log_update('log', f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}", queue)
                 return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
 
+    async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        """
+        健康检查节点，通过组合多个辅助函数来判断流程是否停滞。
+        """
+        queue = config.get("configurable", {}).get("update_queue")
+
+        # 1. 记录日志
+        await self._log_stagnation_status(state, queue)
+        
+        # 2. 提取数据
+        ai_message, tool_messages = self._find_last_tool_cycle(state)
+        if not ai_message or not tool_messages:
+            return {} # 如果没有工具调用周期，则无需更新状态
+
+        # 3. 分析结果
+        analysis_results = self._analyze_tool_results(ai_message, tool_messages)
+
+        # 4. 更新状态
+        return await self._update_failure_state(state, analysis_results, queue)
+
     async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
         if not self.conversation_history:
-            # --- 核心修改点: 全面重构 system_prompt ---
             system_prompt = (
                 "你是一个追求极致效率和高稳定性的顶级智能助手。"
-                
                 "**首要指令：效率最大化**。在每一步思考中，你都必须优先选择能够最快、最直接地解决用户问题的路径。因此，在决定调用任何工具之前，你必须遵循以下思考模式："
                 "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
                 "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
                 "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
                 "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**串行调用。"
-                
                 "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
                 "你必须遵循以下恢复策略："
                 "- **IF `error_type` is `INVALID_PARAMETERS`**: "
@@ -217,7 +261,6 @@ class LangGraphApp:
                 "  这意味着当前工具无法找到用户指定的资源。**不要**用同一个工具重试。你应该切换到一个功能相关但**更宽泛**或**不同角度**的工具。例如，当 `get-station-code-of-citys` 找不到 '曲阜' 时，你应该切换到 `get-station-code-by-names` 去直接查 '曲阜' 这个站名。"
                 "- **IF `error_type` is `API_FAILURE` or `NETWORK_ERROR`**: "
                 "  这通常是外部服务暂时不可用。**不要**立即重试同一个工具。如果工具列表里有功能类似的替代品，请尝试替代品。如果没有，请向用户报告该服务暂时无法使用，并询问是否需要其他帮助。"
-                
                 "**基本原则：任务导向**。你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
             )
             self.conversation_history.append(SystemMessage(content=system_prompt))

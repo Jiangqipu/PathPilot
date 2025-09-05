@@ -41,7 +41,7 @@ async def get_models():
 @app.post("/new_session")
 async def new_session():
     session_id = str(uuid.uuid4())
-    session_apps[session_id] = LangGraphApp(llm_manager, mcp_manager)
+    session_apps[session_id] = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
     session_queues[session_id] = asyncio.Queue()
     print(f"✨ 新会话已创建: {session_id} (1小时后过期)")
     return {"session_id": session_id}

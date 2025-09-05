@@ -58,7 +58,7 @@ async def main():
             print("\n❌ 没有任何 MCP 服务连接成功，程序无法运行。")
             return
 
-        app = LangGraphApp(llm_manager, mcp_manager)
+        app = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
         
         selected_model = llm_manager.display_model_menu()
         if not selected_model:
