@@ -6,27 +6,32 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
+from cachetools import TTLCache # <-- 1. 导入 TTLCache
 
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 from src.langgraph_app import LangGraphApp
 from langchain_core.messages import BaseMessage
 
-# --- Application Setup ---
+# --- 应用设置 ---
 app = FastAPI()
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# --- Global Managers & State ---
-print("🔌 Initializing global managers...")
+# --- 全局管理器和状态 ---
+print("🔌 正在初始化全局管理器...")
 llm_manager = UnifiedLLMManager()
 mcp_manager = MultiMCPManager()
-session_apps: Dict[str, LangGraphApp] = {}
-session_queues: Dict[str, asyncio.Queue] = {}
 
-# --- API Endpoints ---
+# --- 核心修改点: 使用 TTLCache 替换全局字典 ---
+# 会话将在不活跃 1 小时 (3600 秒) 后自动被移除。
+# maxsize=1024 表示最多可以同时管理 1024 个会话。
+session_apps: TTLCache[str, LangGraphApp] = TTLCache(maxsize=1024, ttl=3600)
+session_queues: TTLCache[str, asyncio.Queue] = TTLCache(maxsize=1024, ttl=3600)
+
+# --- API 端点 ---
 @app.get("/", response_class=HTMLResponse)
 async def get_index():
-    with open("static/index.html") as f:
+    with open("static/index.html", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
 
 @app.get("/models")
@@ -38,12 +43,13 @@ async def new_session():
     session_id = str(uuid.uuid4())
     session_apps[session_id] = LangGraphApp(llm_manager, mcp_manager)
     session_queues[session_id] = asyncio.Queue()
-    print(f"✨ New session created: {session_id}")
+    print(f"✨ 新会话已创建: {session_id} (1小时后过期)")
     return {"session_id": session_id}
 
 @app.get("/session_state/{session_id}")
 async def get_session_state(session_id: str):
-    if session_id not in session_apps: return {"error": "Invalid session"}
+    if session_id not in session_apps: 
+        return {"error": "无效或已过期的会话"}
     app_instance = session_apps[session_id]
     history = app_instance.conversation_history
     last_message_summary = ""
@@ -54,22 +60,28 @@ async def get_session_state(session_id: str):
 
 @app.get("/stream/{session_id}")
 async def stream_chat(session_id: str, query: str, model: str, request: Request):
-    """此接口现在接收所有参数，并负责所有工作。"""
+    """此端点现在接收所有参数并处理所有工作。"""
     if session_id not in session_apps or session_id not in session_queues:
-        async def error_generator(): yield f"data: {json.dumps({'type': 'error', 'data': 'Invalid session ID'})}\n\n"
+        async def error_generator(): 
+            yield f"data: {json.dumps({'type': 'error', 'data': '无效或已过期的会话ID。请开启一个新会话。'})}\n\n"
         return StreamingResponse(error_generator(), media_type="text/event-stream")
 
+    # 访问缓存会刷新该会话的 TTL 计时器
     app_instance = session_apps[session_id]
     queue = session_queues[session_id]
     
     llm_manager.set_model_by_name(model)
-    print(f"🚀 Task started for session {session_id}: '{query}'")
+    print(f"🚀 会话 {session_id} 的任务已开始: '{query}'")
 
     async def run_langgraph_in_background():
         try:
-            await app_instance.run(query, queue)
+            # 我们现在直接将 update_queue 传递给 run 方法
+            await app_instance.run(query, update_queue=queue)
         except Exception as e:
-            await queue.put({"type": "error", "data": f"An error occurred: {str(e)}"})
+            error_message = f"发生错误: {str(e)}"
+            await queue.put({"type": "error", "data": error_message})
+            import traceback
+            traceback.print_exc() # 同时在服务器控制台打印完整的错误信息
         finally:
             await queue.put({"type": "end_of_stream"})
 
@@ -77,23 +89,34 @@ async def stream_chat(session_id: str, query: str, model: str, request: Request)
         task = asyncio.create_task(run_langgraph_in_background())
         while True:
             try:
-                update = await queue.get()
                 if await request.is_disconnected():
-                    print(f"Client for session {session_id} disconnected.")
-                    task.cancel(); break
-                if update.get("type") == "end_of_stream": break
+                    print(f"客户端已断开连接 (会话: {session_id})。")
+                    task.cancel()
+                    break
+                
+                update = await queue.get()
+                
+                if update.get("type") == "end_of_stream":
+                    break
+                
                 yield f"data: {json.dumps(update)}\n\n"
-            except asyncio.CancelledError: break
+                
+            except asyncio.CancelledError:
+                print(f"任务已取消 (会话: {session_id})。")
+                break
             
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 async def startup_event():
-    print("Connecting to MCP servers...")
+    print("正在连接到 MCP 服务器...")
     await mcp_manager.connect_all()
-    print("✅ MCP servers connected.")
+    if mcp_manager.connected_servers:
+        print("✅ MCP 服务器已连接。")
+    else:
+        print("❌ 警告：没有任何 MCP 服务器连接成功。工具调用功能将不可用。")
 
 app.add_event_handler("startup", startup_event)
 
 if __name__ == "__main__":
-    print("Navigate to http://127.0.0.1:8090 in your browser.")
+    print("请在浏览器中访问 http://127.0.0.1:8090")
     uvicorn.run("src.web_ui:app", host="0.0.0.0", port=8090, reload=True)
