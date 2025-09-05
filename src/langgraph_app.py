@@ -266,7 +266,7 @@ class LangGraphApp:
             self.conversation_history.append(SystemMessage(content=system_prompt))
         self.conversation_history.append(HumanMessage(content=user_query))
         graph_input_state: AgentState = {"messages": self.conversation_history, "last_tool_signature": None, "consecutive_failures": 0, "call_history": []}
-        config = {"recursion_limit": 50}
+        config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
         final_state = await self.graph.ainvoke(graph_input_state, config=config)
