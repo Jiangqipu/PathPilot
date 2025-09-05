@@ -32,7 +32,7 @@ class LangGraphApp:
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
 
-    # ... (clear_history, _log_update, _build_graph 等辅助函数保持不变) ...
+    # ... (前面的所有辅助函数和节点逻辑都保持不变) ...
     def clear_history(self):
         self.conversation_history = []
         
@@ -113,48 +113,33 @@ class LangGraphApp:
         await self._log_update('log', '\n'.join(log_lines), queue)
         return {"messages": [response]}
 
-    # --- 核心修改点: 重构 executor_node 以支持并行执行 ---
     async def _execute_single_tool(self, tool_call: Dict[str, Any]) -> tuple[Dict, ToolMessage]:
-        """一个辅助函数，用于执行单个工具调用并返回其日志和ToolMessage。"""
         tool_id = tool_call.get('id')
         tool_name_full = tool_call.get('name')
         tool_args = tool_call.get('args', {})
         log_entry = {"call": "无效调用", "args": tool_args, "result": ""}
-
         if not tool_name_full or '__' not in tool_name_full:
             error_msg = f"无效的工具调用格式: {tool_name_full}"
             result = {"success": False, "error": error_msg}
             log_entry["result"] = result
             return log_entry, ToolMessage(content=json.dumps(result), tool_call_id=tool_id, name=tool_name_full)
-
         server_name, tool_name = tool_name_full.split("__", 1)
         log_entry["call"] = f"{server_name}.{tool_name}"
-
         result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
         result_content = json.dumps(result, ensure_ascii=False)
-        
         log_entry["result"] = result_content
         return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
 
     async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, List[ToolMessage]]:
-        """并行执行所有工具调用。"""
         queue = config.get("configurable", {}).get("update_queue")
         last_message = state['messages'][-1]
         tool_calls = self._get_tool_calls_from_message(last_message)
-
-        if not tool_calls:
-            return {"messages": []}
-
-        # 向UI发送一条统一的进度消息
+        if not tool_calls: return {"messages": []}
         progress_msg = f"⏳ 正在并行调用 {len(tool_calls)} 个工具..."
         await self._log_update('progress', progress_msg, queue)
         if queue: await asyncio.sleep(0.1)
-
-        # 为每个工具调用创建并发任务
         tasks = [self._execute_single_tool(tc) for tc in tool_calls]
         results = await asyncio.gather(*tasks)
-
-        # 处理所有结果并生成日志
         log_lines = ["\n--- 🛠️  [并行执行节点] ---"]
         tool_messages = []
         for log_entry, tool_message in results:
@@ -162,11 +147,9 @@ class LangGraphApp:
             log_lines.append(f"     参数: {log_entry['args']}")
             log_lines.append(f"  <- 返回: {log_entry['result']}")
             tool_messages.append(tool_message)
-            
         await self._log_update('log', '\n'.join(log_lines), queue)
         return {"messages": tool_messages}
 
-    # ... (stagnation_check_node 和 run 方法保持不变) ...
     async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         queue = config.get("configurable", {}).get("update_queue")
         failures = state.get('consecutive_failures', 0)
@@ -215,10 +198,17 @@ class LangGraphApp:
 
     async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
         if not self.conversation_history:
+            # --- 核心修改点: 全面重构 system_prompt ---
             system_prompt = (
-                "你是一个顶级的智能助手，任务是精确完整地回答用户问题。"
-                "核心原则1：当一个用于获取特定信息的工具（如地理编码）失败时，你应该主动分析工具列表，并切换到一个功能相似但更宽泛的工具（如文本或关键词搜索）来达成同样的目标。"
-                "核心原则2：你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于那些功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
+                "你是一个追求极致效率的顶级智能助手。"
+                "**首要指令：效率最大化**。在每一步思考中，你都必须优先选择能够最快、最直接地解决用户问题的路径。因此，在决定调用任何工具之前，你必须遵循以下思考模式："
+                "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
+                "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
+                "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
+                "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**先查询A的坐标，等待返回后，再发起第二次调用查询B的坐标，因为这是低效的。"
+                "\n**其他重要原则:**"
+                "1. **失败恢复**: 当一个用于获取特定信息的工具（如地理编码）失败时，你应该主动分析工具列表，并切换到一个功能相似但更宽泛的工具（如文本或关键词搜索）来达成同样的目标。"
+                "2. **任务导向**: 你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于那些功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
             )
             self.conversation_history.append(SystemMessage(content=system_prompt))
         self.conversation_history.append(HumanMessage(content=user_query))
@@ -239,3 +229,4 @@ class LangGraphApp:
         else:
             tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
             return {"query": user_query, "llm_provider": self.llm_manager.get_current_model().name, "tools_used": tools_used, "response": final_response_content}
+
