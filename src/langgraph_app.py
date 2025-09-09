@@ -67,8 +67,8 @@ class LangGraphApp:
     def _create_tool_signature(self, tool_name: str, tool_args: Dict) -> str:
         sorted_args_str = json.dumps(tool_args, sort_keys=True); return f"{tool_name}|{sorted_args_str}"
 
-    def _summarize_message_for_log(self, msg: BaseMessage) -> str:
-        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
+    def _summarize_message_for_log(self, msg: BaseMessage, show_system: bool = True) -> str:
+        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: [已加载系统指令]" if show_system else ""
         if isinstance(msg, HumanMessage): return f"  -> 👤 Human: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
         elif isinstance(msg, AIMessage):
             tool_calls = self._get_tool_calls_from_message(msg)
@@ -126,7 +126,10 @@ class LangGraphApp:
         unique_msgs_for_log = []
         for msg in relevant_messages:
             if msg not in unique_msgs_for_log: unique_msgs_for_log.append(msg)
-        for msg in unique_msgs_for_log: log_lines.append(self._summarize_message_for_log(msg))
+        is_first_round = len(state["messages"]) <= 2
+        for msg in unique_msgs_for_log: 
+            summary = self._summarize_message_for_log(msg, show_system=is_first_round)
+            if summary: log_lines.append(summary)
         tools_for_llm = [{"type": "function", "function": {"name": f"{server}__{tool_name}", "description": info.get("description"), "parameters": info.get("schema")}} for server, tool_dict in self.mcp_manager.tools_cache.items() for tool_name, info in tool_dict.items()]
         response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
         tool_calls = self._get_tool_calls_from_message(response)
