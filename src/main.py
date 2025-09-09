@@ -10,7 +10,7 @@ from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 
 async def main_loop(app: LangGraphApp):
-    """[已升级] 实现了“混合模式”动态输入提示。"""
+    """[优化版] 修复了EOF错误处理，支持管道输入和交互模式。"""
     while True:
         try:
             # 动态生成输入提示，告知用户当前对话状态
@@ -39,6 +39,9 @@ async def main_loop(app: LangGraphApp):
             print(f"{'='*50}\n")
             
         except (KeyboardInterrupt, asyncio.CancelledError):
+            break
+        except EOFError:
+            print(f"\n⚠️  检测到输入流结束，程序退出。")
             break
         except Exception as e:
             print(f"❌ 处理过程中出现错误: {e}")

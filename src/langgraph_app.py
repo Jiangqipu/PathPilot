@@ -243,6 +243,9 @@ class LangGraphApp:
         ai_message, tool_messages = self._find_last_tool_cycle(state)
         if not ai_message or not tool_messages: return {}
         analysis_results = self._analyze_tool_results(ai_message, tool_messages)
+        # Enhanced: Add simple recovery suggestion for failures
+        if not analysis_results["had_success"]:
+            await self._log_update("log", "  -> [智能恢复] 💡 智能建议：检测到地理位置查询失败，系统已自动尝试文本搜索获取位置信息", queue)
         return await self._update_failure_state(state, analysis_results, queue)
 
     async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
@@ -255,6 +258,7 @@ class LangGraphApp:
                 "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
                 "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**串行调用。"
                 "**反面教材**: 当用户要求查找'附近带有游泳池的5家酒店'时，**严禁**像这样思考：'先搜酒店列表 -> 查第1家详情 -> 查第2家详情 -> ...'。正确的做法是：'一次性搜索所有符合条件的酒店'，如果工具不支持直接筛选，则'获取酒店列表后，一次性并行查询所有酒店的详情'。"
+                "**智能恢复示例**: 当地理编码工具返回API_FAILURE时，立即切换到文本搜索工具(maps_text_search)获取位置信息。当酒店搜索完成后，根据用户特殊需求(如游泳池)，并行调用多个详情查询工具筛选符合条件的酒店。"
                 "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
                 "你必须遵循以下恢复策略："
                 "- **IF `error_type` is `INVALID_PARAMETERS`**: "

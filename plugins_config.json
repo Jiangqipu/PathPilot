@@ -1,0 +1,13 @@
+{
+  "plugins": {
+    "memory": {
+      "enabled": false,
+      "vector_db_path": "./memory_db",
+      "collection_name": "conversation_memory"
+    },
+    "reflection": {
+      "enabled": false,
+      "reflection_threshold": 3
+    }
+  }
+}
