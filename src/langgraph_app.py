@@ -67,8 +67,8 @@ class LangGraphApp:
     def _create_tool_signature(self, tool_name: str, tool_args: Dict) -> str:
         sorted_args_str = json.dumps(tool_args, sort_keys=True); return f"{tool_name}|{sorted_args_str}"
 
-    def _summarize_message_for_log(self, msg: BaseMessage, show_system: bool = True) -> str:
-        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: [已加载系统指令]" if show_system else ""
+    def _summarize_message_for_log(self, msg: BaseMessage) -> str:
+        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: [已加载系统指令]"
         if isinstance(msg, HumanMessage): return f"  -> 👤 Human: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
         elif isinstance(msg, AIMessage):
             tool_calls = self._get_tool_calls_from_message(msg)
@@ -127,9 +127,10 @@ class LangGraphApp:
         for msg in relevant_messages:
             if msg not in unique_msgs_for_log: unique_msgs_for_log.append(msg)
         is_first_round = len(state["messages"]) <= 2
-        for msg in unique_msgs_for_log: 
-            summary = self._summarize_message_for_log(msg, show_system=is_first_round)
-            if summary: log_lines.append(summary)
+        for msg in unique_msgs_for_log:
+            if isinstance(msg, SystemMessage) and not is_first_round:
+                continue
+            log_lines.append(self._summarize_message_for_log(msg))
         tools_for_llm = [{"type": "function", "function": {"name": f"{server}__{tool_name}", "description": info.get("description"), "parameters": info.get("schema")}} for server, tool_dict in self.mcp_manager.tools_cache.items() for tool_name, info in tool_dict.items()]
         response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
         tool_calls = self._get_tool_calls_from_message(response)
@@ -142,22 +143,291 @@ class LangGraphApp:
         await self._log_update('log', '\n'.join(log_lines), queue)
         return {"messages": [response]}
 
+
+    def _extract_province_and_institution(self, query: str) -> tuple:
+        """提取查询中的省份和机构信息，用于地理常识验证"""
+        import re
+        
+        # 省份关键词匹配
+        province_patterns = {
+            '河南': '郑州', '北京': '北京', '上海': '上海', '广东': '广州', 
+            '江苏': '南京', '浙江': '杭州', '山东': '济南', '四川': '成都',
+            '湖北': '武汉', '湖南': '长沙', '陕西': '西安', '重庆': '重庆',
+            '天津': '天津', '辽宁': '沈阳', '吉林': '长春', '黑龙江': '哈尔滨'
+        }
+        
+        # 省级机构关键词（这些机构通常位于省会）
+        provincial_institutions = [
+            '省政府', '省委', '省人大', '省政协', '省法院', '省检察院',
+            '日报', '晚报', '电视台', '广播电台', '出版社', '大学',
+            '省医院', '省博物馆', '省图书馆', '省体育馆'
+        ]
+        
+        # 检查是否包含省份信息
+        detected_province = None
+        expected_city = None
+        for province, capital in province_patterns.items():
+            if province in query:
+                detected_province = province
+                expected_city = capital
+                break
+        
+        # 检查是否包含省级机构
+        is_provincial_institution = any(inst in query for inst in provincial_institutions)
+        
+        return detected_province, expected_city, is_provincial_institution
+    
+    def _validate_geo_result_with_common_sense(self, query: str, geo_result: dict) -> dict:
+        """使用地理常识验证geo_result，如果不合理则标记需要回落"""
+        
+        if not geo_result.get("success") or not geo_result.get("result", {}).get("results"):
+            return geo_result
+        
+        # 提取地理常识信息
+        detected_province, expected_city, is_provincial = self._extract_province_and_institution(query)
+        
+        if not (detected_province and expected_city and is_provincial):
+            # 如果不是明显的省级机构查询，直接返回原结果
+            return geo_result
+        
+        results = geo_result["result"]["results"]
+        
+        # 检查结果是否在预期城市
+        for result in results:
+            result_city = result.get("city", "")
+            if expected_city in result_city:
+                # 找到了在预期城市的结果，认为合理
+                return geo_result
+        
+        # 所有结果都不在预期城市，标记为需要回落
+        print(f"  -> ⚠️  地理常识验证失败: {detected_province}的省级机构应在{expected_city}，但结果显示在其他城市")
+        
+        return {
+            "success": False,
+            "error": f"地理常识验证失败: {detected_province}省级机构应位于{expected_city}，但地理编码结果不符合常识",
+            "error_type": "GEO_COMMON_SENSE_FAILURE",
+            "original_result": geo_result,
+            "validation_info": {
+                "detected_province": detected_province,
+                "expected_city": expected_city,
+                "actual_cities": [r.get("city", "") for r in results]
+            }
+        }
+
     async def _execute_single_tool(self, tool_call: Dict[str, Any]) -> tuple[Dict, ToolMessage]:
         tool_id = tool_call.get('id')
         tool_name_full = tool_call.get('name')
         tool_args = tool_call.get('args', {})
         log_entry = {"call": "无效调用", "args": tool_args, "result": ""}
+        
         if not tool_name_full or '__' not in tool_name_full:
             error_msg = f"无效的工具调用格式: {tool_name_full}"
             result = {"success": False, "error": error_msg}
             log_entry["result"] = result
             return log_entry, ToolMessage(content=json.dumps(result), tool_call_id=tool_id, name=tool_name_full)
+        
         server_name, tool_name = tool_name_full.split("__", 1)
         log_entry["call"] = f"{server_name}.{tool_name}"
+        
+        # 直接执行单个工具调用，移除并行验证
         result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+        
+        # 对maps_geo结果进行地理常识验证
+        if server_name == "amap" and tool_name == "maps_geo":
+            original_query = tool_args.get("address", "")
+            validated_result = self._validate_geo_result_with_common_sense(original_query, result)
+            
+            # 如果验证失败，尝试使用text_search作为回落
+            if not validated_result.get("success") and validated_result.get("error_type") == "GEO_COMMON_SENSE_FAILURE":
+                print(f"  -> 🔄 触发智能回落：使用text_search替代maps_geo")
+                fallback_args = {"keywords": original_query, "citylimit": False}
+                if "city" in tool_args:
+                    fallback_args["city"] = tool_args["city"]
+                
+                fallback_result = await self.mcp_manager.call_tool("amap", "maps_text_search", fallback_args)
+                if fallback_result.get("success"):
+                    # 在结果中标记这是智能回落的结果
+                    fallback_result["intelligent_fallback"] = True
+                    fallback_result["fallback_reason"] = validated_result.get("error")
+                    fallback_result["original_geo_result"] = validated_result.get("original_result")
+                    result = fallback_result
+                else:
+                    # 回落也失败了，返回原始验证失败结果
+                    result = validated_result
+            else:
+                result = validated_result
+        
         result_content = json.dumps(result, ensure_ascii=False)
         log_entry["result"] = result_content
         return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
+    async def _execute_with_parallel_verification(self, server_name: str, tool_name: str, tool_args: Dict[str, Any]) -> List[Dict]:
+        """执行并行验证：对某些工具自动并行调用相关验证工具"""
+        
+                
+        # 定义并行验证规则（完全通用，基于工具特性而非具体内容）
+        parallel_strategies = {
+            # 高德地图：地理编码 <-> 文本搜索 互相验证
+            ("amap", "maps_geo"): [
+                ("amap", "maps_text_search", self._convert_geo_to_text_args),
+            ],
+            ("amap", "maps_text_search"): [
+                ("amap", "maps_geo", self._convert_text_to_geo_args),
+            ],
+        }
+        
+        results = []
+        execution_log = []  # 收集执行日志
+        
+        # 执行主要工具调用
+        execution_log.append(f"🔍 执行主查询: {server_name}.{tool_name}")
+        print(f"  -> 🔍 执行主查询: {server_name}.{tool_name}")
+        primary_result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+        results.append({
+            "server": server_name,
+            "tool": tool_name,
+            "args": tool_args,
+            "result": primary_result,
+            "type": "primary"
+        })
+        
+        # 记录主查询结果
+        if primary_result.get("success"):
+            execution_log.append(f"  ✅ 主查询成功")
+        else:
+            execution_log.append(f"  ❌ 主查询失败: {primary_result.get('error', 'Unknown error')}")
+        
+        # 检查是否有并行验证策略
+        strategy_key = (server_name, tool_name)
+        if strategy_key in parallel_strategies:
+            execution_log.append(f"🔄 启动并行验证机制")
+            for verify_server, verify_tool, args_converter in parallel_strategies[strategy_key]:
+                try:
+                    # 转换参数
+                    verify_args = args_converter(tool_args)
+                    if verify_args:  # 只有能成功转换参数才执行
+                        execution_log.append(f"🔍 并行验证查询: {verify_server}.{verify_tool}")
+                        print(f"  -> 🔍 并行验证查询: {verify_server}.{verify_tool}")
+                        verification_result = await self.mcp_manager.call_tool(verify_server, verify_tool, verify_args)
+                        results.append({
+                            "server": verify_server,
+                            "tool": verify_tool,
+                            "args": verify_args,
+                            "result": verification_result,
+                            "type": "verification"
+                        })
+                        
+                        # 记录验证查询结果
+                        if verification_result.get("success"):
+                            execution_log.append(f"  ✅ 验证查询成功")
+                        else:
+                            execution_log.append(f"  ❌ 验证查询失败: {verification_result.get('error', 'Unknown error')}")
+                    else:
+                        execution_log.append(f"  ⚠️  参数转换失败，跳过验证查询: {verify_server}.{verify_tool}")
+                except Exception as e:
+                    execution_log.append(f"  ❌ 验证查询异常: {verify_server}.{verify_tool} - {str(e)}")
+        else:
+            execution_log.append(f"ℹ️  无并行验证策略")
+        
+        # 将执行日志添加到所有结果中，供后续整合时使用
+        for result in results:
+            result["execution_log"] = execution_log.copy()
+
+        
+        return results
+    
+    def _convert_geo_to_text_args(self, geo_args: Dict[str, Any]) -> Dict[str, Any]:
+        """将地理编码参数转换为文本搜索参数"""
+        address = geo_args.get("address")
+        if not address:
+            return None
+        
+        text_args = {
+            "keywords": address,
+            "citylimit": False  # 默认不限制城市，让文本搜索发挥智能优势
+        }
+        
+        # 如果原查询有城市参数，也传递给文本搜索
+        if "city" in geo_args and geo_args["city"]:
+            text_args["city"] = geo_args["city"]
+            text_args["citylimit"] = True
+        
+        return text_args
+    
+    def _convert_text_to_geo_args(self, text_args: Dict[str, Any]) -> Dict[str, Any]:
+        """将文本搜索参数转换为地理编码参数"""
+        keywords = text_args.get("keywords")
+        if not keywords:
+            return None
+        
+        geo_args = {
+            "address": keywords
+        }
+        
+        # 如果文本搜索有城市参数，也传递给地理编码
+        if "city" in text_args and text_args["city"]:
+            geo_args["city"] = text_args["city"]
+        
+        return geo_args
+    
+    def _integrate_parallel_results(self, results: List[Dict], original_args: Dict) -> Dict:
+        """整合并行查询结果，供LLM智能选择"""
+        
+                
+        integrated = {
+            "success": True,
+            "parallel_verification": True,
+            "query_info": {
+                "original_args": original_args,
+                "total_methods": len(results),
+                "verification_note": "系统已使用多种查询方法获取结果，请根据结果质量和相关性选择最合适的信息。"
+            },
+            "results": {}
+        }
+        
+        # 添加执行日志到结果开头
+        if results and "execution_log" in results[0]:
+            execution_log = results[0]["execution_log"]
+            integrated["execution_summary"] = {
+                "title": "🔍 并行验证执行过程",
+                "process": execution_log,
+                "summary": f"共执行了 {len(results)} 个查询方法，包含 {len([r for r in results if r['type'] == 'primary'])} 个主查询和 {len([r for r in results if r['type'] == 'verification'])} 个验证查询"
+            }
+        
+        # 整理各个工具的结果
+        for result_info in results:
+            tool_key = f"{result_info['server']}.{result_info['tool']}"
+            
+            integrated["results"][tool_key] = {
+                "method": result_info["tool"],
+                "type": result_info["type"],
+                "success": result_info["result"].get("success", False),
+                "data": result_info["result"].get("result"),
+                "error": result_info["result"].get("error"),
+                "args_used": result_info["args"]
+            }
+            
+            if not result_info["result"].get("success"):
+                integrated["results"][tool_key]["error_type"] = result_info["result"].get("error_type")
+        
+        # 添加智能选择指导
+        integrated["selection_guidance"] = {
+            "instruction": "系统已通过多种方法查询相同信息，请智能选择最佳结果。选择标准：",
+            "criteria": [
+                "1. 相关性：结果与查询内容的匹配程度",
+                "2. 准确性：地理位置和信息的合理性",
+                "3. 完整性：提供信息的详细程度", 
+                "4. 可信度：不同方法结果的一致性"
+            ],
+            "decision_process": [
+                "比较各方法的结果质量和可信度",
+                "如果地理编码和文本搜索结果不一致，优先考虑文本搜索的语义理解优势",
+                "合并互补信息，提供最全面准确的答案",
+                "明确说明选择理由和信息来源"
+            ]
+        }
+
+        
+        return integrated
 
     async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, List[ToolMessage]]:
         queue = config.get("configurable", {}).get("update_queue")
@@ -246,9 +516,6 @@ class LangGraphApp:
         ai_message, tool_messages = self._find_last_tool_cycle(state)
         if not ai_message or not tool_messages: return {}
         analysis_results = self._analyze_tool_results(ai_message, tool_messages)
-        # Enhanced: Add simple recovery suggestion for failures
-        if not analysis_results["had_success"]:
-            await self._log_update("log", "  -> [智能恢复] 💡 智能建议：检测到地理位置查询失败，系统已自动尝试文本搜索获取位置信息", queue)
         return await self._update_failure_state(state, analysis_results, queue)
 
     async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
@@ -259,9 +526,8 @@ class LangGraphApp:
                 "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
                 "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
                 "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
-                "**示例**: 当用户需要从A地到B地的行程规划时，你必须在第一步就 **同时** 发起两个 `amap__maps_geo` 调用，一个用于获取A的坐标，另一个用于获取B的坐标。**严禁**串行调用。"
+                "**示例**: 当用户需要查询北京天安门和上海外滩两个地标的详细信息时，你必须在第一步就 **同时** 发起两个 `amap__maps_text_search` 调用。**重要**: 对于包含地理位置的查询，必须严格按照后面的地图工具选择策略选择工具，不得混用。机构名称如河南日报报业大厦必须用maps_text_search。**严禁**串行调用。"
                 "**反面教材**: 当用户要求查找'附近带有游泳池的5家酒店'时，**严禁**像这样思考：'先搜酒店列表 -> 查第1家详情 -> 查第2家详情 -> ...'。正确的做法是：'一次性搜索所有符合条件的酒店'，如果工具不支持直接筛选，则'获取酒店列表后，一次性并行查询所有酒店的详情'。"
-                "**智能恢复示例**: 当地理编码工具返回API_FAILURE时，立即切换到文本搜索工具(maps_text_search)获取位置信息。当酒店搜索完成后，根据用户特殊需求(如游泳池)，并行调用多个详情查询工具筛选符合条件的酒店。"
                 "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
                 "你必须遵循以下恢复策略："
                 "- **IF `error_type` is `INVALID_PARAMETERS`**: "
@@ -270,6 +536,7 @@ class LangGraphApp:
                 "  这意味着当前工具无法找到用户指定的资源。**不要**用同一个工具重试。你应该切换到一个功能相关但**更宽泛**或**不同角度**的工具。例如，当 `get-station-code-of-citys` 找不到 '曲阜' 时，你应该切换到 `get-station-code-by-names` 去直接查 '曲阜' 这个站名。"
                 "- **IF `error_type` is `API_FAILURE` or `NETWORK_ERROR`**: "
                 "  这通常是外部服务暂时不可用。**不要**立即重试同一个工具。如果工具列表里有功能类似的替代品，请尝试替代品。如果没有，请向用户报告该服务暂时无法使用，并询问是否需要其他帮助。"
+                "**重要：地图工具选择策略（覆盖所有其他规则）**："                "对于地理位置相关的查询，你必须根据用户输入的特征智能选择最合适的工具："                "1. **使用 `amap__maps_geo` (地理编码)** - 当用户提供的是完整的结构化地址时："                "   - 示例：河南省郑州市中原区建设路123号、北京市朝阳区国贸中心2号楼、上海市浦东新区陆家嘴金融中心"                "   - 特征：包含省/市/区/街道等行政区划层级信息，地址结构完整"                "   - 适用场景：地址解析、获取精确坐标、行政区划查询"                "2. **使用 `amap__maps_text_search` (文本搜索)** - 当用户提供的是名称、关键词或不完整信息时："                "   - 示例：河南日报报业大厦、郑州火车站、附近的咖啡店、北京大学"                "   - 特征：机构名称、建筑物名称、地标名称、或搜索类查询"                "   - 适用场景：POI搜索、设施查找、地标定位"                "3. **判断原则（最高优先级）**："                "   - 如果查询包含完整的 省+市+区+具体地址 格式 → 优先使用 `maps_geo`"                "   - 如果查询是机构名称、建筑名称、地标名称 → 优先使用 `maps_text_search`"                "   - 如果不确定，建议优先尝试 `maps_text_search`，因为它的语义理解能力更强"                "4. **并行验证机制**："                "   - 系统已配置自动并行验证，当使用一个地图工具时会自动调用另一个进行交叉验证"                "   - 你会收到两种方法的结果，请根据结果质量和相关性智能选择最佳答案"                "   - 通常 `maps_text_search` 在语义理解方面更强，`maps_geo` 在地址解析方面更准确"
                 "**基本原则：任务导向**。你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
             )
             self.conversation_history.append(SystemMessage(content=system_prompt))

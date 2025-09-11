@@ -1,0 +1,50 @@
+{
+  "validation_strategies": {
+    "geographic_tools": {
+      "tool_patterns": ["amap__maps_geo", "amap__maps_text_search", "amap__maps_around_search"],
+      "strategies": ["geographic", "entity"],
+      "confidence_threshold": 0.7,
+      "ambiguity_threshold": 0.15,
+      "max_results_to_consider": 5,
+      "selection_weights": {
+        "exact_match": 0.3,
+        "semantic_similarity": 0.25,
+        "context_consistency": 0.2,
+        "completeness": 0.15,
+        "confidence": 0.1
+      }
+    },
+    "railway_tools": {
+      "tool_patterns": ["12306__get-station-code-*", "12306__get-stations-*", "12306__get-*", "12306__*"],
+      "strategies": ["entity", "numeric"],
+      "fallback_strategies": ["fuzzy_match", "partial_name"],
+      "retry_limit": 2,
+      "confidence_threshold": 0.6
+    },
+    "weather_tools": {
+      "tool_patterns": ["amap__maps_weather"],
+      "strategies": ["geographic", "temporal"],
+      "staleness_threshold": 3600,
+      "confidence_threshold": 0.8
+    },
+    "default": {
+      "strategies": ["basic"],
+      "confidence_threshold": 0.5,
+      "ambiguity_threshold": 0.2
+    }
+  },
+  
+  "result_selection": {
+    "enable_smart_selection": true,
+    "enable_cross_validation": true,
+    "enable_uncertainty_detection": true,
+    "log_selection_decisions": true
+  },
+  
+  "correction_strategies": {
+    "automatic_fallback": true,
+    "cross_tool_validation": true,
+    "user_confirmation_threshold": 0.3,
+    "max_correction_attempts": 3
+  }
+}

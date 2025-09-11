@@ -6,6 +6,7 @@ from dataclasses import dataclass, asdict
 from openai import AsyncOpenAI
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
 from langchain_core.messages.tool import ToolCall
+import dashscope
 import re
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,7 +28,9 @@ class UnifiedLLMManager:
         model_configs = [
             ModelInfo("gpt-4o", "GPT-4o", "openai", "gpt-4o"),
             ModelInfo("gpt-4o-mini", "GPT-4o Mini", "openai", "gpt-4o-mini"),
+            ModelInfo("qwen-plus", "Qwen Plus", "qwen", "qwen-plus"),
             ModelInfo("deepseek-chat", "DeepSeek Chat", "deepseek", "deepseek-chat"),
+            ModelInfo("deepseek-reasoner", "DeepSeek Reasoner", "deepseek", "deepseek-reasoner"),
         ]
         for model in model_configs:
             if self._check_model_availability(model):
@@ -37,10 +40,12 @@ class UnifiedLLMManager:
     
     def _check_model_availability(self, model: ModelInfo) -> bool:
         return (model.provider == "openai" and bool(LLMConfig.OPENAI_API_KEY)) or \
+               (model.provider == "qwen" and bool(LLMConfig.DASHSCOPE_API_KEY)) or \
                (model.provider == "deepseek" and bool(LLMConfig.DEEPSEEK_API_KEY))
 
     def _initialize_clients(self):
         if LLMConfig.OPENAI_API_KEY: self.clients['openai'] = AsyncOpenAI(api_key=LLMConfig.OPENAI_API_KEY, base_url=LLMConfig.OPENAI_BASE_URL)
+        if LLMConfig.DASHSCOPE_API_KEY: dashscope.api_key = LLMConfig.DASHSCOPE_API_KEY; self.clients['qwen'] = True
         if LLMConfig.DEEPSEEK_API_KEY: self.clients['deepseek'] = AsyncOpenAI(api_key=LLMConfig.DEEPSEEK_API_KEY, base_url=LLMConfig.DEEPSEEK_BASE_URL)
 
     def get_current_model(self) -> Optional[ModelInfo]:
@@ -111,20 +116,36 @@ class UnifiedLLMManager:
     
     async def tool_router_completion(self, messages: List[BaseMessage], **kwargs) -> AIMessage:
         if not self.current_model: raise ValueError("未设置当前模型")
-        provider, client = self.current_model.provider, self.clients.get(self.current_model.provider)
-        if not client: raise ValueError(f"客户端 for {provider} 未初始化")
         
+        provider = self.current_model.provider
         formatted_messages = self._format_messages_for_api(messages)
+        
         try:
-            response = await client.chat.completions.create(model=self.current_model.model_id, messages=formatted_messages, **kwargs)
-            response_message = response.choices[0].message
-            tool_calls = []
-            if response_message.tool_calls:
-                for tc in response_message.tool_calls:
-                    try: parsed_args = json.loads(tc.function.arguments)
-                    except json.JSONDecodeError: parsed_args = {"raw_string": tc.function.arguments}
-                    tool_calls.append(ToolCall(name=tc.function.name, args=parsed_args, id=tc.id))
-            return AIMessage(content=response_message.content or "", tool_calls=tool_calls)
+            if provider == "openai" or provider == "deepseek":
+                client = self.clients.get(provider)
+                response = await client.chat.completions.create(model=self.current_model.model_id, messages=formatted_messages, **kwargs)
+                response_message = response.choices[0].message
+                tool_calls = []
+                if response_message.tool_calls:
+                    for tc in response_message.tool_calls:
+                        try: parsed_args = json.loads(tc.function.arguments)
+                        except json.JSONDecodeError: parsed_args = {"raw_string": tc.function.arguments}
+                        tool_calls.append(ToolCall(name=tc.function.name, args=parsed_args, id=tc.id))
+                return AIMessage(content=response_message.content or "", tool_calls=tool_calls)
+
+            elif provider == "qwen":
+                tools = kwargs.pop("tools", [])
+                qwen_tools = [t["function"] for t in tools if t["type"] == "function"]
+                response = dashscope.Generation.call(model=self.current_model.model_id, messages=formatted_messages, tools=qwen_tools, result_format="message", **kwargs)
+                if response and hasattr(response, 'output') and response.output and response.output.choices:
+                    qwen_choice = response.output.choices[0]
+                    tool_calls = []
+                    if hasattr(qwen_choice.message, 'tool_calls') and qwen_choice.message.tool_calls:
+                         for tc in qwen_choice.message.tool_calls:
+                              tool_calls.append(ToolCall(name=tc.function.name, args=json.loads(tc.function.arguments), id=tc.id))
+                    return AIMessage(content=qwen_choice.message.content or "", tool_calls=tool_calls)
+            
+            return AIMessage(content="抱歉，模型未能生成有效的工具调用响应。")
         except Exception as e:
             print(f"❌ {provider} API error: {e}")
             return AIMessage(content=f"抱歉，调用 {provider} 模型时出错: {e}")
