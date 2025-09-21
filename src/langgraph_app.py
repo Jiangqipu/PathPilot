@@ -18,10 +18,11 @@ from src.multi_mcp_manager import MultiMCPManager
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
-    last_tool_signature: str | None
+    last_tool_signature: Optional[str]
     consecutive_failures: int
     call_history: List[str]
-    stagnation_reason: str | None # 新增字段
+    stagnation_reason: Optional[str]
+    telemetry: Dict[str, Any]
 
 class LangGraphApp:
     def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
@@ -34,14 +35,19 @@ class LangGraphApp:
         self.REPETITIVE_TOOL_PATTERNS = [
             "amap__maps_search_detail",
             "amap__maps_distance",
-            "amap__maps_geo"
+            "amap__maps_geo",
         ]
+        self.disabled_tools = {"amap__maps_schema_personal_map"}
         self.graph = self._build_graph()
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
+        self.last_run_telemetry: Dict[str, Any] = {}
+        self.runtime_tool_cache: Dict[str, Any] = {}
 
     def clear_history(self):
         self.conversation_history = []
+        self.last_run_telemetry = {}
+        self.runtime_tool_cache = {}
         
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -131,7 +137,13 @@ class LangGraphApp:
             if isinstance(msg, SystemMessage) and not is_first_round:
                 continue
             log_lines.append(self._summarize_message_for_log(msg))
-        tools_for_llm = [{"type": "function", "function": {"name": f"{server}__{tool_name}", "description": info.get("description"), "parameters": info.get("schema")}} for server, tool_dict in self.mcp_manager.tools_cache.items() for tool_name, info in tool_dict.items()]
+        tools_for_llm = []
+        for server, tool_dict in self.mcp_manager.tools_cache.items():
+            for tool_name, info in tool_dict.items():
+                full_name = f"{server}__{tool_name}"
+                if full_name in self.disabled_tools:
+                    continue
+                tools_for_llm.append({"type": "function", "function": {"name": full_name, "description": info.get("description"), "parameters": info.get("schema")}})
         response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
         tool_calls = self._get_tool_calls_from_message(response)
         if tool_calls:
@@ -215,51 +227,102 @@ class LangGraphApp:
         }
 
     async def _execute_single_tool(self, tool_call: Dict[str, Any]) -> tuple[Dict, ToolMessage]:
-        tool_id = tool_call.get('id')
-        tool_name_full = tool_call.get('name')
-        tool_args = tool_call.get('args', {})
-        log_entry = {"call": "无效调用", "args": tool_args, "result": ""}
-        
-        if not tool_name_full or '__' not in tool_name_full:
+        tool_id = tool_call.get("id")
+        tool_name_full = tool_call.get("name")
+        tool_args = tool_call.get("args", {})
+        log_entry: Dict[str, Any] = {"call": "无效调用", "args": tool_args, "result": "", "metrics": {}}
+
+        if not tool_name_full or "__" not in tool_name_full:
             error_msg = f"无效的工具调用格式: {tool_name_full}"
-            result = {"success": False, "error": error_msg}
-            log_entry["result"] = result
-            return log_entry, ToolMessage(content=json.dumps(result), tool_call_id=tool_id, name=tool_name_full)
-        
+            result = {"success": False, "error": error_msg, "error_type": "INVALID_TOOL_NAME"}
+            payload = json.dumps(result, ensure_ascii=False)
+            log_entry["result"] = payload
+            log_entry["metrics"] = {
+                "tool": tool_name_full or "unknown",
+                "server": "unknown",
+                "success": False,
+                "error_type": "INVALID_TOOL_NAME",
+                "response_time": None,
+                "timestamp": None,
+            }
+            return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full or "invalid")
+
         server_name, tool_name = tool_name_full.split("__", 1)
+
+        if tool_name_full in self.disabled_tools:
+            result = {
+                "success": False,
+                "error": "当前工具已被禁用，请选择其他方式。",
+                "error_type": "DISABLED_TOOL",
+            }
+            payload = json.dumps(result, ensure_ascii=False)
+            log_entry["result"] = payload
+            log_entry["metrics"] = {
+                "tool": tool_name_full,
+                "server": server_name,
+                "success": False,
+                "error_type": "DISABLED_TOOL",
+                "response_time": None,
+                "timestamp": None,
+            }
+            return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full)
+
+        signature = self._create_tool_signature(tool_name_full, tool_args)
+        cached_entry = self.runtime_tool_cache.get(signature)
+        if cached_entry:
+            cached_metrics = dict(cached_entry["metrics"])
+            cached_metrics["from_cache"] = True
+            log_entry["result"] = cached_entry["payload"]
+            log_entry["metrics"] = cached_metrics
+            return log_entry, ToolMessage(content=cached_entry["payload"], tool_call_id=tool_id, name=tool_name_full)
+
         log_entry["call"] = f"{server_name}.{tool_name}"
-        
-        # 直接执行单个工具调用，移除并行验证
+
         result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
-        
-        # 对maps_geo结果进行地理常识验证
+
         if server_name == "amap" and tool_name == "maps_geo":
             original_query = tool_args.get("address", "")
             validated_result = self._validate_geo_result_with_common_sense(original_query, result)
-            
-            # 如果验证失败，尝试使用text_search作为回落
+
             if not validated_result.get("success") and validated_result.get("error_type") == "GEO_COMMON_SENSE_FAILURE":
-                print(f"  -> 🔄 触发智能回落：使用text_search替代maps_geo")
+                print("  -> 🔄 触发智能回落：使用text_search替代maps_geo")
                 fallback_args = {"keywords": original_query, "citylimit": False}
                 if "city" in tool_args:
                     fallback_args["city"] = tool_args["city"]
-                
+
                 fallback_result = await self.mcp_manager.call_tool("amap", "maps_text_search", fallback_args)
                 if fallback_result.get("success"):
-                    # 在结果中标记这是智能回落的结果
                     fallback_result["intelligent_fallback"] = True
                     fallback_result["fallback_reason"] = validated_result.get("error")
                     fallback_result["original_geo_result"] = validated_result.get("original_result")
                     result = fallback_result
                 else:
-                    # 回落也失败了，返回原始验证失败结果
                     result = validated_result
             else:
                 result = validated_result
-        
+
+        metrics = {
+            "tool": tool_name_full,
+            "server": server_name,
+            "success": bool(result.get("success")),
+            "error_type": result.get("error_type"),
+            "response_time": result.get("response_time"),
+            "timestamp": result.get("timestamp"),
+        }
+        if result.get("intelligent_fallback"):
+            metrics["fallback_used"] = True
+            metrics["fallback_reason"] = result.get("fallback_reason")
+
         result_content = json.dumps(result, ensure_ascii=False)
         log_entry["result"] = result_content
+        log_entry["metrics"] = metrics
+        self.runtime_tool_cache[signature] = {
+            "result": result,
+            "payload": result_content,
+            "metrics": metrics,
+        }
         return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
+
     async def _execute_with_parallel_verification(self, server_name: str, tool_name: str, tool_args: Dict[str, Any]) -> List[Dict]:
         """执行并行验证：对某些工具自动并行调用相关验证工具"""
         
@@ -433,21 +496,31 @@ class LangGraphApp:
         queue = config.get("configurable", {}).get("update_queue")
         last_message = state['messages'][-1]
         tool_calls = self._get_tool_calls_from_message(last_message)
-        if not tool_calls: return {"messages": []}
+        if not tool_calls:
+            return {"messages": []}
         progress_msg = f"⏳ 正在并行调用 {len(tool_calls)} 个工具..."
         await self._log_update('progress', progress_msg, queue)
-        if queue: await asyncio.sleep(0.1)
+        if queue:
+            await asyncio.sleep(0.1)
         tasks = [self._execute_single_tool(tc) for tc in tool_calls]
         results = await asyncio.gather(*tasks)
         log_lines = ["\n--- 🛠️  [并行执行节点] ---"]
-        tool_messages = []
+        tool_messages: List[ToolMessage] = []
+        telemetry_state = dict(state.get('telemetry', {}))
+        invocations = list(telemetry_state.get('tool_invocations', []))
         for log_entry, tool_message in results:
             log_lines.append(f"  -> 调用: {log_entry['call']}")
             log_lines.append(f"     参数: {log_entry['args']}")
             log_lines.append(f"  <- 返回: {log_entry['result']}")
             tool_messages.append(tool_message)
+            metrics = log_entry.get('metrics')
+            if metrics:
+                invocations.append(metrics)
+        telemetry_state['tool_invocations'] = invocations[-100:]
         await self._log_update('log', '\n'.join(log_lines), queue)
-        return {"messages": tool_messages}
+        return {"messages": tool_messages, "telemetry": telemetry_state}
+
+
 
     async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
         """专门负责记录停滞状态的日志。"""
@@ -541,14 +614,17 @@ class LangGraphApp:
             )
             self.conversation_history.append(SystemMessage(content=system_prompt))
         self.conversation_history.append(HumanMessage(content=user_query))
-        graph_input_state: AgentState = {"messages": self.conversation_history, "last_tool_signature": None, "consecutive_failures": 0, "call_history": [], "stagnation_reason": None}
+        self.runtime_tool_cache = {}
+        graph_input_state: AgentState = {"messages": self.conversation_history, "last_tool_signature": None, "consecutive_failures": 0, "call_history": [], "stagnation_reason": None, "telemetry": {"tool_invocations": []}}
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
         final_state = await self.graph.ainvoke(graph_input_state, config=config)
         self.conversation_history = final_state["messages"]
+        self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
         last_message = final_state["messages"][-1]
         final_response_content = "处理已结束。"
+        self.runtime_tool_cache = {}
         
         stagnation_reason = final_state.get('stagnation_reason')
         if stagnation_reason:
@@ -560,4 +636,6 @@ class LangGraphApp:
             await self._log_update('final_answer', final_response_content, update_queue)
         else:
             tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
-            return {"query": user_query, "llm_provider": self.llm_manager.get_current_model().name, "tools_used": tools_used, "response": final_response_content}
+            current_model = self.llm_manager.get_current_model()
+            provider_name = current_model.name if current_model else "unknown"
+            return {"query": user_query, "llm_provider": provider_name, "tools_used": tools_used, "response": final_response_content, "telemetry": self.last_run_telemetry}

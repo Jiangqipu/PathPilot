@@ -1,6 +1,7 @@
 import asyncio
 import os
 import json
+import time
 from typing import Dict, Any, List
 from dotenv import load_dotenv
 from mcp import ClientSession
@@ -91,36 +92,78 @@ class MultiMCPManager:
 
     # --- 核心修改点: 重构 call_tool 以提供结构化错误 ---
     async def call_tool(self, server_name: str, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        timestamp = time.time()
         if server_name not in self.connected_servers:
-            return {"success": False, "error_type": "UNAVAILABLE_SERVICE", "error_details": f"服务器 '{server_name}' 未连接或初始化失败。"}
+            return {
+                "success": False,
+                "error_type": "UNAVAILABLE_SERVICE",
+                "error_details": f"服务器 {server_name} 未连接或初始化失败。",
+                "timestamp": timestamp,
+                "response_time": None,
+                "server": server_name,
+                "tool": tool_name,
+            }
 
+        start = time.perf_counter()
         try:
             response = await self.clients[server_name].call_tool(tool_name, arguments)
+            duration = round(time.perf_counter() - start, 4)
             content = response.content
             final_content = content
 
-            # 1. 数据净化
-            if isinstance(content, list) and len(content) > 0 and hasattr(content[0], 'text'):
+            if isinstance(content, list) and len(content) > 0 and hasattr(content[0], "text"):
                 unwrapped_text = content[0].text
                 try:
                     final_content = json.loads(unwrapped_text)
                 except (json.JSONDecodeError, TypeError):
                     final_content = unwrapped_text
-            
-            # 2. 逻辑错误诊断 (即使API调用是成功的)
+
             if isinstance(final_content, str):
                 if "API 调用失败" in final_content or "ENGINE_RESPONSE_DATA_ERROR" in final_content:
-                    return {"success": False, "error_type": "API_FAILURE", "error_details": final_content}
+                    return {
+                        "success": False,
+                        "error_type": "API_FAILURE",
+                        "error_details": final_content,
+                        "timestamp": timestamp,
+                        "response_time": duration,
+                        "server": server_name,
+                        "tool": tool_name,
+                    }
                 if "不能为空" in final_content:
-                    return {"success": False, "error_type": "INVALID_PARAMETERS", "error_details": final_content, "suggestion": "请检查并补全所有必填参数。"}
+                    return {
+                        "success": False,
+                        "error_type": "INVALID_PARAMETERS",
+                        "error_details": final_content,
+                        "suggestion": "请检查并补全所有必填参数。",
+                        "timestamp": timestamp,
+                        "response_time": duration,
+                        "server": server_name,
+                        "tool": tool_name,
+                    }
 
             if isinstance(final_content, dict) and final_content.get("error") and "未检索到" in final_content["error"]:
-                 return {"success": False, "error_type": "RESOURCE_NOT_FOUND", "error_details": final_content["error"], "suggestion": "尝试使用更宽泛的查询工具或检查名称是否正确。"}
+                return {
+                    "success": False,
+                    "error_type": "RESOURCE_NOT_FOUND",
+                    "error_details": final_content["error"],
+                    "suggestion": "尝试使用更宽泛的查询工具或检查名称是否正确。",
+                    "timestamp": timestamp,
+                    "response_time": duration,
+                    "server": server_name,
+                    "tool": tool_name,
+                }
 
-            return {"success": True, "result": final_content}
+            return {
+                "success": True,
+                "result": final_content,
+                "timestamp": timestamp,
+                "response_time": duration,
+                "server": server_name,
+                "tool": tool_name,
+            }
 
         except Exception as e:
-            # 3. 捕捉网络/执行层面的异常
+            duration = round(time.perf_counter() - start, 4)
             error_str = str(e).lower()
             if "timeout" in error_str:
                 error_type = "NETWORK_ERROR"
@@ -128,7 +171,15 @@ class MultiMCPManager:
                 error_type = "INVALID_PARAMETERS"
             else:
                 error_type = "UNKNOWN_EXECUTION_ERROR"
-            return {"success": False, "error_type": error_type, "error_details": str(e)}
+            return {
+                "success": False,
+                "error_type": error_type,
+                "error_details": str(e),
+                "timestamp": timestamp,
+                "response_time": duration,
+                "server": server_name,
+                "tool": tool_name,
+            }
 
     async def disconnect_all(self):
         print("\n🔌 正在有序地断开所有MCP连接...")

@@ -10,7 +10,7 @@ class ReflectionPlugin(BasePlugin):
         self.reflection_threshold = self.config.get('reflection_threshold', 3)
         
     def get_name(self) -> str:
-        return reflection
+        return "reflection"
         
     async def initialize(self) -> bool:
         """初始化反思功能"""
@@ -33,7 +33,7 @@ class ReflectionPlugin(BasePlugin):
     async def generate_reflection(self, state: Dict[str, Any], llm_client) -> str:
         """生成反思建议"""
         if not self.enabled:
-            return 
+            return ""
             
         # 简化的反思逻辑
         failures = state.get('consecutive_failures', 0)
@@ -47,4 +47,4 @@ class ReflectionPlugin(BasePlugin):
         """
         
         # 这里可以调用LLM生成更智能的反思
-        return 💭 反思建议：建议调整策略或寻找替代方案
+        return "💭 反思建议：建议调整策略或寻找替代方案"

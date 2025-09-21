@@ -11,7 +11,7 @@ class MemoryPlugin(BasePlugin):
         self.memory_collection = None
         
     def get_name(self) -> str:
-        return memory
+        return "memory"
         
     async def initialize(self) -> bool:
         """初始化向量数据库（如果启用）"""
@@ -23,7 +23,7 @@ class MemoryPlugin(BasePlugin):
             # 暂时返回模拟成功
             return True
         except Exception as e:
-            print(f内存插件初始化失败: {e})
+            print(f"内存插件初始化失败: {e}")
             return False
             
     async def cleanup(self):
