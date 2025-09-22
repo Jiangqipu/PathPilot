@@ -1,0 +1,386 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+WEEKDAY_MAP = {
+    "周一": 0,
+    "周二": 1,
+    "周三": 2,
+    "周四": 3,
+    "周五": 4,
+    "周六": 5,
+    "周日": 6,
+    "周天": 6,
+    "星期一": 0,
+    "星期二": 1,
+    "星期三": 2,
+    "星期四": 3,
+    "星期五": 4,
+    "星期六": 5,
+    "星期天": 6,
+    "星期日": 6,
+}
+
+RELATIVE_DAY = {
+    "今天": 0,
+    "明天": 1,
+    "后天": 2,
+}
+
+HOTEL_FEATURES = [
+    "游泳池",
+    "泳池",
+    "温泉",
+    "亲子",
+    "豪华",
+    "早餐",
+    "健身房",
+    "spa",
+]
+
+CITY_SUFFIXES = ["市", "县", "区", "州", "盟", "旗"]
+
+
+@dataclass
+class SlotAnalysis:
+    category: str
+    slots: Dict[str, Any] = field(default_factory=dict)
+    features: List[str] = field(default_factory=list)
+    original_query: str = ""
+
+
+class SlotFiller:
+    """Rule-based intent and slot extraction to aid LangGraph planning."""
+
+    def analyze(self, query: str) -> SlotAnalysis:
+        query = query.strip()
+        lowered = query.lower()
+
+        slots: Dict[str, Any] = {"query": query}
+        features: List[str] = []
+
+        for feature in HOTEL_FEATURES:
+            if feature in query:
+                features.append(feature)
+        if features:
+            slots["amenities"] = features
+
+        origin, destination = self._extract_route(query)
+        if origin:
+            slots["origin_address"] = origin
+            slots["origin_city"] = self._extract_city(origin)
+        if destination:
+            slots["destination_address"] = destination
+            slots["destination_city"] = self._extract_city(destination)
+
+        date_info = self._extract_date(query)
+        if date_info:
+            slots.update(date_info)
+
+        category = self._classify(query, lowered, slots, features)
+
+        # Weather-specific slots
+        if category == "weather":
+            location = self._extract_weather_location(query)
+            if location:
+                slots.setdefault("location", location)
+                city = self._extract_city(location) or location
+                slots.setdefault("city", city)
+
+        # Hotel destination keywords
+        if category in {"hotel_search", "travel_itinerary"}:
+            hotel_target = self._extract_hotel_target(query, destination)
+            if hotel_target:
+                slots["hotel_target"] = hotel_target
+
+        return SlotAnalysis(category=category, slots=slots, features=features, original_query=query)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _classify(self, query: str, lowered: str, slots: Dict[str, Any], features: List[str]) -> str:
+        if "天气" in query or "气温" in query or "下雨" in query:
+            return "weather"
+        if any(keyword in query for keyword in ["酒店", "宾馆", "住宿"]):
+            if slots.get("origin_address") and slots.get("destination_address"):
+                return "travel_itinerary"
+            return "hotel_search"
+        if slots.get("origin_address") and slots.get("destination_address"):
+            return "route"
+        if "火车" in query or "高铁" in query or "车票" in query:
+            return "tickets"
+        return "general"
+
+    def _extract_route(self, query: str) -> tuple[Optional[str], Optional[str]]:
+        pattern = re.compile(r"从(?P<origin>[^到]{1,30}?)[\s,，]*到(?P<dest>[\u4e00-\u9fa5A-Za-z0-9\s·——-]{1,50})")
+        match = pattern.search(query)
+        if not match:
+            return None, None
+        origin = match.group("origin").strip()
+        destination = match.group("dest").strip()
+        # 清理助词
+        origin = origin.rstrip("的")
+        destination = destination.rstrip("的")
+        return origin or None, destination or None
+
+    def _extract_weather_location(self, query: str) -> Optional[str]:
+        match = re.search(r"([\u4e00-\u9fa5]{2,12})(?:的)?天气", query)
+        if match:
+            location = match.group(1)
+            for token in ["今天", "明天", "后天", "本周", "周", "星期"]:
+                location = location.replace(token, "")
+            return location.strip() or None
+        return None
+
+    def _extract_hotel_target(self, query: str, destination: Optional[str]) -> Optional[str]:
+        if destination:
+            return destination
+        match = re.search(r"到(.+?)附近的?", query)
+        if match:
+            return match.group(1).strip()
+        return None
+
+    def _extract_city(self, text: str) -> Optional[str]:
+        for suffix in CITY_SUFFIXES:
+            match = re.search(rf"([\u4e00-\u9fa5]{{2,6}}{suffix})", text)
+            if match:
+                return match.group(1)
+        return None
+
+    def _extract_date(self, query: str) -> Dict[str, Any]:
+        slots: Dict[str, Any] = {}
+        today = datetime.today()
+
+        # 明天/后天
+        for token, offset in RELATIVE_DAY.items():
+            if token in query:
+                target = today + timedelta(days=offset)
+                slots["target_date"] = target.strftime("%Y-%m-%d")
+                slots["target_date_text"] = token
+                slots["target_weekday"] = target.weekday()
+                return slots
+
+        # 周几
+        for token, weekday in WEEKDAY_MAP.items():
+            if token in query:
+                days_ahead = (weekday - today.weekday()) % 7
+                if days_ahead == 0:
+                    days_ahead = 7
+                target = today + timedelta(days=days_ahead)
+                slots["target_date"] = target.strftime("%Y-%m-%d")
+                slots["target_date_text"] = token
+                slots["target_weekday"] = weekday
+                return slots
+
+        # 显式日期
+        match = re.search(r"(?:(\d{1,2})月)?(\d{1,2})日", query)
+        if match:
+            month_str, day_str = match.groups()
+            year = today.year
+            month = int(month_str) if month_str else today.month
+            day = int(day_str)
+            try:
+                target = datetime(year, month, day)
+            except ValueError:
+                return slots
+            if target < today:
+                target = datetime(year + 1, month, day)
+            slots["target_date"] = target.strftime("%Y-%m-%d")
+            slots["target_date_text"] = match.group(0)
+            slots["target_weekday"] = target.weekday()
+        return slots
+
+
+    # ------------------------------------------------------------------
+    # Plan helpers
+    # ------------------------------------------------------------------
+    def generate_plan(self, analysis: SlotAnalysis, context: Dict[str, Any]) -> List[Dict[str, Any]]:
+        category = analysis.category
+        slots = analysis.slots
+        geo_cache = context.get("geo_cache", {})
+        station_codes = context.get("station_codes", {})
+
+        plan: List[Dict[str, Any]] = []
+
+        station_name_candidates = []
+        if slots.get("origin_city"):
+            origin_name = self._normalize_station_name(slots["origin_city"])
+            if origin_name:
+                station_name_candidates.append(origin_name)
+        if slots.get("destination_city"):
+            destination_name = self._normalize_station_name(slots["destination_city"])
+            if destination_name and destination_name not in station_name_candidates:
+                station_name_candidates.append(destination_name)
+
+        if category == "weather":
+            city = slots.get("city") or slots.get("location") or slots.get("destination_city")
+            if city:
+                plan.append(self._plan_item(
+                    tool="amap__maps_weather",
+                    args={"city": city},
+                    priority=5.0,
+                ))
+            return plan
+
+        if category in {"route", "travel_itinerary"}:
+            # Geocode origin/destination if coordinates missing
+            if slots.get("origin_address") and "origin" not in geo_cache:
+                plan.append(self._plan_item(
+                    tool="amap__maps_geo",
+                    args=self._geo_args(slots.get("origin_address"), slots.get("origin_city")),
+                    priority=6.0,
+                    metadata={"slot_key": "origin", "type": "geo"}
+                ))
+            if slots.get("destination_address") and "destination" not in geo_cache:
+                plan.append(self._plan_item(
+                    tool="amap__maps_geo",
+                    args=self._geo_args(slots.get("destination_address"), slots.get("destination_city")),
+                    priority=6.0,
+                    metadata={"slot_key": "destination", "type": "geo"}
+                ))
+
+            if slots.get("destination_address"):
+                keywords = slots["destination_address"]
+                if analysis.features:
+                    keywords += " " + " ".join(analysis.features)
+                keywords += " 酒店"
+                plan.append(self._plan_item(
+                    tool="amap__maps_text_search",
+                    args={
+                        "keywords": keywords,
+                        "city": slots.get("destination_city") or slots.get("destination_address"),
+                        "citylimit": True,
+                    },
+                    priority=4.0,
+                    metadata={"type": "hotel_search"}
+                ))
+
+            # Station codes for tickets
+            if slots.get("origin_city") and "origin" not in station_codes:
+                plan.append(self._plan_item(
+                    tool="12306__get-station-code-of-citys",
+                    args={"citys": slots["origin_city"].replace("市", "")},
+                    priority=3.5,
+                    metadata={"slot_key": "origin", "type": "station_code"}
+                ))
+            if station_name_candidates:
+                unresolved_names = [name for name in station_name_candidates if name not in station_codes]
+                if unresolved_names and not any(item.get("tool") == "12306__get-station-code-by-names" for item in plan):
+                    plan.append(self._plan_item(
+                        tool="12306__get-station-code-by-names",
+                        args={"stationNames": "|".join(station_name_candidates)},
+                        priority=3.3,
+                        metadata={"type": "station_code_by_name", "source": "fallback_candidate"}
+                    ))
+
+            if "origin" in geo_cache and "destination" in geo_cache:
+                plan.append(self._plan_item(
+                    tool="amap__maps_direction_driving",
+                    args={
+                        "origin": geo_cache["origin"].get("location"),
+                        "destination": geo_cache["destination"].get("location"),
+                    },
+                    priority=3.0,
+                    metadata={"type": "route"}
+                ))
+
+            if self._can_fetch_tickets(slots, station_codes):
+                plan.append(self._plan_item(
+                    tool="12306__get-tickets",
+                    args={
+                        "date": slots.get("target_date"),
+                        "fromStation": station_codes["origin"],
+                        "toStation": station_codes["destination"],
+                    },
+                    priority=2.5,
+                    metadata={"type": "tickets"}
+                ))
+
+            return plan
+
+        if category == "hotel_search":
+            keywords = slots.get("hotel_target") or slots.get("destination_address") or analysis.original_query
+            if features := analysis.features:
+                keywords += " " + " ".join(features)
+            plan.append(self._plan_item(
+                tool="amap__maps_text_search",
+                args={"keywords": keywords, "citylimit": False},
+                priority=4.0,
+                metadata={"type": "hotel_search"}
+            ))
+            return plan
+
+        if category == "tickets":
+            if slots.get("origin_city"):
+                plan.append(self._plan_item(
+                    tool="12306__get-station-code-of-citys",
+                    args={"citys": slots["origin_city"].replace("市", "")},
+                    priority=4.0,
+                    metadata={"slot_key": "origin", "type": "station_code"}
+                ))
+            if slots.get("destination_city"):
+                plan.append(self._plan_item(
+                    tool="12306__get-station-code-of-citys",
+                    args={"citys": slots["destination_city"].replace("市", "")},
+                    priority=4.0,
+                    metadata={"slot_key": "destination", "type": "station_code"}
+                ))
+            if station_name_candidates:
+                unresolved_names = [name for name in station_name_candidates if name not in station_codes]
+                if unresolved_names and not any(item.get("tool") == "12306__get-station-code-by-names" for item in plan):
+                    plan.append(self._plan_item(
+                        tool="12306__get-station-code-by-names",
+                        args={"stationNames": "|".join(station_name_candidates)},
+                        priority=3.3,
+                        metadata={"type": "station_code_by_name", "source": "fallback_candidate"}
+                    ))
+            if self._can_fetch_tickets(slots, station_codes):
+                plan.append(self._plan_item(
+                    tool="12306__get-tickets",
+                    args={
+                        "date": slots.get("target_date"),
+                        "fromStation": station_codes["origin"],
+                        "toStation": station_codes["destination"],
+                    },
+                    priority=3.0,
+                    metadata={"type": "tickets"}
+                ))
+            return plan
+
+        return plan
+
+    def _geo_args(self, address: str, city: Optional[str]) -> Dict[str, Any]:
+        args = {"address": address}
+        if city:
+            args["city"] = city.replace("市", "")
+        return args
+
+    def _plan_item(self, tool: str, args: Dict[str, Any], priority: float, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        meta = dict(metadata or {})
+        meta.setdefault("source", "base")
+        item = {
+            "tool": tool,
+            "args": args,
+            "priority": priority,
+            "metadata": meta,
+        }
+        return item
+
+    def _normalize_station_name(self, text: Optional[str]) -> Optional[str]:
+        if not text:
+            return None
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        for suffix in ("市", "县", "区", "站"):
+            if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+                cleaned = cleaned[:-len(suffix)]
+        return cleaned or None
+
+    def _can_fetch_tickets(self, slots: Dict[str, Any], station_codes: Dict[str, str]) -> bool:
+        if not slots.get("target_date"):
+            return False
+        return "origin" in station_codes and "destination" in station_codes

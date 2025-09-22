@@ -3,17 +3,26 @@ import os
 import json
 import asyncio
 from collections import Counter
-from typing import List, Dict, Any, TypedDict, Annotated, Optional
+from dataclasses import asdict
+from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
 
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage, SystemMessage
+from langchain_core.messages.tool import ToolCall
 from langchain_core.runnables import RunnableConfig
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
+from src.slot_filler import SlotFiller
+from src.strategy_store import StrategyStore
+from src.telemetry import TelemetryRecorder
+from src.batch_processing_enhancer import BatchProcessingEnhancer
+from src.universal_validator import UniversalValidationEngine, QueryContext
+from src.model_policy import ModelPolicy
+from src.plugins.plugin_manager import PluginManager
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -23,6 +32,12 @@ class AgentState(TypedDict):
     call_history: List[str]
     stagnation_reason: Optional[str]
     telemetry: Dict[str, Any]
+    analysis: Optional[Dict[str, Any]]
+    plan: List[Dict[str, Any]]
+    plan_shared: bool
+    pending_tool_hints: List[str]
+    validation_feedback: List[Dict[str, Any]]
+    last_cycle_had_tools: bool
 
 class LangGraphApp:
     def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
@@ -38,6 +53,15 @@ class LangGraphApp:
             "amap__maps_geo",
         ]
         self.disabled_tools = {"amap__maps_schema_personal_map"}
+        self.slot_filler = SlotFiller()
+        self.strategy_store = StrategyStore()
+        self.telemetry_recorder = TelemetryRecorder()
+        self.batch_enhancer = BatchProcessingEnhancer()
+        self.validation_engine = UniversalValidationEngine()
+        self.model_policy = ModelPolicy()
+        self.plugin_manager = PluginManager()
+        self.plugins_initialized = False
+        self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
         self.graph = self._build_graph()
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
@@ -48,6 +72,7 @@ class LangGraphApp:
         self.conversation_history = []
         self.last_run_telemetry = {}
         self.runtime_tool_cache = {}
+        self.session_context = {"geo_cache": {}, "station_codes": {}}
         
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -55,12 +80,18 @@ class LangGraphApp:
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
+        workflow.add_node("intent_analysis", self.intent_analysis_node)
+        workflow.add_node("model_selection", self.model_selection_node)
         workflow.add_node("router", self.router_node)
         workflow.add_node("executor", self.executor_node)
+        workflow.add_node("validator", self.validator_node)
         workflow.add_node("stagnation_check", self.stagnation_check_node)
-        workflow.set_entry_point("router")
+        workflow.set_entry_point("intent_analysis")
+        workflow.add_edge("intent_analysis", "model_selection")
+        workflow.add_edge("model_selection", "router")
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
-        workflow.add_edge("executor", "stagnation_check")
+        workflow.add_edge("executor", "validator")
+        workflow.add_edge("validator", "stagnation_check")
         workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "router", "stagnate": END})
         return workflow.compile()
 
@@ -88,6 +119,139 @@ class LangGraphApp:
             summary = f"{first_line[:120]}{'...' if len(first_line) > 120 else ''}"
             return f"  -> 🛠️  工具返回 ({msg.name.replace('__', '.')[:30]}): {summary}"
         return "  -> ❔ 未知消息"
+
+    async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        if state.get('analysis') and state.get('plan_shared'):
+            return {}
+        latest_user = next((m for m in reversed(state.get('messages', [])) if isinstance(m, HumanMessage)), None)
+        if not latest_user:
+            return {}
+        analysis = self.slot_filler.analyze(latest_user.content)
+        plan = self.slot_filler.generate_plan(
+            analysis,
+            {
+                'geo_cache': self.session_context.get('geo_cache', {}),
+                'station_codes': self.session_context.get('station_codes', {}),
+            },
+        )
+        adjusted_plan = self._apply_strategy_bias(plan, analysis.category)
+        plan_summary = self._summarize_plan(latest_user.content, adjusted_plan)
+        messages: List[BaseMessage] = []
+        if plan_summary:
+            messages.append(SystemMessage(content=plan_summary))
+        if adjusted_plan:
+            conversation_id = self.last_query or latest_user.content
+            self.telemetry_recorder.record_plan(conversation_id, adjusted_plan)
+        return {
+            'analysis': asdict(analysis),
+            'plan': adjusted_plan,
+            'plan_shared': bool(messages),
+            'messages': messages,
+        }
+
+    async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        if category:
+            self.model_policy.apply(category, self.llm_manager)
+        else:
+            self.model_policy.ensure_default(self.llm_manager)
+        return {}
+
+    def _sorted_tools_for_llm(self, category: Optional[str]) -> List[Dict[str, Any]]:
+        ranked_tools: List[Tuple[float, Dict[str, Any]]] = []
+        for server, tool_dict in self.mcp_manager.tools_cache.items():
+            for tool_name, info in tool_dict.items():
+                full_name = f"{server}__{tool_name}"
+                if full_name in self.disabled_tools:
+                    continue
+                bias = self.strategy_store.tool_bias(full_name, category)
+                ranked_tools.append((bias, {
+                    'type': 'function',
+                    'function': {
+                        'name': full_name,
+                        'description': info.get('description'),
+                        'parameters': info.get('schema'),
+                    },
+                }))
+        ranked_tools.sort(key=lambda item: item[0], reverse=True)
+        return [spec for _, spec in ranked_tools]
+
+    def _apply_strategy_bias(self, plan: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
+        adjusted: List[Dict[str, Any]] = []
+        for item in plan:
+            entry = dict(item)
+            bias = self.strategy_store.tool_bias(entry.get('tool', ''), category)
+            entry['adjusted_priority'] = round(entry.get('priority', 0.0) + bias, 4)
+            adjusted.append(entry)
+        adjusted.sort(key=lambda x: x.get('adjusted_priority', x.get('priority', 0.0)), reverse=True)
+        return adjusted
+
+    def _summarize_plan(self, query: str, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ''
+        lines = ['⚙️ 规划摘要', f'- 用户需求: {query}']
+        for idx, item in enumerate(plan[:6], start=1):
+            tool_readable = item.get('tool', '').replace('__', '.')
+            args_preview = json.dumps(item.get('args', {}), ensure_ascii=False)
+            priority = item.get('adjusted_priority', item.get('priority', 0.0))
+            lines.append(f'- 步骤{idx}: {tool_readable} (优先级 {priority:.2f}) -> {args_preview}')
+        if len(plan) > 6:
+            lines.append(f'- 其余 {len(plan) - 6} 个步骤已记录，将在需要时并行执行。')
+        lines.append('- 原则: 避免串行重复调用，按优先级并行完成目标。')
+        return '\n'.join(lines)
+
+    async def validator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
+        should_loop = state.get('last_cycle_had_tools', False)
+        if not should_loop:
+            return {'validation_feedback': [], 'last_cycle_had_tools': False}
+        ai_message, tool_messages = self._find_last_tool_cycle(state)
+        if not ai_message or not tool_messages:
+            return {'validation_feedback': [], 'last_cycle_had_tools': False}
+        tool_calls = self._get_tool_calls_from_message(ai_message)
+        feedback: List[Dict[str, Any]] = []
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        for tool_msg in tool_messages:
+            original_call = next((tc for tc in tool_calls if tc.get('id') == tool_msg.tool_call_id), None)
+            if not original_call:
+                continue
+            try:
+                parsed = json.loads(tool_msg.content)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            candidates = self._extract_result_candidates(parsed.get('result'))
+            context = QueryContext(
+                original_query=self.last_query,
+                tool_name=original_call.get('name', ''),
+                tool_args=original_call.get('args', {}),
+                previous_results=[],
+                conversation_history=state['messages'],
+            )
+            selected, validation = await self.validation_engine.validate_and_select(
+                original_call.get('name', ''), candidates, context
+            )
+            feedback.append({
+                'tool': original_call.get('name', ''),
+                'is_valid': validation.is_valid,
+                'confidence': validation.confidence,
+                'issues': validation.issues,
+                'selection_reason': validation.selection_reason,
+            })
+            self.strategy_store.record_outcome(
+                original_call.get('name', ''),
+                category,
+                validation.is_valid,
+                validation.confidence,
+            )
+        if feedback:
+            lines = ['\n--- ✅ [验证反馈] ---']
+            for item in feedback:
+                status = '通过' if item['is_valid'] else '需关注'
+                lines.append(f"  -> {item['tool'].replace('__', '.')}: {status} (置信度 {item['confidence']:.2f})")
+            await self._log_update('log', '\n'.join(lines), queue)
+        return {'validation_feedback': feedback, 'last_cycle_had_tools': True}
 
     def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
         return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
@@ -118,42 +282,47 @@ class LangGraphApp:
         return "continue"
 
     async def router_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-        # 清空上一轮的停滞原因
         state['stagnation_reason'] = None
-        queue = config.get("configurable", {}).get("update_queue")
+        queue = config.get('configurable', {}).get('update_queue')
         await self._log_update('progress', '🧠 正在思考...', queue)
-        log_lines = ["\n--- 🧠 [路由节点] ---"]
-        relevant_messages = []
+        log_lines = ['\n--- 🧠 [路由节点] ---']
+        relevant_messages: List[BaseMessage] = []
         if state['messages']:
-            relevant_messages.append(state['messages'][0]) 
-            if len(state['messages']) > 1: relevant_messages.append(state['messages'][1])
-            if len(state['messages']) > 3: relevant_messages.extend(state['messages'][-2:])
+            relevant_messages.append(state['messages'][0])
+            if len(state['messages']) > 1:
+                relevant_messages.append(state['messages'][1])
+            if len(state['messages']) > 3:
+                relevant_messages.extend(state['messages'][-2:])
         log_lines.append(f"  -> 输入: (共 {len(state['messages'])} 条消息)")
-        unique_msgs_for_log = []
+        unique_msgs_for_log: List[BaseMessage] = []
         for msg in relevant_messages:
-            if msg not in unique_msgs_for_log: unique_msgs_for_log.append(msg)
-        is_first_round = len(state["messages"]) <= 2
+            if msg not in unique_msgs_for_log:
+                unique_msgs_for_log.append(msg)
+        is_first_round = len(state['messages']) <= 2
         for msg in unique_msgs_for_log:
             if isinstance(msg, SystemMessage) and not is_first_round:
                 continue
             log_lines.append(self._summarize_message_for_log(msg))
-        tools_for_llm = []
-        for server, tool_dict in self.mcp_manager.tools_cache.items():
-            for tool_name, info in tool_dict.items():
-                full_name = f"{server}__{tool_name}"
-                if full_name in self.disabled_tools:
-                    continue
-                tools_for_llm.append({"type": "function", "function": {"name": full_name, "description": info.get("description"), "parameters": info.get("schema")}})
-        response = await self.llm_manager.tool_router_completion(messages=state['messages'], tools=tools_for_llm)
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        pending_hints = state.get('pending_tool_hints', [])
+        hint_messages: List[BaseMessage] = []
+        if pending_hints:
+            hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
+        tools_for_llm = self._sorted_tools_for_llm(category)
+        response = await self.llm_manager.tool_router_completion(
+            messages=state['messages'] + hint_messages,
+            tools=tools_for_llm,
+        )
         tool_calls = self._get_tool_calls_from_message(response)
         if tool_calls:
-            tool_names = [tc.get('name', 'unknown_tool').replace("__", ".") for tc in tool_calls]
+            tool_names = [tc.get('name', 'unknown_tool').replace('__', '.') for tc in tool_calls]
             log_lines.append(f"  <- 决策: 调用工具 -> [{', '.join(tool_names)}]")
         else:
-            log_lines.append("  <- 决策: 信息充足，生成最终回答")
+            log_lines.append('  <- 决策: 信息充足，生成最终回答')
             await self._log_update('progress', '💬 正在生成最终回答...', queue)
         await self._log_update('log', '\n'.join(log_lines), queue)
-        return {"messages": [response]}
+        return {'messages': [response], 'pending_tool_hints': [], 'last_cycle_had_tools': bool(tool_calls)}
 
 
     def _extract_province_and_institution(self, query: str) -> tuple:
@@ -189,6 +358,103 @@ class LangGraphApp:
         
         return detected_province, expected_city, is_provincial_institution
     
+    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any]):
+        if not result.get('success'):
+            return
+        if tool_name == 'amap__maps_geo' and isinstance(result.get('result'), dict):
+            key = args.get('address') or args.get('origin') or args.get('destination')
+            if key:
+                self.session_context.setdefault('geo_cache', {})[key] = result['result']
+        if tool_name.startswith('12306__'):
+            payload = result.get('result')
+            if isinstance(payload, dict):
+                station_map = self.session_context.setdefault('station_codes', {})
+                for item in payload.values():
+                    if isinstance(item, dict):
+                        name = item.get('name') or item.get('station')
+                        code = item.get('code')
+                        if name and code:
+                            station_map[name] = code
+
+
+    async def _enhance_station_code_result(self, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+        """Detect partial failures in city-based station code lookup and fall back to a name-based lookup."""
+        if not isinstance(result, dict):
+            return result
+
+        payload = result.get('result')
+        fallback_needed = False
+        missing_names: List[str] = []
+
+        if result.get('success'):
+            if isinstance(payload, dict):
+                if not payload:
+                    fallback_needed = True
+                else:
+                    for name, info in payload.items():
+                        if isinstance(info, dict) and info.get('error'):
+                            missing_names.append(name)
+                    fallback_needed = bool(missing_names)
+            elif isinstance(payload, str) and ('未检索到' in payload or '未找到' in payload):
+                fallback_needed = True
+        else:
+            fallback_needed = True
+
+        if not fallback_needed:
+            return result
+
+        station_names_arg = args.get('citys') or ''
+        if missing_names:
+            names_list = missing_names
+        else:
+            names_list = [name.strip() for name in str(station_names_arg).split('|') if name.strip()]
+        names_list = list(dict.fromkeys(names_list))
+
+        if not names_list:
+            return result
+
+        fallback_args = {'stationNames': '|'.join(names_list)}
+        fallback_result = await self.mcp_manager.call_tool('12306', 'get-station-code-by-names', fallback_args)
+
+        if fallback_result.get('success'):
+            merged_payload: Dict[str, Any] = {}
+            if isinstance(payload, dict):
+                for name, info in payload.items():
+                    if isinstance(info, dict) and not info.get('error'):
+                        merged_payload[name] = info
+            fallback_payload = fallback_result.get('result')
+            if isinstance(fallback_payload, dict):
+                for name, info in fallback_payload.items():
+                    merged_payload[name] = info
+            enhanced = dict(result)
+            enhanced['success'] = True
+            enhanced['result'] = merged_payload
+            enhanced['intelligent_fallback'] = True
+            enhanced['fallback_reason'] = 'STATION_CODE_CITY_LOOKUP_INCOMPLETE'
+            enhanced['fallback_source'] = '12306__get-station-code-by-names'
+            enhanced['fallback_args'] = fallback_args
+            unresolved = [name for name in names_list if name not in merged_payload]
+            if unresolved:
+                enhanced['unresolved_names'] = unresolved
+            enhanced['response_time'] = round((result.get('response_time') or 0.0) + (fallback_result.get('response_time') or 0.0), 4)
+            enhanced['timestamp'] = fallback_result.get('timestamp') or result.get('timestamp')
+            return enhanced
+
+        failure = {
+            'success': False,
+            'error_type': fallback_result.get('error_type') or result.get('error_type') or 'FALLBACK_FAILURE',
+            'error_details': fallback_result.get('error_details') or fallback_result.get('error') or '站点名称检索失败',
+            'fallback_attempted': True,
+            'fallback_source': '12306__get-station-code-by-names',
+            'fallback_args': fallback_args,
+            'original_result': result,
+            'timestamp': fallback_result.get('timestamp'),
+            'response_time': fallback_result.get('response_time'),
+            'server': '12306',
+            'tool': 'get-station-code-by-names'
+        }
+        return failure
+
     def _validate_geo_result_with_common_sense(self, query: str, geo_result: dict) -> dict:
         """使用地理常识验证geo_result，如果不合理则标记需要回落"""
         
@@ -280,6 +546,9 @@ class LangGraphApp:
 
         result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
 
+        if server_name == "12306" and tool_name == "get-station-code-of-citys":
+            result = await self._enhance_station_code_result(tool_args, result)
+
         if server_name == "amap" and tool_name == "maps_geo":
             original_query = tool_args.get("address", "")
             validated_result = self._validate_geo_result_with_common_sense(original_query, result)
@@ -300,6 +569,8 @@ class LangGraphApp:
                     result = validated_result
             else:
                 result = validated_result
+
+        await self._record_session_context(tool_name_full, result, tool_args)
 
         metrics = {
             "tool": tool_name_full,
@@ -492,19 +763,18 @@ class LangGraphApp:
         
         return integrated
 
-    async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, List[ToolMessage]]:
-        queue = config.get("configurable", {}).get("update_queue")
+    async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
         last_message = state['messages'][-1]
         tool_calls = self._get_tool_calls_from_message(last_message)
         if not tool_calls:
-            return {"messages": []}
-        progress_msg = f"⏳ 正在并行调用 {len(tool_calls)} 个工具..."
-        await self._log_update('progress', progress_msg, queue)
+            return {'messages': [], 'telemetry': state.get('telemetry', {}), 'plan': state.get('plan', []), 'pending_tool_hints': state.get('pending_tool_hints', []), 'last_cycle_had_tools': False}
+        await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
         if queue:
             await asyncio.sleep(0.1)
         tasks = [self._execute_single_tool(tc) for tc in tool_calls]
         results = await asyncio.gather(*tasks)
-        log_lines = ["\n--- 🛠️  [并行执行节点] ---"]
+        log_lines = ['\n--- 🛠️  [并行执行节点] ---']
         tool_messages: List[ToolMessage] = []
         telemetry_state = dict(state.get('telemetry', {}))
         invocations = list(telemetry_state.get('tool_invocations', []))
@@ -516,9 +786,52 @@ class LangGraphApp:
             metrics = log_entry.get('metrics')
             if metrics:
                 invocations.append(metrics)
-        telemetry_state['tool_invocations'] = invocations[-100:]
+        telemetry_state['tool_invocations'] = invocations[-200:]
         await self._log_update('log', '\n'.join(log_lines), queue)
-        return {"messages": tool_messages, "telemetry": telemetry_state}
+        should_batch, pattern, batch_data = self.batch_enhancer.should_enable_batch_processing(tool_messages)
+        plan_updates: List[Dict[str, Any]] = []
+        new_hints: List[str] = []
+        if should_batch and pattern:
+            generated_calls = self.batch_enhancer.generate_batch_tool_calls(pattern, batch_data, user_query=self.last_query)
+            if generated_calls:
+                normalized: List[Tuple[Optional[str], Dict[str, Any]]] = []
+                for call in generated_calls:
+                    call_name = getattr(call, 'name', None)
+                    call_args = getattr(call, 'args', None)
+                    if call_name is None and isinstance(call, dict):
+                        call_name = call.get('name')
+                    if call_args is None:
+                        call_args = call.get('args', {}) if isinstance(call, dict) else {}
+                    normalized.append((call_name or pattern.detail_tool, call_args))
+                    plan_updates.append({
+                        'tool': call_name or pattern.detail_tool,
+                        'args': call_args,
+                        'priority': 3.5,
+                        'metadata': {'source': 'batch_enhancer'},
+                    })
+                readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
+                new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
+        merged_plan = list(state.get('plan', []))
+        if plan_updates:
+            merged_plan.extend(plan_updates)
+            analysis = state.get('analysis') or {}
+            category = analysis.get('category') if isinstance(analysis, dict) else None
+            merged_plan = self._apply_strategy_bias(merged_plan, category)
+        pending_hints = list(state.get('pending_tool_hints', []))
+        for hint in new_hints:
+            if hint and hint not in pending_hints:
+                pending_hints.append(hint)
+        if results:
+            self.telemetry_recorder.record_execution(invocations[-len(results):])
+        return {
+            'messages': tool_messages,
+            'telemetry': telemetry_state,
+            'plan': merged_plan,
+            'pending_tool_hints': pending_hints,
+            'last_cycle_had_tools': True,
+        }
+
+
 
 
 
@@ -547,6 +860,19 @@ class LangGraphApp:
         tool_messages = messages[last_ai_message_idx + 1:]
         if not all(isinstance(m, ToolMessage) for m in tool_messages): return None, []
         return messages[last_ai_message_idx], tool_messages
+
+    def _extract_result_candidates(self, payload: Any) -> List[Any]:
+        if payload is None:
+            return []
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            for key in ['pois', 'results', 'items', 'data', 'list']:
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return value
+        return [payload]
+
 
     def _analyze_tool_results(self, ai_message: AIMessage, tool_messages: List[ToolMessage]) -> Dict[str, Any]:
         analysis = {'had_success': False, 'first_failure_signature': None, 'new_signatures': []}
@@ -584,14 +910,22 @@ class LangGraphApp:
                 return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
 
     async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-        queue = config.get("configurable", {}).get("update_queue")
+        queue = config.get('configurable', {}).get('update_queue')
         await self._log_stagnation_status(state, queue)
         ai_message, tool_messages = self._find_last_tool_cycle(state)
-        if not ai_message or not tool_messages: return {}
+        if not ai_message or not tool_messages:
+            return {'last_cycle_had_tools': False}
         analysis_results = self._analyze_tool_results(ai_message, tool_messages)
-        return await self._update_failure_state(state, analysis_results, queue)
+        updates = await self._update_failure_state(state, analysis_results, queue)
+        if updates is None:
+            updates = {}
+        updates['last_cycle_had_tools'] = False
+        return updates
 
     async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
+        if not self.plugins_initialized:
+            await self.plugin_manager.initialize_all()
+            self.plugins_initialized = True
         if not self.conversation_history:
             system_prompt = (
                 "你是一个追求极致效率和高稳定性的顶级智能助手。"
@@ -615,7 +949,21 @@ class LangGraphApp:
             self.conversation_history.append(SystemMessage(content=system_prompt))
         self.conversation_history.append(HumanMessage(content=user_query))
         self.runtime_tool_cache = {}
-        graph_input_state: AgentState = {"messages": self.conversation_history, "last_tool_signature": None, "consecutive_failures": 0, "call_history": [], "stagnation_reason": None, "telemetry": {"tool_invocations": []}}
+        self.last_query = user_query
+        graph_input_state: AgentState = {
+            'messages': self.conversation_history,
+            'last_tool_signature': None,
+            'consecutive_failures': 0,
+            'call_history': [],
+            'stagnation_reason': None,
+            'telemetry': {'tool_invocations': []},
+            'analysis': None,
+            'plan': [],
+            'plan_shared': False,
+            'pending_tool_hints': [],
+            'validation_feedback': [],
+            'last_cycle_had_tools': False,
+        }
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
@@ -638,4 +986,12 @@ class LangGraphApp:
             tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
             current_model = self.llm_manager.get_current_model()
             provider_name = current_model.name if current_model else "unknown"
-            return {"query": user_query, "llm_provider": provider_name, "tools_used": tools_used, "response": final_response_content, "telemetry": self.last_run_telemetry}
+            return {
+                'query': user_query,
+                'llm_provider': provider_name,
+                'tools_used': tools_used,
+                'response': final_response_content,
+                'telemetry': self.last_run_telemetry,
+                'plan': final_state.get('plan', []),
+                'validation_feedback': final_state.get('validation_feedback', []),
+            }
