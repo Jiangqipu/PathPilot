@@ -1,0 +1,14 @@
+{
+  "max_hint_items": 3,
+  "telemetry_max_items": 12,
+  "status_labels": {
+    "pending": "待执行",
+    "succeeded": "已完成",
+    "failed": "需关注"
+  },
+  "hint_templates": {
+    "pending": "计划任务：调用 {tool}，参数 {args}",
+    "failed": "计划任务失败：重新评估 {tool} 参数 {args}。上次错误：{error}",
+    "default": "计划任务：调用 {tool}"
+  }
+}

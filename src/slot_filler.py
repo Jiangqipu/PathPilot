@@ -119,11 +119,9 @@ class SlotFiller:
         match = pattern.search(query)
         if not match:
             return None, None
-        origin = match.group("origin").strip()
-        destination = match.group("dest").strip()
-        # 清理助词
-        origin = origin.rstrip("的")
-        destination = destination.rstrip("的")
+        origin = match.group("origin").strip().rstrip("的")
+        destination = match.group("dest").strip().rstrip("的")
+        destination = self._refine_destination_phrase(destination)
         return origin or None, destination or None
 
     def _extract_weather_location(self, query: str) -> Optional[str]:
@@ -132,8 +130,20 @@ class SlotFiller:
             location = match.group(1)
             for token in ["今天", "明天", "后天", "本周", "周", "星期"]:
                 location = location.replace(token, "")
-            return location.strip() or None
+            location = location.rstrip('的').strip()
+            return location or None
         return None
+
+    def _refine_destination_phrase(self, text: Optional[str]) -> Optional[str]:
+        if not text:
+            return None
+        cleaned = text.strip()
+        # 去掉"附近"之后的限定词和常见后缀
+        if '附近' in cleaned:
+            cleaned = cleaned.split('附近', 1)[0]
+        cleaned = re.sub(r'(?:的)?(行程|路线|攻略|酒店|住宿|安排)$', '', cleaned)
+        cleaned = cleaned.rstrip('的').strip()
+        return cleaned or text.strip()
 
     def _extract_hotel_target(self, query: str, destination: Optional[str]) -> Optional[str]:
         if destination:
@@ -247,13 +257,17 @@ class SlotFiller:
                 if analysis.features:
                     keywords += " " + " ".join(analysis.features)
                 keywords += " 酒店"
+                text_args = {"keywords": keywords}
+                city_for_search = slots.get("destination_city") or self._extract_city(slots.get("destination_address", ""))
+                city_for_search = self._sanitize_city_field(city_for_search)
+                if city_for_search:
+                    text_args["city"] = city_for_search
+                    text_args["citylimit"] = True
+                else:
+                    text_args["citylimit"] = False
                 plan.append(self._plan_item(
                     tool="amap__maps_text_search",
-                    args={
-                        "keywords": keywords,
-                        "city": slots.get("destination_city") or slots.get("destination_address"),
-                        "citylimit": True,
-                    },
+                    args=text_args,
                     priority=4.0,
                     metadata={"type": "hotel_search"}
                 ))
@@ -305,9 +319,17 @@ class SlotFiller:
             keywords = slots.get("hotel_target") or slots.get("destination_address") or analysis.original_query
             if features := analysis.features:
                 keywords += " " + " ".join(features)
+            text_args = {"keywords": keywords}
+            city_for_search = slots.get("destination_city") or self._extract_city(keywords)
+            city_for_search = self._sanitize_city_field(city_for_search)
+            if city_for_search:
+                text_args["city"] = city_for_search
+                text_args["citylimit"] = True
+            else:
+                text_args["citylimit"] = False
             plan.append(self._plan_item(
                 tool="amap__maps_text_search",
-                args={"keywords": keywords, "citylimit": False},
+                args=text_args,
                 priority=4.0,
                 metadata={"type": "hotel_search"}
             ))
@@ -352,10 +374,21 @@ class SlotFiller:
 
         return plan
 
+    def _sanitize_city_field(self, city: Optional[str]) -> Optional[str]:
+        if not city:
+            return None
+        cleaned = city.strip()
+        if cleaned.endswith(('景区', '园区', '校区', '风景区')):
+            return None
+        if cleaned.endswith('市') and len(cleaned) > 1:
+            cleaned = cleaned[:-1]
+        return cleaned or None
+
     def _geo_args(self, address: str, city: Optional[str]) -> Dict[str, Any]:
         args = {"address": address}
-        if city:
-            args["city"] = city.replace("市", "")
+        normalized_city = self._sanitize_city_field(city)
+        if normalized_city:
+            args["city"] = normalized_city
         return args
 
     def _plan_item(self, tool: str, args: Dict[str, Any], priority: float, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -23,6 +23,7 @@ from src.batch_processing_enhancer import BatchProcessingEnhancer
 from src.universal_validator import UniversalValidationEngine, QueryContext
 from src.model_policy import ModelPolicy
 from src.plugins.plugin_manager import PluginManager
+from src.plan_manager import PlanManager
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -55,6 +56,7 @@ class LangGraphApp:
         self.disabled_tools = {"amap__maps_schema_personal_map"}
         self.slot_filler = SlotFiller()
         self.strategy_store = StrategyStore()
+        self.plan_manager = PlanManager()
         self.telemetry_recorder = TelemetryRecorder()
         self.batch_enhancer = BatchProcessingEnhancer()
         self.validation_engine = UniversalValidationEngine()
@@ -127,26 +129,34 @@ class LangGraphApp:
         if not latest_user:
             return {}
         analysis = self.slot_filler.analyze(latest_user.content)
-        plan = self.slot_filler.generate_plan(
+        raw_plan = self.slot_filler.generate_plan(
             analysis,
             {
                 'geo_cache': self.session_context.get('geo_cache', {}),
                 'station_codes': self.session_context.get('station_codes', {}),
             },
         )
-        adjusted_plan = self._apply_strategy_bias(plan, analysis.category)
-        plan_summary = self._summarize_plan(latest_user.content, adjusted_plan)
+        biased_plan = self._apply_strategy_bias(raw_plan, analysis.category)
+        normalized_plan = self.plan_manager.prepare_initial_plan(biased_plan)
+        plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
         messages: List[BaseMessage] = []
         if plan_summary:
             messages.append(SystemMessage(content=plan_summary))
-        if adjusted_plan:
+        if normalized_plan:
             conversation_id = self.last_query or latest_user.content
-            self.telemetry_recorder.record_plan(conversation_id, adjusted_plan)
+            self.telemetry_recorder.record_plan(conversation_id, normalized_plan)
+            self.telemetry_recorder.record_plan_state(
+                conversation_id,
+                'intent_analysis',
+                self.plan_manager.telemetry_payload(normalized_plan),
+            )
+        initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
         return {
             'analysis': asdict(analysis),
-            'plan': adjusted_plan,
+            'plan': normalized_plan,
             'plan_shared': bool(messages),
             'messages': messages,
+            'pending_tool_hints': initial_hints,
         }
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
@@ -190,12 +200,18 @@ class LangGraphApp:
     def _summarize_plan(self, query: str, plan: List[Dict[str, Any]]) -> str:
         if not plan:
             return ''
-        lines = ['⚙️ 规划摘要', f'- 用户需求: {query}']
+        lines = ["⚙️ 规划摘要", f"- 用户需求: {query}"]
         for idx, item in enumerate(plan[:6], start=1):
             tool_readable = item.get('tool', '').replace('__', '.')
             args_preview = json.dumps(item.get('args', {}), ensure_ascii=False)
             priority = item.get('adjusted_priority', item.get('priority', 0.0))
-            lines.append(f'- 步骤{idx}: {tool_readable} (优先级 {priority:.2f}) -> {args_preview}')
+            status_key = item.get('status', self.plan_manager.STATUS_PENDING)
+            status_text = self.plan_manager.status_label(status_key)
+            lines.append(f'- 步骤{idx}: {tool_readable} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
+            if status_key == self.plan_manager.STATUS_FAILED and item.get('last_error'):
+                error = str(item['last_error'])
+                snippet = error if len(error) <= 60 else f"{error[:57]}..."
+                lines.append(f'  · 上次错误: {snippet}')
         if len(plan) > 6:
             lines.append(f'- 其余 {len(plan) - 6} 个步骤已记录，将在需要时并行执行。')
         lines.append('- 原则: 避免串行重复调用，按优先级并行完成目标。')
@@ -305,10 +321,15 @@ class LangGraphApp:
             log_lines.append(self._summarize_message_for_log(msg))
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
-        pending_hints = state.get('pending_tool_hints', [])
+        pending_hints = list(state.get('pending_tool_hints', []))
+        plan_hints = self.plan_manager.collect_hints(state.get('plan', []))
+        for hint in plan_hints:
+            if hint not in pending_hints:
+                pending_hints.append(hint)
         hint_messages: List[BaseMessage] = []
         if pending_hints:
             hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
+            log_lines.append(f"  -> 计划提示: {', '.join(pending_hints[:3])}")
         tools_for_llm = self._sorted_tools_for_llm(category)
         response = await self.llm_manager.tool_router_completion(
             messages=state['messages'] + hint_messages,
@@ -811,18 +832,25 @@ class LangGraphApp:
                     })
                 readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
                 new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
-        merged_plan = list(state.get('plan', []))
-        if plan_updates:
-            merged_plan.extend(plan_updates)
-            analysis = state.get('analysis') or {}
-            category = analysis.get('category') if isinstance(analysis, dict) else None
-            merged_plan = self._apply_strategy_bias(merged_plan, category)
-        pending_hints = list(state.get('pending_tool_hints', []))
-        for hint in new_hints:
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        if plan_updates and category:
+            plan_updates = self._apply_strategy_bias(plan_updates, category)
+        merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
+        merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages)
+        plan_hints = self.plan_manager.collect_hints(merged_plan)
+        pending_hints = []
+        for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
             if hint and hint not in pending_hints:
                 pending_hints.append(hint)
         if results:
             self.telemetry_recorder.record_execution(invocations[-len(results):])
+        conversation_id = self.last_query or (state.get('messages')[0].content if state.get('messages') else 'unknown')
+        self.telemetry_recorder.record_plan_state(
+            conversation_id,
+            'executor',
+            self.plan_manager.telemetry_payload(merged_plan),
+        )
         return {
             'messages': tool_messages,
             'telemetry': telemetry_state,
