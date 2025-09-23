@@ -485,43 +485,63 @@ class LangGraphApp:
         if not names_list:
             return result
 
-        fallback_args = {'stationNames': '|'.join(names_list)}
-        fallback_result = await self.mcp_manager.call_tool('12306', 'get-station-code-by-names', fallback_args)
+        fallback_attempt_args: List[Dict[str, Any]] = []
+        aggregated_payload: Dict[str, Any] = {}
+        combined_response_time = result.get('response_time') or 0.0
+        latest_timestamp = result.get('timestamp')
+        last_failure: Optional[Dict[str, Any]] = None
+        last_attempt: Optional[Dict[str, Any]] = None
 
-        if fallback_result.get('success'):
+        for candidate in names_list:
+            single_args = {'name': candidate}
+            fallback_attempt_args.append(single_args)
+            attempt_result = await self.mcp_manager.call_tool('12306', 'get-station-code-by-names', single_args)
+            last_attempt = attempt_result
+            if attempt_result.get('success'):
+                payload_block = attempt_result.get('result')
+                if isinstance(payload_block, dict):
+                    for key, info in payload_block.items():
+                        aggregated_payload[key] = info
+                combined_response_time += attempt_result.get('response_time') or 0.0
+                latest_timestamp = attempt_result.get('timestamp') or latest_timestamp
+            else:
+                last_failure = attempt_result
+
+        if aggregated_payload:
             merged_payload: Dict[str, Any] = {}
             if isinstance(payload, dict):
                 for name, info in payload.items():
                     if isinstance(info, dict) and not info.get('error'):
                         merged_payload[name] = info
-            fallback_payload = fallback_result.get('result')
-            if isinstance(fallback_payload, dict):
-                for name, info in fallback_payload.items():
-                    merged_payload[name] = info
+            for name, info in aggregated_payload.items():
+                merged_payload[name] = info
             enhanced = dict(result)
             enhanced['success'] = True
             enhanced['result'] = merged_payload
             enhanced['intelligent_fallback'] = True
             enhanced['fallback_reason'] = 'STATION_CODE_CITY_LOOKUP_INCOMPLETE'
             enhanced['fallback_source'] = '12306__get-station-code-by-names'
-            enhanced['fallback_args'] = fallback_args
+            enhanced['fallback_args'] = {'name': names_list[0]} if len(names_list) == 1 else {'names': names_list}
+            enhanced['fallback_attempts'] = fallback_attempt_args
             unresolved = [name for name in names_list if name not in merged_payload]
             if unresolved:
                 enhanced['unresolved_names'] = unresolved
-            enhanced['response_time'] = round((result.get('response_time') or 0.0) + (fallback_result.get('response_time') or 0.0), 4)
-            enhanced['timestamp'] = fallback_result.get('timestamp') or result.get('timestamp')
+            enhanced['response_time'] = round(combined_response_time, 4)
+            enhanced['timestamp'] = latest_timestamp or result.get('timestamp')
             return enhanced
 
+        failure_source = last_failure or last_attempt or {}
         failure = {
             'success': False,
-            'error_type': fallback_result.get('error_type') or result.get('error_type') or 'FALLBACK_FAILURE',
-            'error_details': fallback_result.get('error_details') or fallback_result.get('error') or '站点名称检索失败',
+            'error_type': failure_source.get('error_type') or result.get('error_type') or 'FALLBACK_FAILURE',
+            'error_details': failure_source.get('error_details') or failure_source.get('error') or '站点名称检索失败',
             'fallback_attempted': True,
             'fallback_source': '12306__get-station-code-by-names',
-            'fallback_args': fallback_args,
+            'fallback_args': {'name': names_list[0]} if len(names_list) == 1 else {'names': names_list},
+            'fallback_attempts': fallback_attempt_args,
             'original_result': result,
-            'timestamp': fallback_result.get('timestamp'),
-            'response_time': fallback_result.get('response_time'),
+            'timestamp': failure_source.get('timestamp'),
+            'response_time': failure_source.get('response_time'),
             'server': '12306',
             'tool': 'get-station-code-by-names'
         }
@@ -794,8 +814,12 @@ class LangGraphApp:
         """整合并行查询结果，供LLM智能选择"""
         
                 
+        overall_success = any(
+            isinstance(result_info.get("result"), dict) and result_info["result"].get("success")
+            for result_info in results
+        )
         integrated = {
-            "success": True,
+            "success": overall_success,
             "parallel_verification": True,
             "query_info": {
                 "original_args": original_args,
