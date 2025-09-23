@@ -838,6 +838,28 @@ class LangGraphApp:
             plan_updates = self._apply_strategy_bias(plan_updates, category)
         merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
         merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages)
+        fallback_updates: List[Dict[str, Any]] = []
+        for plan_item in merged_plan:
+            if plan_item.get('tool') == 'amap__maps_geo' and plan_item.get('status') == self.plan_manager.STATUS_FAILED:
+                metadata = plan_item.setdefault('metadata', {})
+                if metadata.get('fallback_added'):
+                    continue
+                fallback_args = self._convert_geo_to_text_args(plan_item.get('args', {}))
+                if not fallback_args:
+                    continue
+                metadata['fallback_added'] = True
+                metadata['suppress_hint'] = True
+                fallback_updates.append({
+                    'tool': 'amap__maps_text_search',
+                    'args': fallback_args,
+                    'priority': plan_item.get('priority', 3.0),
+                    'metadata': {
+                        'source': 'geo_fallback',
+                        'origin_tool': 'amap__maps_geo',
+                    },
+                })
+        if fallback_updates:
+            merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
         plan_hints = self.plan_manager.collect_hints(merged_plan)
         pending_hints = []
         for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):

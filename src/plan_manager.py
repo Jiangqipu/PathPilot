@@ -95,10 +95,12 @@ class PlanManager:
             if payload.get("success") is True:
                 item["status"] = self.STATUS_SUCCEEDED
                 item.pop("last_error", None)
+                item.pop("last_error_type", None)
                 item["last_result_excerpt"] = self._summarize(payload.get("result"))
             elif payload.get("success") is False:
                 item["status"] = self.STATUS_FAILED
                 item["last_error"] = payload.get("error") or payload.get("error_details") or payload.get("message")
+                item["last_error_type"] = payload.get("error_type")
             else:
                 item["last_result_excerpt"] = self._summarize(payload)
         return normalized
@@ -109,6 +111,9 @@ class PlanManager:
         ranked: List[tuple[float, str]] = []
         for item in normalized:
             status = item.get("status", self.STATUS_PENDING)
+            metadata = item.get("metadata", {})
+            if metadata.get("suppress_hint"):
+                continue
             if status == self.STATUS_SUCCEEDED:
                 continue
             priority = float(item.get("adjusted_priority", item.get("priority", 0.0)) or 0.0)
