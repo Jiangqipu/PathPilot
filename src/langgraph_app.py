@@ -379,13 +379,64 @@ class LangGraphApp:
         
         return detected_province, expected_city, is_provincial_institution
     
-    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any]):
+    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None):
         if not result.get('success'):
             return
+
+        slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
+        geo_cache = self.session_context.setdefault('geo_cache', {})
+
         if tool_name == 'amap__maps_geo' and isinstance(result.get('result'), dict):
-            key = args.get('address') or args.get('origin') or args.get('destination')
-            if key:
-                self.session_context.setdefault('geo_cache', {})[key] = result['result']
+            payload = result.get('result', {})
+            entry: Optional[Dict[str, Any]] = None
+            results = payload.get('results')
+            if isinstance(results, list) and results:
+                primary = results[0]
+                location = primary.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'name': primary.get('name'),
+                        'address': primary.get('formatted_address') or primary.get('address') or args.get('address'),
+                        'source': 'maps_geo',
+                        'raw': payload,
+                    }
+            else:
+                location = payload.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'source': 'maps_geo',
+                        'raw': payload,
+                    }
+            if entry:
+                if slot_key:
+                    geo_cache[slot_key] = entry
+                else:
+                    key = args.get('address') or args.get('origin') or args.get('destination')
+                    if key:
+                        geo_cache[key] = entry
+
+        elif tool_name == 'amap__maps_text_search':
+            pois = result.get('result', {}).get('pois')
+            if isinstance(pois, list) and pois:
+                primary = pois[0]
+                location = primary.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'name': primary.get('name'),
+                        'address': primary.get('address'),
+                        'source': 'maps_text_search',
+                        'raw': primary,
+                    }
+                    if slot_key:
+                        geo_cache[slot_key] = entry
+                    else:
+                        key = primary.get('name') or args.get('keywords')
+                        if key:
+                            geo_cache[key] = entry
+
         if tool_name.startswith('12306__'):
             payload = result.get('result')
             if isinstance(payload, dict):
@@ -513,10 +564,11 @@ class LangGraphApp:
             }
         }
 
-    async def _execute_single_tool(self, tool_call: Dict[str, Any]) -> tuple[Dict, ToolMessage]:
+    async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
         tool_id = tool_call.get("id")
         tool_name_full = tool_call.get("name")
-        tool_args = tool_call.get("args", {})
+        tool_args = tool_call.get("args", {}) or {}
+        plan_metadata = self._lookup_plan_metadata(tool_name_full, tool_args, plan_snapshot)
         log_entry: Dict[str, Any] = {"call": "无效调用", "args": tool_args, "result": "", "metrics": {}}
 
         if not tool_name_full or "__" not in tool_name_full:
@@ -591,7 +643,7 @@ class LangGraphApp:
             else:
                 result = validated_result
 
-        await self._record_session_context(tool_name_full, result, tool_args)
+        await self._record_session_context(tool_name_full, result, tool_args, plan_metadata)
 
         metrics = {
             "tool": tool_name_full,
@@ -614,6 +666,20 @@ class LangGraphApp:
             "metrics": metrics,
         }
         return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
+
+    def _lookup_plan_metadata(self, tool_name: Optional[str], args: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not tool_name or "__" not in tool_name:
+            return None
+        signature = self._create_tool_signature(tool_name, args)
+        for item in plan_snapshot or []:
+            if not isinstance(item, dict):
+                continue
+            plan_tool = item.get('tool')
+            plan_args = item.get('args', {}) or {}
+            if plan_tool and signature == self._create_tool_signature(plan_tool, plan_args):
+                metadata = item.get('metadata')
+                return dict(metadata) if isinstance(metadata, dict) else None
+        return None
 
     async def _execute_with_parallel_verification(self, server_name: str, tool_name: str, tool_args: Dict[str, Any]) -> List[Dict]:
         """执行并行验证：对某些工具自动并行调用相关验证工具"""
@@ -793,7 +859,8 @@ class LangGraphApp:
         await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
         if queue:
             await asyncio.sleep(0.1)
-        tasks = [self._execute_single_tool(tc) for tc in tool_calls]
+        plan_snapshot = list(state.get('plan', []))
+        tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in tool_calls]
         results = await asyncio.gather(*tasks)
         log_lines = ['\n--- 🛠️  [并行执行节点] ---']
         tool_messages: List[ToolMessage] = []
@@ -838,6 +905,7 @@ class LangGraphApp:
             plan_updates = self._apply_strategy_bias(plan_updates, category)
         merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
         merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages)
+        retained_plan: List[Dict[str, Any]] = []
         fallback_updates: List[Dict[str, Any]] = []
         for plan_item in merged_plan:
             if plan_item.get('tool') == 'amap__maps_geo' and plan_item.get('status') == self.plan_manager.STATUS_FAILED:
@@ -846,9 +914,9 @@ class LangGraphApp:
                     continue
                 fallback_args = self._convert_geo_to_text_args(plan_item.get('args', {}))
                 if not fallback_args:
+                    retained_plan.append(plan_item)
                     continue
                 metadata['fallback_added'] = True
-                metadata['suppress_hint'] = True
                 fallback_updates.append({
                     'tool': 'amap__maps_text_search',
                     'args': fallback_args,
@@ -856,9 +924,18 @@ class LangGraphApp:
                     'metadata': {
                         'source': 'geo_fallback',
                         'origin_tool': 'amap__maps_geo',
+                        'slot_key': metadata.get('slot_key'),
                     },
                 })
+                hint_msg = 'geo失败：已改用 amap.maps_text_search 处理相同地址。'
+                if hint_msg not in new_hints:
+                    new_hints.append(hint_msg)
+            else:
+                retained_plan.append(plan_item)
+        merged_plan = retained_plan
         if fallback_updates:
+            if category:
+                fallback_updates = self._apply_strategy_bias(fallback_updates, category)
             merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
         plan_hints = self.plan_manager.collect_hints(merged_plan)
         pending_hints = []
