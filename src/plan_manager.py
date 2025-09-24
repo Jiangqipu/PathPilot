@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 class PlanManager:
@@ -69,9 +69,11 @@ class PlanManager:
         plan: List[Dict[str, Any]],
         tool_calls: List[Dict[str, Any]],
         tool_messages: List[Any],
+        completed_signatures: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Update plan items with execution outcomes."""
         normalized = self._normalize(plan)
+        completed = set(completed_signatures or [])
         call_lookup: Dict[str, Dict[str, Any]] = {}
         for call in tool_calls or []:
             call_id = call.get("id")
@@ -90,6 +92,11 @@ class PlanManager:
             signature = self._signature(item.get("tool"), item.get("args", {}))
             payload = results_by_signature.get(signature)
             if payload is None:
+                if signature in completed:
+                    item["status"] = self.STATUS_SUCCEEDED
+                    item.pop("last_error", None)
+                    item.pop("last_error_type", None)
+                    item.setdefault("last_result_excerpt", "")
                 continue
             item["attempts"] = int(item.get("attempts", 0)) + 1
             if payload.get("success") is True:

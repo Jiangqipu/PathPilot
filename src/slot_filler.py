@@ -308,6 +308,7 @@ class SlotFiller:
                         "date": slots.get("target_date"),
                         "fromStation": station_codes["origin"],
                         "toStation": station_codes["destination"],
+                        "trainFilterFlags": "GCD",
                     },
                     priority=2.5,
                     metadata={"type": "tickets"}
@@ -366,6 +367,7 @@ class SlotFiller:
                         "date": slots.get("target_date"),
                         "fromStation": station_codes["origin"],
                         "toStation": station_codes["destination"],
+                        "trainFilterFlags": "GCD",
                     },
                     priority=3.0,
                     metadata={"type": "tickets"}

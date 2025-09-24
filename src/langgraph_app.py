@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import asyncio
+import traceback
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -24,6 +25,7 @@ from src.universal_validator import UniversalValidationEngine, QueryContext
 from src.model_policy import ModelPolicy
 from src.plugins.plugin_manager import PluginManager
 from src.plan_manager import PlanManager
+from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -46,14 +48,7 @@ class LangGraphApp:
         self.mcp_manager = mcp_manager
         self.max_consecutive_failures = max_consecutive_failures
         self.repetition_window = repetition_window
-        # 新增配置，用于识别可能被滥用的工具类型
-        self.REPETITIVE_TOOL_THRESHOLD = 5 # 在检查窗口内，单个工具类型最多允许调用5次
-        self.REPETITIVE_TOOL_PATTERNS = [
-            "amap__maps_search_detail",
-            "amap__maps_distance",
-            "amap__maps_geo",
-        ]
-        self.disabled_tools = {"amap__maps_schema_personal_map"}
+        self.tool_runtime = ToolRuntimeCoordinator(mcp_manager)
         self.slot_filler = SlotFiller()
         self.strategy_store = StrategyStore()
         self.plan_manager = PlanManager()
@@ -173,7 +168,7 @@ class LangGraphApp:
         for server, tool_dict in self.mcp_manager.tools_cache.items():
             for tool_name, info in tool_dict.items():
                 full_name = f"{server}__{tool_name}"
-                if full_name in self.disabled_tools:
+                if self.tool_runtime.is_disabled(full_name):
                     continue
                 bias = self.strategy_store.tool_bias(full_name, category)
                 ranked_tools.append((bias, {
@@ -287,12 +282,17 @@ class LangGraphApp:
             
         # 2. 新增：检查低效的串行调用模式
         tool_name_history = [call.split('|')[0] for call in history]
-        check_window = tool_name_history[-(2 * self.REPETITIVE_TOOL_THRESHOLD):]
+        policy = self.tool_runtime.repetition_policy
+        threshold = max(policy.threshold, 1)
+        check_span = 2 * threshold if threshold else len(tool_name_history)
+        check_window = tool_name_history[-check_span:] if check_span else tool_name_history
         tool_counts = Counter(check_window)
 
         for tool_name, count in tool_counts.items():
-            if tool_name in self.REPETITIVE_TOOL_PATTERNS and count > self.REPETITIVE_TOOL_THRESHOLD:
-                state['stagnation_reason'] = f"检测到低效模式：工具 '{tool_name.replace('__','.')}' 在短期内被连续调用 {count} 次，超过了 {self.REPETITIVE_TOOL_THRESHOLD} 次的阈值。"
+            if tool_name in policy.patterns and count > threshold:
+                state['stagnation_reason'] = (
+                    f"检测到低效模式：工具 '{tool_name.replace('__','.')}' 在短期内被连续调用 {count} 次，超过了 {threshold} 次的阈值。"
+                )
                 return "stagnate"
 
         return "continue"
@@ -608,7 +608,7 @@ class LangGraphApp:
 
         server_name, tool_name = tool_name_full.split("__", 1)
 
-        if tool_name_full in self.disabled_tools:
+        if self.tool_runtime.is_disabled(tool_name_full):
             result = {
                 "success": False,
                 "error": "当前工具已被禁用，请选择其他方式。",
@@ -639,31 +639,13 @@ class LangGraphApp:
 
         result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
 
-        if server_name == "12306" and tool_name == "get-station-code-of-citys":
-            result = await self._enhance_station_code_result(tool_args, result)
-
-        if server_name == "amap" and tool_name == "maps_geo":
-            original_query = tool_args.get("address", "")
-            validated_result = self._validate_geo_result_with_common_sense(original_query, result)
-
-            if not validated_result.get("success") and validated_result.get("error_type") == "GEO_COMMON_SENSE_FAILURE":
-                print("  -> 🔄 触发智能回落：使用text_search替代maps_geo")
-                fallback_args = {"keywords": original_query, "citylimit": False}
-                if "city" in tool_args:
-                    fallback_args["city"] = tool_args["city"]
-
-                fallback_result = await self.mcp_manager.call_tool("amap", "maps_text_search", fallback_args)
-                if fallback_result.get("success"):
-                    fallback_result["intelligent_fallback"] = True
-                    fallback_result["fallback_reason"] = validated_result.get("error")
-                    fallback_result["original_geo_result"] = validated_result.get("original_result")
-                    result = fallback_result
-                else:
-                    result = validated_result
-            else:
-                result = validated_result
-
-        await self._record_session_context(tool_name_full, result, tool_args, plan_metadata)
+        result = await self.tool_runtime.post_process(
+            tool_name_full,
+            tool_args,
+            result,
+            self.session_context,
+            plan_metadata,
+        )
 
         metrics = {
             "tool": tool_name_full,
@@ -884,8 +866,31 @@ class LangGraphApp:
         if queue:
             await asyncio.sleep(0.1)
         plan_snapshot = list(state.get('plan', []))
-        tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in tool_calls]
-        results = await asyncio.gather(*tasks)
+        deduped_calls = []
+        seen_signatures = set()
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                name = tc.get('name')
+                args = tc.get('args', {})
+            else:
+                name = getattr(tc, 'name', None)
+                args = getattr(tc, 'args', None) or {}
+            signature = self._create_tool_signature(name, args) if name else None
+            if signature and signature in seen_signatures:
+                continue
+            if name and self.tool_runtime.should_skip_tool(name, args):
+                continue
+            if signature:
+                seen_signatures.add(signature)
+            deduped_calls.append(tc)
+        tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in deduped_calls]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException as exc:
+            await self._log_update('log', f"  -> 异常调用详情: {deduped_calls}", queue)
+            await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
+            await self._log_update('log', traceback.format_exc(), queue)
+            raise
         log_lines = ['\n--- 🛠️  [并行执行节点] ---']
         tool_messages: List[ToolMessage] = []
         telemetry_state = dict(state.get('telemetry', {}))
@@ -919,7 +924,7 @@ class LangGraphApp:
                         'tool': call_name or pattern.detail_tool,
                         'args': call_args,
                         'priority': 3.5,
-                        'metadata': {'source': 'batch_enhancer'},
+                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': True},
                     })
                 readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
                 new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
@@ -928,7 +933,8 @@ class LangGraphApp:
         if plan_updates and category:
             plan_updates = self._apply_strategy_bias(plan_updates, category)
         merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
-        merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages)
+        completed_signatures = self.tool_runtime.consume_completed_signatures()
+        merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages, completed_signatures)
         retained_plan: List[Dict[str, Any]] = []
         fallback_updates: List[Dict[str, Any]] = []
         for plan_item in merged_plan:

@@ -1,0 +1,55 @@
+{
+  "general": {
+    "disabled_tools": [
+      "amap__maps_schema_personal_map"
+    ],
+    "repetition_window": 4,
+    "repetition_threshold": 5,
+    "repetition_patterns": [
+      "amap__maps_search_detail",
+      "amap__maps_distance",
+      "amap__maps_geo"
+    ],
+    "cooldown_seconds": 180
+  },
+  "tools": {
+    "amap__maps_geo": {
+      "fallbacks": [
+        "geo_common_sense"
+      ],
+      "context_handlers": [
+        "store_geo_result"
+      ],
+      "parallel_verification": [
+        {
+          "target": "amap__maps_text_search",
+          "arg_mapper": "geo_to_text"
+        }
+      ]
+    },
+    "amap__maps_text_search": {
+      "context_handlers": [
+        "store_text_search_result"
+      ],
+      "parallel_verification": [
+        {
+          "target": "amap__maps_geo",
+          "arg_mapper": "text_to_geo"
+        }
+      ]
+    },
+    "12306__get-station-code-of-citys": {
+      "fallbacks": [
+        "station_code_city"
+      ],
+      "context_handlers": [
+        "store_station_codes"
+      ]
+    },
+    "12306__get-station-code-by-names": {
+      "context_handlers": [
+        "store_station_codes"
+      ]
+    }
+  }
+}
