@@ -648,7 +648,7 @@ class LangGraphApp:
         last_attempt: Optional[Dict[str, Any]] = None
 
         for candidate in names_list:
-            single_args = {'name': candidate}
+            single_args = {'stationNames': str(candidate)}
             fallback_attempt_args.append(single_args)
             attempt_result = await self.mcp_manager.call_tool('12306', 'get-station-code-by-names', single_args)
             last_attempt = attempt_result
@@ -676,7 +676,7 @@ class LangGraphApp:
             enhanced['intelligent_fallback'] = True
             enhanced['fallback_reason'] = 'STATION_CODE_CITY_LOOKUP_INCOMPLETE'
             enhanced['fallback_source'] = '12306__get-station-code-by-names'
-            enhanced['fallback_args'] = {'name': names_list[0]} if len(names_list) == 1 else {'names': names_list}
+            enhanced['fallback_args'] = {'stationNames': str(names_list[0]) if len(names_list) == 1 else '|'.join(str(name) for name in names_list)}
             enhanced['fallback_attempts'] = fallback_attempt_args
             unresolved = [name for name in names_list if name not in merged_payload]
             if unresolved:
@@ -692,7 +692,7 @@ class LangGraphApp:
             'error_details': failure_source.get('error_details') or failure_source.get('error') or '站点名称检索失败',
             'fallback_attempted': True,
             'fallback_source': '12306__get-station-code-by-names',
-            'fallback_args': {'name': names_list[0]} if len(names_list) == 1 else {'names': names_list},
+            'fallback_args': {'stationNames': str(names_list[0]) if len(names_list) == 1 else '|'.join(str(name) for name in names_list)},
             'fallback_attempts': fallback_attempt_args,
             'original_result': result,
             'timestamp': failure_source.get('timestamp'),

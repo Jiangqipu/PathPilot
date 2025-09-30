@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 class PlanManager:
@@ -73,43 +73,73 @@ class PlanManager:
     ) -> List[Dict[str, Any]]:
         """Update plan items with execution outcomes."""
         normalized = self._normalize(plan)
-        completed = set(completed_signatures or [])
         call_lookup: Dict[str, Dict[str, Any]] = {}
         for call in tool_calls or []:
-            call_id = call.get("id")
+            call_id = call.get('id')
             if call_id:
                 call_lookup[str(call_id)] = call
-        results_by_signature: Dict[str, Dict[str, Any]] = {}
+
+        results_by_tool: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
         for message in tool_messages or []:
-            call = call_lookup.get(getattr(message, "tool_call_id", "") or "")
+            call = call_lookup.get(getattr(message, 'tool_call_id', '') or '')
             if not call:
                 continue
-            signature = self._signature(call.get("name"), call.get("args", {}))
-            payload = self._safe_json(getattr(message, "content", None))
-            if payload:
-                results_by_signature[signature] = payload
-        for item in normalized:
-            signature = self._signature(item.get("tool"), item.get("args", {}))
-            payload = results_by_signature.get(signature)
-            if payload is None:
-                if signature in completed:
-                    item["status"] = self.STATUS_SUCCEEDED
-                    item.pop("last_error", None)
-                    item.pop("last_error_type", None)
-                    item.setdefault("last_result_excerpt", "")
+            tool_name = call.get('name')
+            if not tool_name:
                 continue
-            item["attempts"] = int(item.get("attempts", 0)) + 1
-            if payload.get("success") is True:
-                item["status"] = self.STATUS_SUCCEEDED
-                item.pop("last_error", None)
-                item.pop("last_error_type", None)
-                item["last_result_excerpt"] = self._summarize(payload.get("result"))
-            elif payload.get("success") is False:
-                item["status"] = self.STATUS_FAILED
-                item["last_error"] = payload.get("error") or payload.get("error_details") or payload.get("message")
-                item["last_error_type"] = payload.get("error_type")
+            payload = self._safe_json(getattr(message, 'content', None))
+            if not payload:
+                continue
+            call_args = call.get('args', {})
+            if not isinstance(call_args, dict):
+                call_args = {}
+            results_by_tool.setdefault(tool_name, []).append((call_args, payload))
+
+        parsed_completed: List[Tuple[str, Dict[str, Any]]] = []
+        for signature in completed_signatures or []:
+            tool_name, args_dict = self._parse_signature(signature)
+            if tool_name:
+                parsed_completed.append((tool_name, args_dict))
+
+        for item in normalized:
+            tool_name = item.get('tool')
+            plan_args = item.get('args', {}) or {}
+            if not isinstance(plan_args, dict):
+                plan_args = {}
+            payload = None
+            match_list = results_by_tool.get(tool_name, [])
+            for idx, (call_args, candidate) in enumerate(match_list):
+                if self._args_match(plan_args, call_args):
+                    payload = candidate
+                    del match_list[idx]
+                    break
+            if payload is None and not plan_args and match_list:
+                payload = match_list.pop(0)[1]
+
+            if payload is None:
+                for comp_tool, comp_args in parsed_completed:
+                    if comp_tool == tool_name and self._args_match(plan_args, comp_args):
+                        item['status'] = self.STATUS_SUCCEEDED
+                        item.pop('last_error', None)
+                        item.pop('last_error_type', None)
+                        item.setdefault('last_result_excerpt', '')
+                        break
+                continue
+
+            item['attempts'] = int(item.get('attempts', 0)) + 1
+            success = payload.get('success')
+            if success is True:
+                item['status'] = self.STATUS_SUCCEEDED
+                item.pop('last_error', None)
+                item.pop('last_error_type', None)
+                item['last_result_excerpt'] = self._summarize(payload.get('result'))
+            elif success is False:
+                item['status'] = self.STATUS_FAILED
+                item['last_error'] = payload.get('error') or payload.get('error_details') or payload.get('message')
+                item['last_error_type'] = payload.get('error_type')
+                item['last_result_excerpt'] = self._summarize(payload.get('result'))
             else:
-                item["last_result_excerpt"] = self._summarize(payload)
+                item['last_result_excerpt'] = self._summarize(payload.get('result'))
         return normalized
 
     def collect_hints(self, plan: List[Dict[str, Any]]) -> List[str]:
@@ -219,6 +249,40 @@ class PlanManager:
         except TypeError:
             args_payload = str(args)
         return f"{tool}|{args_payload}"
+
+    def _args_match(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
+        if not expected:
+            return True
+        if not isinstance(actual, dict):
+            return False
+        for key, value in expected.items():
+            if key not in actual:
+                return False
+            other = actual[key]
+            if isinstance(value, dict):
+                if not isinstance(other, dict) or not self._args_match(value, other):
+                    return False
+            elif isinstance(value, list):
+                if not isinstance(other, list) or value != other:
+                    return False
+            else:
+                if other != value:
+                    return False
+        return True
+
+    def _parse_signature(self, signature: str) -> Tuple[str, Dict[str, Any]]:
+        if not signature:
+            return '', {}
+        tool, sep, payload = signature.partition('|')
+        if not sep:
+            return tool, {}
+        try:
+            data = json.loads(payload)
+            if isinstance(data, dict):
+                return tool, data
+        except json.JSONDecodeError:
+            pass
+        return tool, {}
 
     def _safe_json(self, content: Any) -> Dict[str, Any]:
         if isinstance(content, dict):
