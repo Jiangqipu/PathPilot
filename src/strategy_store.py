@@ -35,26 +35,21 @@ class StrategyStore:
         except OSError:
             pass
 
-    def record_outcome(self, tool_name: str, category: Optional[str], success: bool, confidence: float) -> None:
-        if confidence is None:
-            confidence = 0.0
-        stats = self.data.setdefault("tool_stats", {}).setdefault(tool_name, {"success": 0, "failure": 0, "avg_confidence": 0.0})
-        total_runs = stats["success"] + stats["failure"]
-        if total_runs >= 0:
-            stats["avg_confidence"] = round(((stats["avg_confidence"] * total_runs) + confidence) / (total_runs + 1), 4)
+    def record_outcome(self, tool_name: str, category: Optional[str], success: bool) -> None:
+        stats = self.data.setdefault('tool_stats', {}).setdefault(tool_name, {'success': 0, 'failure': 0})
         if success:
-            stats["success"] += 1
+            stats['success'] += 1
         else:
-            stats["failure"] += 1
+            stats['failure'] += 1
 
         if category:
-            bias_map = self.data.setdefault("category_bias", {}).setdefault(category, {"default_bias": 0.0})
-            delta = round(confidence * (0.05 if success else -0.03), 4)
+            bias_map = self.data.setdefault('category_bias', {}).setdefault(category, {'default_bias': 0.0})
+            delta = 0.1 if success else -0.08
             bias_map[tool_name] = round(bias_map.get(tool_name, 0.0) + delta, 4)
 
             if success:
-                preferred = self.data.setdefault("category_preferred", {}).setdefault(category, {})
-                preferred[tool_name] = round(preferred.get(tool_name, 0.0) + confidence * 0.05, 4)
+                preferred = self.data.setdefault('category_preferred', {}).setdefault(category, {})
+                preferred[tool_name] = preferred.get(tool_name, 0.0) + 1
 
         self._persist()
 

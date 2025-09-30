@@ -21,7 +21,6 @@ from src.slot_filler import SlotFiller
 from src.strategy_store import StrategyStore
 from src.telemetry import TelemetryRecorder
 from src.batch_processing_enhancer import BatchProcessingEnhancer
-from src.universal_validator import UniversalValidationEngine, QueryContext
 from src.model_policy import ModelPolicy
 from src.plugins.plugin_manager import PluginManager
 from src.plan_manager import PlanManager
@@ -82,7 +81,6 @@ class LangGraphApp:
         self.plan_manager = PlanManager()
         self.telemetry_recorder = TelemetryRecorder()
         self.batch_enhancer = BatchProcessingEnhancer()
-        self.validation_engine = UniversalValidationEngine()
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
         self.plugins_initialized = False
@@ -379,6 +377,7 @@ class LangGraphApp:
         feedback: List[Dict[str, Any]] = []
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
+
         for tool_msg in tool_messages:
             original_call = next((tc for tc in tool_calls if tc.get('id') == tool_msg.tool_call_id), None)
             if not original_call:
@@ -386,36 +385,36 @@ class LangGraphApp:
             try:
                 parsed = json.loads(tool_msg.content)
             except (json.JSONDecodeError, TypeError):
+                feedback.append({
+                    'tool': tool_msg.name,
+                    'is_valid': False,
+                    'issues': ['工具返回无法解析为JSON'],
+                    'reason': '返回内容格式异常',
+                })
                 continue
-            candidates = self._extract_result_candidates(parsed.get('result'))
-            context = QueryContext(
-                original_query=self.last_query,
-                tool_name=original_call.get('name', ''),
-                tool_args=original_call.get('args', {}),
-                previous_results=[],
-                conversation_history=state['messages'],
-            )
-            selected, validation = await self.validation_engine.validate_and_select(
-                original_call.get('name', ''), candidates, context
-            )
+            verdict = self._evaluate_tool_response(original_call.get('name', ''), parsed)
             feedback.append({
                 'tool': original_call.get('name', ''),
-                'is_valid': validation.is_valid,
-                'confidence': validation.confidence,
-                'issues': validation.issues,
-                'selection_reason': validation.selection_reason,
+                'is_valid': verdict['is_valid'],
+                'issues': verdict['issues'],
+                'reason': verdict['reason'],
             })
             self.strategy_store.record_outcome(
                 original_call.get('name', ''),
                 category,
-                validation.is_valid,
-                validation.confidence,
+                verdict['is_valid'],
             )
+
+
         if feedback:
             lines = ['\n--- ✅ [验证反馈] ---']
             for item in feedback:
                 status = '通过' if item['is_valid'] else '需关注'
-                lines.append(f"  -> {item['tool'].replace('__', '.')}: {status} (置信度 {item['confidence']:.2f})")
+                lines.append(f"  -> {item['tool'].replace('__', '.')}: {status}")
+                if item.get('reason'):
+                    lines.append(f"     · {item['reason']}")
+                for issue in item.get('issues', []):
+                    lines.append(f"     · {issue}")
             await self._log_update('log', '\n'.join(lines), queue)
         return {'validation_feedback': feedback, 'last_cycle_had_tools': True}
 
@@ -1174,6 +1173,57 @@ class LangGraphApp:
         tool_messages = messages[last_ai_message_idx + 1:]
         if not all(isinstance(m, ToolMessage) for m in tool_messages): return None, []
         return messages[last_ai_message_idx], tool_messages
+
+    def _has_meaningful_content(self, data: Any, depth: int = 0) -> bool:
+        if data is None:
+            return False
+        if isinstance(data, str):
+            return bool(data.strip())
+        if isinstance(data, (int, float, bool)):
+            return True
+        if isinstance(data, dict):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(value, depth + 1) for value in data.values())
+        if isinstance(data, (list, tuple)):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(item, depth + 1) for item in data)
+        return True
+
+    def _evaluate_tool_response(self, tool_name: str, payload: Any) -> Dict[str, Any]:
+        issues: List[str] = []
+        reason = ''
+        if not isinstance(payload, dict):
+            if self._has_meaningful_content(payload):
+                return {'is_valid': True, 'issues': issues, 'reason': '返回内容非结构化但非空'}
+            issues.append('返回内容为空或格式不受支持')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('success') is False:
+            issues.append(str(payload.get('error_details') or payload.get('error') or '工具返回失败'))
+            return {'is_valid': False, 'issues': issues, 'reason': '工具标记失败'}
+
+        result_payload = payload.get('result')
+        if result_payload is None:
+            for key in ('data', 'records', 'pois', 'items'):
+                if key in payload:
+                    result_payload = payload.get(key)
+                    break
+
+        if not self._has_meaningful_content(result_payload):
+            message = payload.get('message')
+            if isinstance(message, str) and message.strip():
+                issues.append(message.strip())
+            issues.append('结果内容为空')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('fallback_used'):
+            reason = '结构化检查通过（回退结果）'
+        else:
+            reason = '结构化检查通过'
+        return {'is_valid': True, 'issues': issues, 'reason': reason}
+
 
     def _extract_result_candidates(self, payload: Any) -> List[Any]:
         if payload is None:
