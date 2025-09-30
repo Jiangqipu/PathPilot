@@ -215,6 +215,15 @@ class SlotFiller:
 
         plan: List[Dict[str, Any]] = []
 
+        if slots.get('origin_city'):
+            sanitized_origin = self._sanitize_city_field(slots['origin_city'])
+            if sanitized_origin:
+                slots['origin_city'] = sanitized_origin
+        if slots.get('destination_city'):
+            sanitized_dest = self._sanitize_city_field(slots['destination_city'])
+            if sanitized_dest:
+                slots['destination_city'] = sanitized_dest
+
         station_name_candidates = []
         if slots.get("origin_city"):
             origin_name = self._normalize_station_name(slots["origin_city"])
@@ -273,21 +282,31 @@ class SlotFiller:
                 ))
 
             # Station codes for tickets
-            if slots.get("origin_city") and "origin" not in station_codes:
+            origin_city = self._sanitize_city_field(slots.get('origin_city'))
+            if origin_city and 'origin' not in station_codes:
                 plan.append(self._plan_item(
-                    tool="12306__get-station-code-of-citys",
-                    args={"citys": slots["origin_city"].replace("市", "")},
+                    tool='12306__get-stations-code-in-city',
+                    args={'city': origin_city},
                     priority=3.5,
-                    metadata={"slot_key": "origin", "type": "station_code"}
+                    metadata={'slot_key': 'origin', 'type': 'station_code'}
+                ))
+            destination_city = self._sanitize_city_field(slots.get('destination_city'))
+            if destination_city and 'destination' not in station_codes:
+                plan.append(self._plan_item(
+                    tool='12306__get-stations-code-in-city',
+                    args={'city': destination_city},
+                    priority=3.5,
+                    metadata={'slot_key': 'destination', 'type': 'station_code'}
                 ))
             if station_name_candidates:
-                unresolved_names = [name for name in station_name_candidates if name not in station_codes]
-                if unresolved_names and not any(item.get("tool") == "12306__get-station-code-by-names" for item in plan):
+                normalized_candidates = [self._normalize_station_name(name) for name in station_name_candidates if self._normalize_station_name(name)]
+                unresolved_names = [name for name in normalized_candidates if name not in station_codes]
+                if unresolved_names and not any(item.get('tool') == '12306__get-station-code-by-names' for item in plan):
                     plan.append(self._plan_item(
-                        tool="12306__get-station-code-by-names",
-                        args={"stationNames": "|".join(station_name_candidates)},
-                        priority=3.3,
-                        metadata={"type": "station_code_by_name", "source": "fallback_candidate"}
+                        tool='12306__get-station-code-by-names',
+                        args={'stationNames': '|'.join(unresolved_names)},
+                        priority=3.1,
+                        metadata={'type': 'station_code_by_name', 'source': 'fallback_candidate'}
                     ))
 
             if "origin" in geo_cache and "destination" in geo_cache:
@@ -336,41 +355,43 @@ class SlotFiller:
             ))
             return plan
 
-        if category == "tickets":
-            if slots.get("origin_city"):
+        if category == 'tickets':
+            origin_city = self._sanitize_city_field(slots.get('origin_city'))
+            if origin_city and 'origin' not in station_codes:
                 plan.append(self._plan_item(
-                    tool="12306__get-station-code-of-citys",
-                    args={"citys": slots["origin_city"].replace("市", "")},
-                    priority=4.0,
-                    metadata={"slot_key": "origin", "type": "station_code"}
+                    tool='12306__get-stations-code-in-city',
+                    args={'city': origin_city},
+                    priority=3.8,
+                    metadata={'slot_key': 'origin', 'type': 'station_code'}
                 ))
-            if slots.get("destination_city"):
+            destination_city = self._sanitize_city_field(slots.get('destination_city'))
+            if destination_city and 'destination' not in station_codes:
                 plan.append(self._plan_item(
-                    tool="12306__get-station-code-of-citys",
-                    args={"citys": slots["destination_city"].replace("市", "")},
-                    priority=4.0,
-                    metadata={"slot_key": "destination", "type": "station_code"}
+                    tool='12306__get-stations-code-in-city',
+                    args={'city': destination_city},
+                    priority=3.8,
+                    metadata={'slot_key': 'destination', 'type': 'station_code'}
                 ))
-            if station_name_candidates:
-                unresolved_names = [name for name in station_name_candidates if name not in station_codes]
-                if unresolved_names and not any(item.get("tool") == "12306__get-station-code-by-names" for item in plan):
-                    plan.append(self._plan_item(
-                        tool="12306__get-station-code-by-names",
-                        args={"stationNames": "|".join(station_name_candidates)},
-                        priority=3.3,
-                        metadata={"type": "station_code_by_name", "source": "fallback_candidate"}
-                    ))
+            normalized_candidates = [self._normalize_station_name(name) for name in station_name_candidates if self._normalize_station_name(name)]
+            unresolved_names = [name for name in normalized_candidates if name not in station_codes]
+            if unresolved_names and not any(item.get('tool') == '12306__get-station-code-by-names' for item in plan):
+                plan.append(self._plan_item(
+                    tool='12306__get-station-code-by-names',
+                    args={'stationNames': '|'.join(unresolved_names)},
+                    priority=3.0,
+                    metadata={'type': 'station_code_by_name', 'source': 'fallback_candidate'}
+                ))
             if self._can_fetch_tickets(slots, station_codes):
                 plan.append(self._plan_item(
-                    tool="12306__get-tickets",
+                    tool='12306__get-tickets',
                     args={
-                        "date": slots.get("target_date"),
-                        "fromStation": station_codes["origin"],
-                        "toStation": station_codes["destination"],
-                        "trainFilterFlags": "GCD",
+                        'date': slots.get('target_date'),
+                        'fromStation': station_codes['origin'],
+                        'toStation': station_codes['destination'],
+                        'trainFilterFlags': 'GCD',
                     },
-                    priority=3.0,
-                    metadata={"type": "tickets"}
+                    priority=2.8,
+                    metadata={'type': 'tickets'}
                 ))
             return plan
 
@@ -380,8 +401,12 @@ class SlotFiller:
         if not city:
             return None
         cleaned = city.strip()
-        if cleaned.endswith(('景区', '园区', '校区', '风景区')):
-            return None
+        if cleaned.endswith(('风景区', '景区', '园区', '校区')):
+            base_match = re.match(r'([一-龥]{2,4}?)[一-龥]*(?:风景区|景区|园区|校区)$', cleaned)
+            if base_match:
+                cleaned = base_match.group(1)
+            else:
+                return None
         if cleaned.endswith('市') and len(cleaned) > 1:
             cleaned = cleaned[:-1]
         return cleaned or None
@@ -410,9 +435,15 @@ class SlotFiller:
         cleaned = text.strip()
         if not cleaned:
             return None
-        for suffix in ("市", "县", "区", "站"):
+        sanitized = self._sanitize_city_field(cleaned)
+        if sanitized:
+            cleaned = sanitized
+        suffixes = ('风景区', '景区', '园区', '新区', '开发区', '工业区', '旅游区', '自治州', '特区', '县', '区', '市', '站')
+        for suffix in suffixes:
             if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
                 cleaned = cleaned[:-len(suffix)]
+        if len(cleaned) >= 3 and cleaned.endswith('三孔'):
+            cleaned = cleaned[:-2]
         return cleaned or None
 
     def _can_fetch_tickets(self, slots: Dict[str, Any], station_codes: Dict[str, str]) -> bool:

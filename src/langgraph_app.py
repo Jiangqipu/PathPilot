@@ -596,12 +596,21 @@ class LangGraphApp:
             payload = result.get('result')
             if isinstance(payload, dict):
                 station_map = self.session_context.setdefault('station_codes', {})
-                for item in payload.values():
+                slot_key = plan_metadata.get('slot_key') if plan_metadata else None
+                for item_key, item in payload.items():
                     if isinstance(item, dict):
-                        name = item.get('name') or item.get('station')
-                        code = item.get('code')
+                        name = item.get('name') or item.get('station') or item.get('station_name') or item_key
+                        code = item.get('code') or item.get('station_code')
                         if name and code:
                             station_map[name] = code
+                            if slot_key and slot_key not in station_map:
+                                station_map[slot_key] = code
+                if slot_key and slot_key not in station_map:
+                    resolved = payload.get(slot_key)
+                    if isinstance(resolved, dict):
+                        code = resolved.get('code') or resolved.get('station_code')
+                        if code:
+                            station_map[slot_key] = code
 
 
     async def _enhance_station_code_result(self, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
