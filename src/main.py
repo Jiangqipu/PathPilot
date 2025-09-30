@@ -62,13 +62,14 @@ async def main():
             return
 
         app = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
-        
-        selected_model = llm_manager.display_model_menu()
-        if not selected_model:
+
+        default_model = llm_manager.auto_select_default_model("deepseek-chat")
+        if not default_model:
+            print("\n❌ 未找到可用的语言模型，程序退出。")
             return
-        
+
         print(f"\n🚀 启动智能助手，使用模型: {llm_manager.get_current_model().display_name}")
-        
+
         await main_loop(app)
 
     finally:

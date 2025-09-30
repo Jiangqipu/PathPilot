@@ -27,6 +27,10 @@ from src.plugins.plugin_manager import PluginManager
 from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 
+PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
+PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
+PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
+
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
@@ -43,6 +47,30 @@ class AgentState(TypedDict):
     last_cycle_had_tools: bool
 
 class LangGraphApp:
+    PLAN_PROGRESS_LABELS = {
+        "geo": "地理定位",
+        "hotel_search": "地点详情",
+        "station_code": "站点编码",
+        "route": "路线规划",
+        "transit": "公共交通",
+        "tickets": "车票信息",
+        "weather": "天气信息",
+    }
+
+    PLAN_TYPE_OVERRIDES = {
+        "amap__maps_geo": "geo",
+        "amap__maps_text_search": "hotel_search",
+        "amap__maps_around_search": "hotel_search",
+        "amap__maps_search_detail": "hotel_search",
+        "amap__maps_direction_driving": "route",
+        "amap__maps_direction_walking": "route",
+        "amap__maps_direction_transit_integrated": "transit",
+        "12306__get-station-code-of-citys": "station_code",
+        "12306__get-station-code-by-names": "station_code",
+        "12306__get-tickets": "tickets",
+        "amap__maps_weather": "weather",
+    }
+
     def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
         self.llm_manager = llm_manager
         self.mcp_manager = mcp_manager
@@ -64,16 +92,23 @@ class LangGraphApp:
         self.last_query: str = ""
         self.last_run_telemetry: Dict[str, Any] = {}
         self.runtime_tool_cache: Dict[str, Any] = {}
+        self._last_plan_overview_signature: Optional[str] = None
+        self._last_plan_overview_stage: Optional[str] = None
 
     def clear_history(self):
         self.conversation_history = []
         self.last_run_telemetry = {}
         self.runtime_tool_cache = {}
         self.session_context = {"geo_cache": {}, "station_codes": {}}
-        
+        self._last_plan_overview_signature = None
+        self._last_plan_overview_stage = None
+
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
         elif type == 'log': print(data)
+
+    async def _log(self, queue: Optional[asyncio.Queue], message: str) -> None:
+        await self._log_update('log', message, queue)
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
@@ -120,6 +155,7 @@ class LangGraphApp:
     async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         if state.get('analysis') and state.get('plan_shared'):
             return {}
+        queue = config.get('configurable', {}).get('update_queue') if config else None
         latest_user = next((m for m in reversed(state.get('messages', [])) if isinstance(m, HumanMessage)), None)
         if not latest_user:
             return {}
@@ -136,6 +172,7 @@ class LangGraphApp:
         plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
         messages: List[BaseMessage] = []
         if plan_summary:
+            await self._log(queue, plan_summary)
             messages.append(SystemMessage(content=plan_summary))
         if normalized_plan:
             conversation_id = self.last_query or latest_user.content
@@ -145,6 +182,7 @@ class LangGraphApp:
                 'intent_analysis',
                 self.plan_manager.telemetry_payload(normalized_plan),
             )
+            await self._log_plan_overview(queue, normalized_plan, "分析阶段进度")
         initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
         return {
             'analysis': asdict(analysis),
@@ -211,6 +249,123 @@ class LangGraphApp:
             lines.append(f'- 其余 {len(plan) - 6} 个步骤已记录，将在需要时并行执行。')
         lines.append('- 原则: 避免串行重复调用，按优先级并行完成目标。')
         return '\n'.join(lines)
+
+
+
+    def _plan_overview_signature(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        if not plan:
+            return None
+        try:
+            return json.dumps(plan, ensure_ascii=False, sort_keys=True)
+        except TypeError:
+            serialized: List[Any] = []
+            for item in plan:
+                if isinstance(item, dict):
+                    serialized.append({key: str(value) for key, value in item.items()})
+                else:
+                    serialized.append(str(item))
+            return json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+
+    def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
+        metadata = item.get("metadata") or {}
+        plan_type = metadata.get("type")
+        if plan_type:
+            return plan_type
+        tool_name = item.get("tool")
+        if not tool_name:
+            return None
+        return self.PLAN_TYPE_OVERRIDES.get(tool_name)
+
+    def _render_progress_block(self, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ""
+        completed_counts: Dict[str, int] = {}
+        pending = 0
+        failed = 0
+        for entry in plan:
+            status = entry.get("status", PLAN_STATUS_PENDING)
+            if status == PLAN_STATUS_COMPLETED:
+                plan_type = self._resolve_plan_type(entry)
+                if plan_type:
+                    completed_counts[plan_type] = completed_counts.get(plan_type, 0) + 1
+            elif status == PLAN_STATUS_FAILED:
+                failed += 1
+            else:
+                pending += 1
+        collected_parts: List[str] = []
+        seen_types: set[str] = set()
+        for type_key, label in self.PLAN_PROGRESS_LABELS.items():
+            count = completed_counts.get(type_key)
+            if count:
+                collected_parts.append(f"{label}:{count}")
+                seen_types.add(type_key)
+        for type_key, count in completed_counts.items():
+            if type_key in seen_types:
+                continue
+            label = self.PLAN_PROGRESS_LABELS.get(type_key, type_key)
+            collected_parts.append(f"{label}:{count}")
+        if not collected_parts and pending == 0 and failed == 0:
+            return ""
+        lines = ["📈 进度概览"]
+        if collected_parts:
+            lines.append(f"- 已收集: {', '.join(collected_parts)}")
+        lines.append(f"- 待处理步骤: {pending}")
+        if failed:
+            lines.append(f"- 需关注步骤: {failed}")
+        return "\n".join(lines)
+
+    def _format_plan_item(self, item: Dict[str, Any]) -> str:
+        tool_name = (item.get("tool") or "").replace("__", ".")
+        preview = json.dumps(item.get("args", {}), ensure_ascii=False)
+        return f"{tool_name} -> {preview}"
+
+    def _render_plan_state_lists(self, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ""
+        completed: List[str] = []
+        pending: List[str] = []
+        failed: List[str] = []
+        for entry in plan:
+            status = entry.get("status", PLAN_STATUS_PENDING)
+            formatted = self._format_plan_item(entry)
+            if status == PLAN_STATUS_COMPLETED:
+                completed.append(formatted)
+            elif status == PLAN_STATUS_FAILED:
+                failed.append(formatted)
+            else:
+                pending.append(formatted)
+        lines = ["📋 计划状态"]
+        def summarise(kind: str, items: List[str], icon: str) -> None:
+            if not items:
+                return
+            lines.append(f"- {icon} {kind}({len(items)}):")
+            for entry in items:
+                lines.append(f"  - {entry}")
+        summarise("已完成", completed, "✅")
+        summarise("待执行", pending, "⏳")
+        summarise("需关注", failed, "⚠️")
+        if len(lines) == 1:
+            return ""
+        return "\n".join(lines)
+
+    async def _log_plan_overview(self, queue: Optional[asyncio.Queue], plan: List[Dict[str, Any]], stage: str) -> None:
+        if not plan:
+            return
+        signature = self._plan_overview_signature(plan)
+        if stage == "决策前进度" and signature is not None and signature == self._last_plan_overview_signature:
+            return
+        progress_block = self._render_progress_block(plan)
+        plan_state_block = self._render_plan_state_lists(plan)
+        if not progress_block and not plan_state_block:
+            return
+        await self._log(queue, f"--- 📊 {stage} ---")
+        if progress_block:
+            await self._log(queue, progress_block)
+        if plan_state_block:
+            await self._log(queue, plan_state_block)
+        if signature is not None:
+            self._last_plan_overview_signature = signature
+            self._last_plan_overview_stage = stage
 
     async def validator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         queue = config.get('configurable', {}).get('update_queue')
@@ -300,6 +455,7 @@ class LangGraphApp:
     async def router_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         state['stagnation_reason'] = None
         queue = config.get('configurable', {}).get('update_queue')
+        await self._log_plan_overview(queue, state.get('plan', []), "决策前进度")
         await self._log_update('progress', '🧠 正在思考...', queue)
         log_lines = ['\n--- 🧠 [路由节点] ---']
         relevant_messages: List[BaseMessage] = []
@@ -972,6 +1128,7 @@ class LangGraphApp:
         for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
             if hint and hint not in pending_hints:
                 pending_hints.append(hint)
+        await self._log_plan_overview(queue, merged_plan, "执行后进度")
         if results:
             self.telemetry_recorder.record_execution(invocations[-len(results):])
         conversation_id = self.last_query or (state.get('messages')[0].content if state.get('messages') else 'unknown')

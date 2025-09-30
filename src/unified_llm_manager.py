@@ -43,6 +43,19 @@ class UnifiedLLMManager:
                (model.provider == "qwen" and bool(LLMConfig.DASHSCOPE_API_KEY)) or \
                (model.provider == "deepseek" and bool(LLMConfig.DEEPSEEK_API_KEY))
 
+
+    def auto_select_default_model(self, preferred: str = "deepseek-chat") -> Optional[ModelInfo]:
+        if self.current_model:
+            return self.current_model
+        if not self.available_models:
+            return None
+        target = next((m for m in self.available_models if m.name == preferred and m.available), None)
+        if not target:
+            target = next((m for m in self.available_models if m.available), None)
+        if target:
+            self.current_model = target
+        return self.current_model
+
     def _initialize_clients(self):
         if LLMConfig.OPENAI_API_KEY: self.clients['openai'] = AsyncOpenAI(api_key=LLMConfig.OPENAI_API_KEY, base_url=LLMConfig.OPENAI_BASE_URL)
         if LLMConfig.DASHSCOPE_API_KEY: dashscope.api_key = LLMConfig.DASHSCOPE_API_KEY; self.clients['qwen'] = True
