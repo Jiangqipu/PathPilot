@@ -1225,19 +1225,6 @@ class LangGraphApp:
         return {'is_valid': True, 'issues': issues, 'reason': reason}
 
 
-    def _extract_result_candidates(self, payload: Any) -> List[Any]:
-        if payload is None:
-            return []
-        if isinstance(payload, list):
-            return payload
-        if isinstance(payload, dict):
-            for key in ['pois', 'results', 'items', 'data', 'list']:
-                value = payload.get(key)
-                if isinstance(value, list):
-                    return value
-        return [payload]
-
-
     def _analyze_tool_results(self, ai_message: AIMessage, tool_messages: List[ToolMessage]) -> Dict[str, Any]:
         analysis = {'had_success': False, 'first_failure_signature': None, 'new_signatures': []}
         tool_calls_made = self._get_tool_calls_from_message(ai_message)
