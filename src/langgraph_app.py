@@ -83,6 +83,11 @@ class LangGraphApp:
         self.batch_enhancer = BatchProcessingEnhancer()
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
+        # Load plan type config (labels & overrides)
+        _labels, _overrides = self._load_plan_type_config()
+        self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
+        self.plan_type_overrides = _overrides or type(self).PLAN_TYPE_OVERRIDES
+
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
         self.graph = self._build_graph()
@@ -107,6 +112,22 @@ class LangGraphApp:
 
     async def _log(self, queue: Optional[asyncio.Queue], message: str) -> None:
         await self._log_update('log', message, queue)
+
+    
+    def _load_plan_type_config(self):
+        try:
+            import os, json
+            cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'plan_types.json')
+            cfg = os.path.abspath(cfg)
+            if os.path.exists(cfg):
+                with open(cfg, 'r', encoding='utf-8') as f:
+                    payload = json.load(f)
+                labels = payload.get('labels') if isinstance(payload, dict) else None
+                overrides = payload.get('overrides') if isinstance(payload, dict) else None
+                return (labels if isinstance(labels, dict) else None, overrides if isinstance(overrides, dict) else None)
+        except Exception:
+            return (None, None)
+        return (None, None)
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
@@ -305,7 +326,7 @@ class LangGraphApp:
         tool_name = item.get("tool")
         if not tool_name:
             return None
-        return self.PLAN_TYPE_OVERRIDES.get(tool_name)
+        return self.plan_type_overrides.get(tool_name)
 
     def _render_progress_block(self, plan: List[Dict[str, Any]]) -> str:
         if not plan:
@@ -325,7 +346,7 @@ class LangGraphApp:
                 pending += 1
         collected_parts: List[str] = []
         seen_types: set[str] = set()
-        for type_key, label in self.PLAN_PROGRESS_LABELS.items():
+        for type_key, label in self.plan_type_labels.items():
             count = completed_counts.get(type_key)
             if count:
                 collected_parts.append(f"{label}:{count}")
@@ -333,7 +354,7 @@ class LangGraphApp:
         for type_key, count in completed_counts.items():
             if type_key in seen_types:
                 continue
-            label = self.PLAN_PROGRESS_LABELS.get(type_key, type_key)
+            label = self.plan_type_labels.get(type_key, type_key)
             collected_parts.append(f"{label}:{count}")
         if not collected_parts and pending == 0 and failed == 0:
             return ""
@@ -1198,6 +1219,33 @@ class LangGraphApp:
                 fallback_updates = self._apply_strategy_bias(fallback_updates, category)
             merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
         merged_plan = self._prune_plan_with_context(merged_plan)
+        # 动态补充公共交通规划（post_geo 保险）：当用户偏好公交且计划中尚无transit时
+        try:
+            prefer_transit = any(k in (self.last_query or '') for k in ['公交','地铁','公共交通','换乘'])
+            has_transit = any((it.get('tool') == 'amap__maps_direction_transit_integrated') for it in merged_plan)
+            geo_cache = self.session_context.get('geo_cache', {}) or {}
+            if prefer_transit and not has_transit and isinstance(geo_cache.get('origin'), dict) and isinstance(geo_cache.get('destination'), dict):
+                origin_loc = geo_cache.get('origin', {}).get('location')
+                dest_loc = geo_cache.get('destination', {}).get('location')
+                if origin_loc and dest_loc:
+                    slots = (state.get('analysis') or {}).get('slots', {}) if isinstance(state.get('analysis'), dict) else {}
+                    def _norm_city(val):
+                        try:
+                            txt = (val or '').strip()
+                            return txt[:-1] if txt.endswith('市') and len(txt) > 1 else txt
+                        except Exception:
+                            return ''
+                    city = _norm_city(slots.get('origin_city') or '')
+                    cityd = _norm_city(slots.get('destination_city') or '')
+                    upd = [{
+                        'tool': 'amap__maps_direction_transit_integrated',
+                        'args': {'origin': origin_loc, 'destination': dest_loc, 'city': city, 'cityd': cityd},
+                        'priority': 3.2,
+                        'metadata': {'type': 'transit', 'source': 'post_geo'}
+                    }]
+                    merged_plan = self.plan_manager.merge_plan(merged_plan, upd)
+        except Exception:
+            pass
         plan_hints = self.plan_manager.collect_hints(merged_plan)
         pending_hints = []
         for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
