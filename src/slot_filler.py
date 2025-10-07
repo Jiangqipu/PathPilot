@@ -43,6 +43,8 @@ HOTEL_FEATURES = [
 
 CITY_SUFFIXES = ["市", "县", "区", "州", "盟", "旗"]
 
+STATION_CITY_CACHE_KEY = "_city_cache"
+
 
 @dataclass
 class SlotAnalysis:
@@ -54,6 +56,24 @@ class SlotAnalysis:
 
 class SlotFiller:
     """Rule-based intent and slot extraction to aid LangGraph planning."""
+
+    def _looks_like_poi_name(self, text: Optional[str]) -> bool:
+        if not text:
+            return False
+        t = str(text)
+        suffixes = (
+            '站','大厦','集团','酒店','中心','广场','大学','医院','景区','公园','机场','车站','宾馆','公司','科技园',
+        )
+        return any(t.endswith(s) for s in suffixes) or len(t) <= 10
+
+    def _text_args_for_address(self, address: str, city: Optional[str]) -> Dict[str, Any]:
+        args: Dict[str, Any] = {'keywords': address}
+        normalized_city = self._sanitize_city_field(city)
+        if normalized_city:
+            args['city'] = normalized_city; args['citylimit'] = True
+        else:
+            args['citylimit'] = False
+        return args
 
     def analyze(self, query: str) -> SlotAnalysis:
         query = query.strip()
@@ -224,6 +244,9 @@ class SlotFiller:
             if sanitized_dest:
                 slots['destination_city'] = sanitized_dest
 
+        self._ensure_station_resolution('origin', slots.get('origin_city'), station_codes)
+        self._ensure_station_resolution('destination', slots.get('destination_city'), station_codes)
+
         station_name_candidates = []
         if slots.get("origin_city"):
             origin_name = self._normalize_station_name(slots["origin_city"])
@@ -247,6 +270,13 @@ class SlotFiller:
         if category in {"route", "travel_itinerary"}:
             # Geocode origin/destination if coordinates missing
             if slots.get("origin_address") and "origin" not in geo_cache:
+                if self._looks_like_poi_name(slots.get('origin_address')):
+                    plan.append(self._plan_item(
+                        tool="amap__maps_text_search",
+                        args=self._text_args_for_address(slots.get('origin_address'), slots.get('origin_city')),
+                        priority=6.2,
+                        metadata={"slot_key": "origin", "type": "poi_text"}
+                    ))
                 plan.append(self._plan_item(
                     tool="amap__maps_geo",
                     args=self._geo_args(slots.get("origin_address"), slots.get("origin_city")),
@@ -254,6 +284,13 @@ class SlotFiller:
                     metadata={"slot_key": "origin", "type": "geo"}
                 ))
             if slots.get("destination_address") and "destination" not in geo_cache:
+                if self._looks_like_poi_name(slots.get('destination_address')):
+                    plan.append(self._plan_item(
+                        tool="amap__maps_text_search",
+                        args=self._text_args_for_address(slots.get('destination_address'), slots.get('destination_city')),
+                        priority=6.2,
+                        metadata={"slot_key": "destination", "type": "poi_text"}
+                    ))
                 plan.append(self._plan_item(
                     tool="amap__maps_geo",
                     args=self._geo_args(slots.get("destination_address"), slots.get("destination_city")),
@@ -261,7 +298,7 @@ class SlotFiller:
                     metadata={"slot_key": "destination", "type": "geo"}
                 ))
 
-            if slots.get("destination_address"):
+            if (category == "travel_itinerary" or any(k in (analysis.original_query or "") for k in ['酒店','住宿','宾馆']) or bool(analysis.features)) and slots.get("destination_address"):
                 keywords = slots["destination_address"]
                 if analysis.features:
                     keywords += " " + " ".join(analysis.features)
@@ -310,6 +347,19 @@ class SlotFiller:
                     ))
 
             if "origin" in geo_cache and "destination" in geo_cache:
+                prefer_transit = any(kw in (analysis.original_query or "") for kw in ['公交','地铁','公共交通','换乘'])
+                if prefer_transit:
+                    plan.append(self._plan_item(
+                        tool="amap__maps_direction_transit_integrated",
+                        args={
+                            'origin': geo_cache['origin'].get('location'),
+                            'destination': geo_cache['destination'].get('location'),
+                            'city': self._sanitize_city_field(slots.get('origin_city') or self._extract_city(slots.get('origin_address',''))) or '',
+                            'cityd': self._sanitize_city_field(slots.get('destination_city') or self._extract_city(slots.get('destination_address',''))) or ''
+                        },
+                        priority=3.2,
+                        metadata={"type": "transit"}
+                    ))
                 plan.append(self._plan_item(
                     tool="amap__maps_direction_driving",
                     args={
@@ -417,6 +467,41 @@ class SlotFiller:
         if normalized_city:
             args["city"] = normalized_city
         return args
+
+    def _ensure_station_resolution(self, slot_key: str, city: Optional[str], station_codes: Dict[str, Any]) -> None:
+        if not isinstance(station_codes, dict) or not city or station_codes.get(slot_key):
+            return
+        normalized_city = self._sanitize_city_field(city) or city
+        if not normalized_city:
+            return
+        city_cache = station_codes.get(STATION_CITY_CACHE_KEY, {})
+        candidates = city_cache.get(normalized_city)
+        if not candidates and normalized_city.endswith('市'):
+            candidates = city_cache.get(normalized_city[:-1])
+        if not candidates:
+            return
+        chosen = self._select_cached_station(normalized_city, candidates)
+        if not chosen:
+            return
+        station_codes[slot_key] = chosen.get('station_code') or station_codes.get(slot_key)
+        label = chosen.get('station_name')
+        if label:
+            station_codes.setdefault(f"{slot_key}_station", label)
+
+    def _select_cached_station(self, city: Optional[str], candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not candidates:
+            return None
+        if city:
+            for target in (city, city.rstrip('市')):
+                if not target:
+                    continue
+                exact = next((item for item in candidates if item.get('station_name') == target), None)
+                if exact:
+                    return exact
+            partial = [item for item in candidates if city in (item.get('station_name') or '')]
+            if partial:
+                return partial[0]
+        return candidates[0]
 
     def _plan_item(self, tool: str, args: Dict[str, Any], priority: float, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         meta = dict(metadata or {})

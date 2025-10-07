@@ -1233,6 +1233,15 @@ class LangGraphApp:
         resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
         pruned: List[Dict[str, Any]] = []
         for item in plan or []:
+            try:
+                md = (item.get('metadata') or {})
+                if md.get('type') == 'hotel_search':
+                    q = self.last_query or ''
+                    if not re.search('酒店|住宿|宾馆', q):
+                        # 移除与酒店无关的搜索步骤
+                        continue
+            except Exception:
+                pass
             tool = item.get('tool')
             metadata = item.get('metadata') or {}
             slot_key = metadata.get('slot_key')
