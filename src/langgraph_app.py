@@ -805,6 +805,38 @@ class LangGraphApp:
 
         server_name, tool_name = tool_name_full.split("__", 1)
 
+        # 参数一致性校验/纠偏：避免 LLM 在 geo 查询时篡改 city
+        try:
+            if server_name == 'amap' and tool_name == 'maps_geo' and isinstance(tool_args, dict):
+                addr = tool_args.get('address')
+                city_arg = tool_args.get('city')
+                expected_city = None
+                # 1) 从计划快照中根据相同 address 找到预期 city
+                try:
+                    for _item in (plan_snapshot or []):
+                        if isinstance(_item, dict) and _item.get('tool') == f"{server_name}__{tool_name}":
+                            _args = _item.get('args') or {}
+                            if isinstance(_args, dict) and _args.get('address') == addr and _args.get('city'):
+                                expected_city = _args.get('city')
+                                break
+                except Exception:
+                    pass
+                # 2) 如未命中，用简单启发从 address 提取（截取常见尾缀前的短词）
+                if not expected_city and isinstance(addr, str):
+                    # 取地址中可能的城市名（2-6汉字，去常见后缀）
+                    m = re.search(r'([一-龥]{2,6})(?:市|县|区)?', addr)
+                    if m:
+                        cand = m.group(1)
+                        # 过滤明显非地名词（如“附近”“景区”等）
+                        if cand not in ('附近','景区','酒店','大厦','集团','游客','服务','中心'):
+                            expected_city = cand
+                # 3) 若发现 city 与 expected 不一致，则覆盖
+                if expected_city and city_arg and city_arg != expected_city:
+                    tool_args['city'] = expected_city
+        except Exception:
+            pass
+    
+
         if self.tool_runtime.is_disabled(tool_name_full):
             result = {
                 "success": False,

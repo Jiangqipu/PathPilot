@@ -271,7 +271,7 @@ class ToolRuntimeCoordinator:
         failure_snapshot: Optional[Dict[str, Any]] = None
 
         for name in candidates:
-            single_args = {"name": name}
+            single_args = {"stationNames": name}
             attempts.append(single_args)
             attempt_result = await self.mcp_manager.call_tool("12306", "get-station-code-by-names", single_args)
             if attempt_result.get("success"):
