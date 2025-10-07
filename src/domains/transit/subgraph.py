@@ -35,18 +35,17 @@ class TransitSubgraph(PlanProvider):
 
     def can_handle(self, analysis: Dict[str, Any], state: Dict[str, Any]) -> Tuple[float, str]:
         q = (analysis or {}).get(original_query, ) if isinstance(analysis, dict) else 
-        if any(k in q for k in TRANSIT_TRIGGERS):
-            return 0.8, keywords-transit
-        return 0.0, no-transit-keyword
+        cat = (analysis or {}).get(category) if isinstance(analysis, dict) else None
+        features = (analysis or {}).get(features, []) if isinstance(analysis, dict) else []
+        if any(k in q for k in TRANSIT_TRIGGERS) or (cat in {route, travel_itinerary, transit}) or any(k in (公交, 地铁) for k in features):
+            return 0.8, transit-candidate
+        return 0.0, no-transit-signal
 
     def requires(self) -> Set[str]:
         return {geo}
 
     def produce_plan(self, analysis: Dict[str, Any], state: Dict[str, Any]) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
-        q = (analysis or {}).get(original_query, ) if isinstance(analysis, dict) else 
-        if not any(k in q for k in TRANSIT_TRIGGERS):
-            return items
         sess = (state or {}).get(session_context, {}) if isinstance(state, dict) else {}
         geo_cache = sess.get(geo_cache, {}) if isinstance(sess, dict) else {}
         if isinstance(geo_cache, dict) and origin in geo_cache and destination in geo_cache:

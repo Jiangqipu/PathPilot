@@ -1213,6 +1213,17 @@ class LangGraphApp:
             payload = None
             if sig and sig in executed_by_sig:
                 payload = executed_by_sig[sig]['payload']
+            # Fallback 1: try signature without optional 'city' for geo/text search
+            if payload is None and isinstance(t_args, dict) and t_name in ('amap__maps_geo','amap__maps_text_search'):
+                alt_args = dict(t_args); alt_args.pop('city', None)
+                alt_sig = self._create_tool_signature(t_name, alt_args)
+                if alt_sig in executed_by_sig:
+                    payload = executed_by_sig[alt_sig]['payload']
+            # Fallback 2: reuse any payload executed with the same tool name
+            if payload is None and t_name:
+                for k,v in executed_by_sig.items():
+                    if v.get('name') == t_name:
+                        payload = v.get('payload'); break
             if payload is None:
                 payload = json.dumps({'success': False, 'error': 'DUPLICATE_CALL_REPLAY_MISSING', 'error_type': 'REPLAY_ERROR'}, ensure_ascii=False)
             tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
