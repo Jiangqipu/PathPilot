@@ -50,6 +50,11 @@
       "context_handlers": [
         "store_station_codes"
       ]
+    },
+    "amap__maps_weather": {
+      "context_handlers": [
+        "store_weather_city"
+      ]
     }
   }
 }

@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
+import re
 
 from src.multi_mcp_manager import MultiMCPManager
 
@@ -43,6 +44,8 @@ class ToolRuntimeCoordinator:
         self._cooldown_seconds = int(repetition_cfg.get("cooldown_seconds", 0) or 0)
         self._cooldown_cache: Dict[str, float] = {}
         self._completed_signatures: Set[str] = set()
+        self._name_cache_key = "_name_cache"
+        self._city_cache_key = "_city_cache"
 
     # ------------------------------------------------------------------
     # Public helpers
@@ -431,16 +434,121 @@ class ToolRuntimeCoordinator:
     ) -> None:
         if not result.get("success"):
             return
+
         payload = result.get("result")
-        if not isinstance(payload, dict):
+        if payload is None:
             return
+
         station_map = session_context.setdefault("station_codes", {})
-        for item in payload.values():
-            if isinstance(item, dict):
-                name = item.get("name") or item.get("station")
-                code = item.get("code")
+        name_cache = station_map.setdefault(self._name_cache_key, {})
+        city_cache = station_map.setdefault(self._city_cache_key, {})
+        slot_key = (plan_metadata or {}).get("slot_key")
+
+        records: List[Dict[str, str]] = []
+
+        if isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("station_name") or item.get("station") or item.get("name")
+                code = item.get("station_code") or item.get("code")
                 if name and code:
-                    station_map[name] = code
+                    norm_name = str(name).strip()
+                    norm_code = str(code).strip()
+                    if norm_name and norm_code:
+                        records.append({"station_name": norm_name, "station_code": norm_code})
+        elif isinstance(payload, dict):
+            for item_key, item in payload.items():
+                if not isinstance(item, dict):
+                    continue
+                if item.get("error"):
+                    continue
+                name = item.get("station_name") or item.get("name") or item.get("station") or item_key
+                code = item.get("station_code") or item.get("code")
+                if name and code:
+                    norm_name = str(name).strip()
+                    norm_code = str(code).strip()
+                    if norm_name and norm_code:
+                        records.append({"station_name": norm_name, "station_code": norm_code})
+
+        if not records:
+            return
+
+        for record in records:
+            name_cache[record["station_name"]] = record["station_code"]
+            station_map.setdefault(record["station_name"], record["station_code"])
+
+        city_arg = tool_args.get("city") or tool_args.get("citys")
+        city_key = self._sanitize_city(city_arg)
+        if city_key:
+            city_cache[city_key] = records
+
+        if slot_key and slot_key not in station_map:
+            chosen = self._select_station_for_slot(records, city_key)
+            if chosen:
+                station_map[slot_key] = chosen["station_code"]
+                slot_meta = station_map.setdefault("_slot_meta", {})
+                slot_meta[slot_key] = chosen
+
+    def _sanitize_city(self, city: Any) -> Optional[str]:
+        if not city:
+            return None
+        cleaned = str(city).strip()
+        if not cleaned:
+            return None
+        if '|' in cleaned:
+            cleaned = cleaned.split('|', 1)[0]
+        suffixes = ('风景区', '景区', '园区', '校区', '新区')
+        for suffix in suffixes:
+            if cleaned.endswith(suffix):
+                match = re.match(r'([一-龥]{2,6}?)[一-龥]*(?:风景区|景区|园区|校区|新区)$', cleaned)
+                if match:
+                    cleaned = match.group(1)
+                else:
+                    cleaned = cleaned[:-len(suffix)]
+                break
+        if cleaned.endswith('市') and len(cleaned) > 1:
+            cleaned = cleaned[:-1]
+        return cleaned or None
+
+    def _select_station_for_slot(
+        self,
+        records: List[Dict[str, str]],
+        city_key: Optional[str],
+    ) -> Optional[Dict[str, str]]:
+        if not records:
+            return None
+        if city_key:
+            exact = next((r for r in records if r["station_name"] == city_key), None)
+            if exact:
+                return exact
+            prefixed = [r for r in records if city_key in r["station_name"]]
+            if prefixed:
+                return prefixed[0]
+        return records[0]
+
+    def _context_store_weather_city(
+        self,
+        tool_full_name: str,
+        tool_args: Dict[str, Any],
+        result: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
+        plan_metadata: Dict[str, Any],
+    ) -> None:
+        if not result.get('success'):
+            return
+        payload = result.get('result') or {}
+        city = None
+        if isinstance(payload, dict):
+            city = payload.get('city') or None
+        if not city and isinstance(tool_args, dict):
+            city = tool_args.get('city')
+        if city:
+            # 规范化（去“市”后缀）
+            if isinstance(city, str) and city.endswith('市') and len(city) > 1:
+                city = city[:-1]
+            session_context.setdefault('geo_cache', {})
+            session_context['last_weather_city'] = city
 
     # ------------------------------------------------------------------
     # Argument mappers

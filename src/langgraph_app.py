@@ -150,6 +150,38 @@ class LangGraphApp:
             return f"  -> 🛠️  工具返回 ({msg.name.replace('__', '.')[:30]}): {summary}"
         return "  -> ❔ 未知消息"
 
+    def _contextualize_intent(self, query: str, analysis):
+        """基于对话上下文对意图进行补充，处理如“信阳呢”这类省略问法。
+        规则：
+        - 若当前分类为 general，且命中 “<城市>呢” 模式，且历史中出现过天气查询，则将其视作天气查询。
+        - 若未能从文本中获取城市，则回退使用最近一次天气查询的城市（若存在）。
+        """
+        try:
+            text = (query or '').strip()
+            if getattr(analysis, 'category', None) != 'general':
+                return analysis
+            m = re.match(r"^([\u4e00-\u9fa5]{2,8})(?:市)?呢$", text)
+            if not m:
+                return analysis
+            city = m.group(1)
+            # 历史中是否出现过天气工具调用
+            had_weather = any((isinstance(m_, ToolMessage) and (m_.name == 'amap__maps_weather')) for m_ in self.conversation_history)
+            if not had_weather and not self.session_context.get('last_weather_city'):
+                return analysis
+            # 规范化城市名（去掉“市”）
+            if city.endswith('市') and len(city) > 1:
+                city = city[:-1]
+            # 修正分析意图与槽位
+            analysis.category = 'weather'
+            slots = getattr(analysis, 'slots', None)
+            if isinstance(slots, dict):
+                slots.setdefault('city', city or self.session_context.get('last_weather_city'))
+                slots.setdefault('location', slots.get('city'))
+            return analysis
+        except Exception:
+            return analysis
+
+
     async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         if state.get('analysis') and state.get('plan_shared'):
             return {}
@@ -167,6 +199,7 @@ class LangGraphApp:
         )
         biased_plan = self._apply_strategy_bias(raw_plan, analysis.category)
         normalized_plan = self.plan_manager.prepare_initial_plan(biased_plan)
+        normalized_plan = self._prune_plan_with_context(normalized_plan)
         plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
         messages: List[BaseMessage] = []
         if plan_summary:
@@ -1099,6 +1132,7 @@ class LangGraphApp:
         merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
         completed_signatures = self.tool_runtime.consume_completed_signatures()
         merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages, completed_signatures)
+        merged_plan = self._prune_plan_with_context(merged_plan)
         retained_plan: List[Dict[str, Any]] = []
         fallback_updates: List[Dict[str, Any]] = []
         for plan_item in merged_plan:
@@ -1131,6 +1165,7 @@ class LangGraphApp:
             if category:
                 fallback_updates = self._apply_strategy_bias(fallback_updates, category)
             merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
+        merged_plan = self._prune_plan_with_context(merged_plan)
         plan_hints = self.plan_manager.collect_hints(merged_plan)
         pending_hints = []
         for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
@@ -1156,6 +1191,31 @@ class LangGraphApp:
 
 
 
+
+    def _prune_plan_with_context(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not plan:
+            return []
+        station_map = self.session_context.get('station_codes', {}) or {}
+        geo_cache = self.session_context.get('geo_cache', {}) or {}
+        resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
+        resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
+        pruned: List[Dict[str, Any]] = []
+        for item in plan or []:
+            tool = item.get('tool')
+            metadata = item.get('metadata') or {}
+            slot_key = metadata.get('slot_key')
+            status = item.get('status')
+            if status == PLAN_STATUS_COMPLETED:
+                continue
+            if tool in {'12306__get-stations-code-in-city', '12306__get-station-code-by-names'}:
+                if slot_key and slot_key in resolved_station_slots:
+                    continue
+                if tool == '12306__get-station-code-by-names' and resolved_station_slots:
+                    continue
+            if tool == 'amap__maps_geo' and slot_key in resolved_geo_slots:
+                continue
+            pruned.append(item)
+        return pruned
 
     async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
         """专门负责记录停滞状态的日志。"""
