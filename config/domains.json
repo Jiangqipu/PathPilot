@@ -1,0 +1,11 @@
+{
+  "min_score": 0.5,
+  "domains": {
+    "geo": { "enabled": true, "priority": 100 },
+    "routing": { "enabled": true, "priority": 90 },
+    "transit": { "enabled": true, "priority": 90 },
+    "hotel": { "enabled": true, "priority": 80 },
+    "tickets": { "enabled": true, "priority": 70 },
+    "weather": { "enabled": true, "priority": 60 }
+  }
+}

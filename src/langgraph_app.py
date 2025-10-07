@@ -25,6 +25,7 @@ from src.model_policy import ModelPolicy
 from src.plugins.plugin_manager import PluginManager
 from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
+from src.domain_planner import DomainPlanner
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -83,6 +84,7 @@ class LangGraphApp:
         self.batch_enhancer = BatchProcessingEnhancer()
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
+        self.domain_planner = DomainPlanner()
         # Load plan type config (labels & overrides)
         _labels, _overrides = self._load_plan_type_config()
         self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
@@ -221,6 +223,21 @@ class LangGraphApp:
         biased_plan = self._apply_strategy_bias(raw_plan, analysis.category)
         normalized_plan = self.plan_manager.prepare_initial_plan(biased_plan)
         normalized_plan = self._prune_plan_with_context(normalized_plan)
+        # 域子图规划（等价重构阶段：追加且去重，不改变现有行为）
+        try:
+            domain_plan, domain_matches = self.domain_planner.plan(asdict(analysis), {
+                'session_context': self.session_context
+            })
+            if domain_plan:
+                normalized_plan = self.plan_manager.merge_plan(normalized_plan, domain_plan)
+            # 日志输出命中的子图
+            if domain_matches:
+                lines = ['--- 🧭 [域规划] ---']
+                lines.append('  命中子图: ' + ', '.join(f"{n}({sc:.2f})" for n, sc, _ in domain_matches))
+                await self._log(queue, '\n'.join(lines))
+        except Exception:
+            pass
+
         plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
         messages: List[BaseMessage] = []
         if plan_summary:
@@ -1141,18 +1158,43 @@ class LangGraphApp:
             await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
             await self._log_update('log', traceback.format_exc(), queue)
             raise
+        
         log_lines = ['\n--- 🛠️  [并行执行节点] ---']
-        tool_messages: List[ToolMessage] = []
+        # 执行结果：构建签名->payload/metrics映射，保证每个tool_call_id都有对应的ToolMessage
+        executed_by_sig = {}
         telemetry_state = dict(state.get('telemetry', {}))
         invocations = list(telemetry_state.get('tool_invocations', []))
         for log_entry, tool_message in results:
+            try:
+                full_name = getattr(tool_message, 'name', None) or log_entry.get('call', '').replace('.', '__')
+                signature = self._create_tool_signature(full_name, log_entry.get('args', {}) or {})
+                executed_by_sig[signature] = {
+                    'payload': log_entry.get('result'),
+                    'metrics': log_entry.get('metrics'),
+                    'name': full_name,
+                }
+            except Exception:
+                pass
             log_lines.append(f"  -> 调用: {log_entry['call']}")
             log_lines.append(f"     参数: {log_entry['args']}")
             log_lines.append(f"  <- 返回: {log_entry['result']}")
-            tool_messages.append(tool_message)
             metrics = log_entry.get('metrics')
             if metrics:
                 invocations.append(metrics)
+        # 使用原始tool_calls顺序，为每个id生成对应的ToolMessage；重复调用复用相同payload
+        tool_messages: List[ToolMessage] = []
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                t_name = tc.get('name'); t_args = tc.get('args', {}) or {}; t_id = tc.get('id')
+            else:
+                t_name = getattr(tc, 'name', None); t_args = getattr(tc, 'args', None) or {}; t_id = getattr(tc, 'id', None)
+            sig = self._create_tool_signature(t_name, t_args) if t_name else None
+            payload = None
+            if sig and sig in executed_by_sig:
+                payload = executed_by_sig[sig]['payload']
+            if payload is None:
+                payload = json.dumps({'success': False, 'error': 'DUPLICATE_CALL_REPLAY_MISSING', 'error_type': 'REPLAY_ERROR'}, ensure_ascii=False)
+            tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
         telemetry_state['tool_invocations'] = invocations[-200:]
         await self._log_update('log', '\n'.join(log_lines), queue)
         should_batch, pattern, batch_data = self.batch_enhancer.should_enable_batch_processing(tool_messages)
