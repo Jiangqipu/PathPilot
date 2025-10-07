@@ -6,7 +6,8 @@
     "route": "路线规划",
     "transit": "公共交通",
     "tickets": "车票信息",
-    "weather": "天气信息"
+    "weather": "天气信息",
+    "poi_text": "POI检索"
   },
   "overrides": {
     "amap__maps_geo": "geo",
