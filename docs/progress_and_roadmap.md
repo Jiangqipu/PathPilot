@@ -23,9 +23,9 @@
   - 代码位置：`src/domains/*/subgraph.py`（geo/routing/transit/hotel/tickets/weather），统一实现 `PlanProvider`，由 `src/domain_planner.py` 加载并产出计划。
   - 集成点：`src/langgraph_app.py: intent_analysis_node` 在初始计划后追加子图计划，并输出“域规划”日志与遥测。
   - 日志标识：`--- 🧭 [域规划] ---  命中子图: ...`（如未出现，多为旧版本运行/日志截断，详见第六节“验证与诊断”）。
-- context_resolver（未完成）：
-  - 目标：统一补全/归一槽位（城市名去“市”、指代继承、县级市→地级市映射、最近一次地理/车站缓存继承）。
-  - 计划：新增 `src/context_resolver.py`，在 `_build_graph()` 中插入 `intent_analysis → context_resolver → model_selection`。
+- context_resolver（已接入，首版）：
+  - 作用：统一补全/归一槽位（城市名去“市”、继承最近一次天气城市、从 geo_cache 推断城市、曲阜→济宁等票务映射）。
+  - 接入：`src/context_resolver.py`，在 `_build_graph()` 中插入 `intent_analysis → context_resolver → model_selection`。
   - 影响：显著提升上下文连续性与缺参鲁棒性（必须项，优先级最高）。
 
 ### P2 计划编译器（依赖+批次执行）与澄清问句机制（预检缺参）
@@ -36,8 +36,8 @@
 - 重要性：中高（强烈推荐，次于 P1）。
 
 ### P3 配置热加载与 `intent_rules.json`
-- 现状：`plan_types.json` 已外置；`intent_rules.json`（如 transit 触发词、POI 后缀）尚未落地。
-- 计划：新增 `config/intent_rules.json`，子图读取该配置；热加载可选（开发模式）。
+- 现状：`intent_rules.json` 已新增；Transit/Geo 子图已读取配置（transit 触发词、POI 后缀）。
+- 计划：后续增加热加载（开发模式下自动刷新）。
 - 重要性：中（提升可配置与运营效率）。
 
 ### P4 事件化可观测 & 统一摘要回注
