@@ -1545,4 +1545,263 @@ class LangGraphApp:
                 'telemetry': self.last_run_telemetry,
                 'plan': final_state.get('plan', []),
                 'validation_feedback': final_state.get('validation_feedback', []),
+            }merged_plan = self._prune_plan_with_context(merged_plan)
+        plan_hints = self.plan_manager.collect_hints(merged_plan)
+
+        pending_hints = []
+        for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
+            if hint and hint not in pending_hints:
+                pending_hints.append(hint)
+        await self._log_plan_overview(queue, merged_plan, "执行后进度")
+        if results:
+            self.telemetry_recorder.record_execution(invocations[-len(results):])
+        conversation_id = self.last_query or (state.get('messages')[0].content if state.get('messages') else 'unknown')
+        self.telemetry_recorder.record_plan_state(
+            conversation_id,
+            'executor',
+            self.plan_manager.telemetry_payload(merged_plan),
+        )
+        return {
+            'messages': tool_messages,
+            'telemetry': telemetry_state,
+            'plan': merged_plan,
+            'pending_tool_hints': pending_hints,
+            'last_cycle_had_tools': True,
+        }
+
+
+
+
+
+    def _prune_plan_with_context(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not plan:
+            return []
+        station_map = self.session_context.get('station_codes', {}) or {}
+        geo_cache = self.session_context.get('geo_cache', {}) or {}
+        resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
+        resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
+        pruned: List[Dict[str, Any]] = []
+        for item in plan or []:
+            try:
+                md = (item.get('metadata') or {})
+                if md.get('type') == 'hotel_search':
+                    q = self.last_query or ''
+                    if not re.search('酒店|住宿|宾馆', q):
+                        # 移除与酒店无关的搜索步骤
+                        continue
+            except Exception:
+                pass
+            tool = item.get('tool')
+            metadata = item.get('metadata') or {}
+            slot_key = metadata.get('slot_key')
+            status = item.get('status')
+            if status == PLAN_STATUS_COMPLETED:
+                continue
+            if tool in {'12306__get-stations-code-in-city', '12306__get-station-code-by-names'}:
+                if slot_key and slot_key in resolved_station_slots:
+                    continue
+                if tool == '12306__get-station-code-by-names' and resolved_station_slots:
+                    continue
+            if tool == 'amap__maps_geo' and slot_key in resolved_geo_slots:
+                continue
+            pruned.append(item)
+        return pruned
+
+    async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
+        """专门负责记录停滞状态的日志。"""
+        log_lines = []
+        stagnation_reason = state.get('stagnation_reason')
+        if stagnation_reason:
+            log_lines.extend([
+                "\n--- 🚦 [循环健康检查] ---",
+                f"  -> 决策: 停滞！原因: {stagnation_reason} 流程将强制结束。"
+            ])
+            if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
+            return
+
+        failures = state.get('consecutive_failures', 0)
+        if failures > 0:
+             log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。"])
+        if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
+
+
+    def _find_last_tool_cycle(self, state: AgentState) -> tuple[Optional[AIMessage], List[ToolMessage]]:
+        messages = state['messages']
+        last_ai_message_idx = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage) and self._get_tool_calls_from_message(messages[i])), -1)
+        if last_ai_message_idx == -1: return None, []
+        tool_messages = messages[last_ai_message_idx + 1:]
+        if not all(isinstance(m, ToolMessage) for m in tool_messages): return None, []
+        return messages[last_ai_message_idx], tool_messages
+
+    def _has_meaningful_content(self, data: Any, depth: int = 0) -> bool:
+        if data is None:
+            return False
+        if isinstance(data, str):
+            return bool(data.strip())
+        if isinstance(data, (int, float, bool)):
+            return True
+        if isinstance(data, dict):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(value, depth + 1) for value in data.values())
+        if isinstance(data, (list, tuple)):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(item, depth + 1) for item in data)
+        return True
+
+    def _evaluate_tool_response(self, tool_name: str, payload: Any) -> Dict[str, Any]:
+        issues: List[str] = []
+        reason = ''
+        if not isinstance(payload, dict):
+            if self._has_meaningful_content(payload):
+                return {'is_valid': True, 'issues': issues, 'reason': '返回内容非结构化但非空'}
+            issues.append('返回内容为空或格式不受支持')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('success') is False:
+            issues.append(str(payload.get('error_details') or payload.get('error') or '工具返回失败'))
+            return {'is_valid': False, 'issues': issues, 'reason': '工具标记失败'}
+
+        result_payload = payload.get('result')
+        if result_payload is None:
+            for key in ('data', 'records', 'pois', 'items'):
+                if key in payload:
+                    result_payload = payload.get(key)
+                    break
+
+        if not self._has_meaningful_content(result_payload):
+            message = payload.get('message')
+            if isinstance(message, str) and message.strip():
+                issues.append(message.strip())
+            issues.append('结果内容为空')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('fallback_used'):
+            reason = '结构化检查通过（回退结果）'
+        else:
+            reason = '结构化检查通过'
+        return {'is_valid': True, 'issues': issues, 'reason': reason}
+
+
+    def _analyze_tool_results(self, ai_message: AIMessage, tool_messages: List[ToolMessage]) -> Dict[str, Any]:
+        analysis = {'had_success': False, 'first_failure_signature': None, 'new_signatures': []}
+        tool_calls_made = self._get_tool_calls_from_message(ai_message)
+
+        for tool_msg in tool_messages:
+            original_call = next((tc for tc in tool_calls_made if tc.get('id') == tool_msg.tool_call_id), None)
+            if not original_call: continue
+            current_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
+            analysis['new_signatures'].append(current_signature)
+            try:
+                result = json.loads(tool_msg.content)
+                is_failure = result.get("success") is False
+                if not is_failure: analysis['had_success'] = True
+                elif not analysis['first_failure_signature']: analysis['first_failure_signature'] = current_signature
+            except (json.JSONDecodeError, TypeError):
+                if not analysis['first_failure_signature']: analysis['first_failure_signature'] = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
+        return analysis
+
+    async def _update_failure_state(self, state: AgentState, analysis: Dict[str, Any], queue: Optional[asyncio.Queue]) -> Dict[str, Any]:
+        updated_history = state.get('call_history', []) + analysis['new_signatures']
+        if analysis['had_success']:
+            await self._log_update('log', "  -> [进展探测] ✅ 成功", queue)
+            return {"last_tool_signature": None, "consecutive_failures": 0, "call_history": updated_history}
+        else:
+            consecutive_failures = state.get('consecutive_failures', 0)
+            last_signature = state.get('last_tool_signature')
+            first_failure_signature = analysis['first_failure_signature']
+            if first_failure_signature and first_failure_signature == last_signature:
+                new_failures = consecutive_failures + 1
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 连续失败。次数: {new_failures}", queue)
+                return {"consecutive_failures": new_failures, "call_history": updated_history}
+            else:
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}", queue)
+                return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
+
+    async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
+        await self._log_stagnation_status(state, queue)
+        ai_message, tool_messages = self._find_last_tool_cycle(state)
+        if not ai_message or not tool_messages:
+            return {'last_cycle_had_tools': False}
+        analysis_results = self._analyze_tool_results(ai_message, tool_messages)
+        updates = await self._update_failure_state(state, analysis_results, queue)
+        if updates is None:
+            updates = {}
+        updates['last_cycle_had_tools'] = False
+        return updates
+
+    async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
+        if not self.plugins_initialized:
+            await self.plugin_manager.initialize_all()
+            self.plugins_initialized = True
+        if not self.conversation_history:
+            system_prompt = (
+                "你是一个追求极致效率和高稳定性的顶级智能助手。"
+                "**首要指令：效率最大化**。在每一步思考中，你都必须优先选择能够最快、最直接地解决用户问题的路径。因此，在决定调用任何工具之前，你必须遵循以下思考模式："
+                "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
+                "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
+                "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
+                "**示例**: 当用户需要查询北京天安门和上海外滩两个地标的详细信息时，你必须在第一步就 **同时** 发起两个 `amap__maps_text_search` 调用。**重要**: 对于包含地理位置的查询，必须严格按照后面的地图工具选择策略选择工具，不得混用。机构名称如河南日报报业大厦必须用maps_text_search。**严禁**串行调用。"
+                "**反面教材**: 当用户要求查找'附近带有游泳池的5家酒店'时，**严禁**像这样思考：'先搜酒店列表 -> 查第1家详情 -> 查第2家详情 -> ...'。正确的做法是：'一次性搜索所有符合条件的酒店'，如果工具不支持直接筛选，则'获取酒店列表后，一次性并行查询所有酒店的详情'。"
+                "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
+                "你必须遵循以下恢复策略："
+                "- **IF `error_type` is `INVALID_PARAMETERS`**: "
+                "  仔细阅读 `error_details` 和 `suggestion`，分析是哪个参数错了。结合用户原始问题和工具的 schema 描述，**修正参数** 后重试。例如，如果提示`city`不能为空，就从用户问题中找到城市信息并加上。"
+                "- **IF `error_type` is `RESOURCE_NOT_FOUND`**: "
+                "  这意味着当前工具无法找到用户指定的资源。**不要**用同一个工具重试。你应该切换到一个功能相关但**更宽泛**或**不同角度**的工具。例如，当 `get-station-code-of-citys` 找不到 '曲阜' 时，你应该切换到 `get-station-code-by-names` 去直接查 '曲阜' 这个站名。"
+                "- **IF `error_type` is `API_FAILURE` or `NETWORK_ERROR`**: "
+                "  这通常是外部服务暂时不可用。**不要**立即重试同一个工具。如果工具列表里有功能类似的替代品，请尝试替代品。如果没有，请向用户报告该服务暂时无法使用，并询问是否需要其他帮助。"
+                "**重要：地图工具选择策略（覆盖所有其他规则）**："                "对于地理位置相关的查询，你必须根据用户输入的特征智能选择最合适的工具："                "1. **使用 `amap__maps_geo` (地理编码)** - 当用户提供的是完整的结构化地址时："                "   - 示例：河南省郑州市中原区建设路123号、北京市朝阳区国贸中心2号楼、上海市浦东新区陆家嘴金融中心"                "   - 特征：包含省/市/区/街道等行政区划层级信息，地址结构完整"                "   - 适用场景：地址解析、获取精确坐标、行政区划查询"                "2. **使用 `amap__maps_text_search` (文本搜索)** - 当用户提供的是名称、关键词或不完整信息时："                "   - 示例：河南日报报业大厦、郑州火车站、附近的咖啡店、北京大学"                "   - 特征：机构名称、建筑物名称、地标名称、或搜索类查询"                "   - 适用场景：POI搜索、设施查找、地标定位"                "3. **判断原则（最高优先级）**："                "   - 如果查询包含完整的 省+市+区+具体地址 格式 → 优先使用 `maps_geo`"                "   - 如果查询是机构名称、建筑名称、地标名称 → 优先使用 `maps_text_search`"                "   - 如果不确定，建议优先尝试 `maps_text_search`，因为它的语义理解能力更强"                "4. **并行验证机制**："                "   - 系统已配置自动并行验证，当使用一个地图工具时会自动调用另一个进行交叉验证"                "   - 你会收到两种方法的结果，请根据结果质量和相关性智能选择最佳答案"                "   - 通常 `maps_text_search` 在语义理解方面更强，`maps_geo` 在地址解析方面更准确"
+                "**基本原则：任务导向**。你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
+            )
+            self.conversation_history.append(SystemMessage(content=system_prompt))
+        self.conversation_history.append(HumanMessage(content=user_query))
+        self.runtime_tool_cache = {}
+        self.last_query = user_query
+        graph_input_state: AgentState = {
+            'messages': self.conversation_history,
+            'last_tool_signature': None,
+            'consecutive_failures': 0,
+            'call_history': [],
+            'stagnation_reason': None,
+            'telemetry': {'tool_invocations': []},
+            'analysis': None,
+            'plan': [],
+            'plan_shared': False,
+            'pending_tool_hints': [],
+            'validation_feedback': [],
+            'last_cycle_had_tools': False,
+        }
+        config = {"recursion_limit": 80}
+        if update_queue: config["configurable"] = {"update_queue": update_queue}
+        if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
+        final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        self.conversation_history = final_state["messages"]
+        self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
+        last_message = final_state["messages"][-1]
+        final_response_content = "处理已结束。"
+        self.runtime_tool_cache = {}
+        
+        stagnation_reason = final_state.get('stagnation_reason')
+        if stagnation_reason:
+            final_response_content = f"抱歉，我在处理您的请求时似乎陷入了一个低效的循环，已提前终止。请尝试缩小范围或换一种方式提问。\n(技术细节: {stagnation_reason})"
+        elif isinstance(last_message, AIMessage):
+            final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
+
+        if update_queue:
+            await self._log_update('final_answer', final_response_content, update_queue)
+        else:
+            tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
+            current_model = self.llm_manager.get_current_model()
+            provider_name = current_model.name if current_model else "unknown"
+            return {
+                'query': user_query,
+                'llm_provider': provider_name,
+                'tools_used': tools_used,
+                'response': final_response_content,
+                'telemetry': self.last_run_telemetry,
+                'plan': final_state.get('plan', []),
+                'validation_feedback': final_state.get('validation_feedback', []),
             }
