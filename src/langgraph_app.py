@@ -577,11 +577,32 @@ class LangGraphApp:
         if pending_hints:
             hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
             log_lines.append(f"  -> 计划提示: {', '.join(pending_hints[:3])}")
-        tools_for_llm = self._sorted_tools_for_llm(category)
-        response = await self.llm_manager.tool_router_completion(
-            messages=state['messages'] + hint_messages,
-            tools=tools_for_llm,
-        )
+        # 当未配置任何可用 LLM 时，启用本地计划路由兜底
+        if not self.llm_manager.get_current_model():
+            plan = state.get('plan', []) or []
+            pending = [it for it in plan if it.get('status', self.plan_manager.STATUS_PENDING) == self.plan_manager.STATUS_PENDING]
+            def _priority(x):
+                return x.get('adjusted_priority', x.get('priority', 0.0))
+            pending.sort(key=_priority, reverse=True)
+            selected = pending[:3]
+            tool_calls_local = []
+            from langchain_core.messages.tool import ToolCall
+            for i, it in enumerate(selected):
+                name = it.get('tool') or 'unknown'
+                args = it.get('args', {}) or {}
+                tool_calls_local.append(ToolCall(name=name, args=args, id=f'local_{i+1}'))
+            response = AIMessage(content='', tool_calls=tool_calls_local)
+            if tool_calls_local:
+                names = [tc.name.replace('__', '.') for tc in tool_calls_local]
+                log_lines.append('  <- 决策: [本地计划路由] 调用工具 -> [' + ', '.join(names) + ']')
+            else:
+                log_lines.append('  <- 决策: [本地计划路由] 信息充足，生成最终回答')
+        else:
+            tools_for_llm = self._sorted_tools_for_llm(category)
+            response = await self.llm_manager.tool_router_completion(
+                messages=state['messages'] + hint_messages,
+                tools=tools_for_llm,
+            )
         tool_calls = self._get_tool_calls_from_message(response)
         if tool_calls:
             tool_names = [tc.get('name', 'unknown_tool').replace('__', '.') for tc in tool_calls]

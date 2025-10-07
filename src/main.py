@@ -44,39 +44,47 @@ async def main_loop(app: LangGraphApp):
             print(f"\n⚠️  检测到输入流结束，程序退出。")
             break
         except Exception as e:
-            print(f"❌ 处理过程中出现错误: {e}")
-
+            import traceback
+            print("\n❌ 初始化或运行失败:", e)
+            traceback.print_exc()
 async def main():
-    print("=== LangGraph + 高德MCP + 12306MCP 智能助手 ===")
-    
-    llm_manager = None
-    mcp_manager = None
-    
-    try:
-        llm_manager = UnifiedLLMManager()
-        mcp_manager = MultiMCPManager()
-        await mcp_manager.connect_all()
+        print("=== LangGraph + 高德MCP + 12306MCP 智能助手 ===")
         
-        if not mcp_manager.connected_servers:
-            print("\n❌ 没有任何 MCP 服务连接成功，程序无法运行。")
-            return
-
-        app = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
-
-        default_model = llm_manager.auto_select_default_model("deepseek-chat")
-        if not default_model:
-            print("\n❌ 未找到可用的语言模型，程序退出。")
-            return
-
-        print(f"\n🚀 启动智能助手，使用模型: {llm_manager.get_current_model().display_name}")
-
-        await main_loop(app)
-
-    finally:
-        print("\n👋 再见！正在清理所有资源...")
-        if mcp_manager:
-            await mcp_manager.disconnect_all()
-        await asyncio.sleep(0.5)
+        llm_manager = None
+        mcp_manager = None
+        
+        try:
+            llm_manager = UnifiedLLMManager()
+            mcp_manager = MultiMCPManager()
+            await mcp_manager.connect_all()
+            print("[debug] after connect_all")
+            
+            if not mcp_manager.connected_servers:
+                print("\n❌ 没有任何 MCP 服务连接成功，程序无法运行。")
+                return
+    
+            app = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
+            print("[debug] after app init")
+    
+            default_model = llm_manager.auto_select_default_model("deepseek-chat")
+            print("[debug] after auto_select_default_model")
+            if not default_model:
+                print("\n⚠️ 未找到可用的语言模型，将启用本地计划路由（无模型）。")
+            model_obj = llm_manager.get_current_model()
+            model_name = model_obj.display_name if model_obj else "Local Planner"
+            print(f"\n🚀 启动智能助手，使用模型: {model_name}")
+    
+            await main_loop(app)
+    
+        except Exception as e:
+            import traceback
+            print("\n❌ 初始化或运行失败:", e)
+            traceback.print_exc()
+        finally:
+            print("\n👋 再见！正在清理所有资源...")
+            if mcp_manager:
+                await mcp_manager.disconnect_all()
+            await asyncio.sleep(0.5)
 
 if __name__ == "__main__":
     loop = asyncio.new_event_loop()

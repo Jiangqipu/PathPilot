@@ -1,8 +1,8 @@
 # LangGraph 项目进展与路线图（可复用说明）
 
-- 更新时间：2025-10-07 21:27:47
+- 更新时间：2025-10-07 21:43:18
 - 当前分支：feature/domain-subgraphs
-- 当前提交：bd7bd67
+- 当前提交：b5a1879
 - 运行入口：`python src/main.py`（需先 `source venv/bin/activate`）
 
 ---
