@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Tuple
 
 from src.domains.base.subgraph import PlanProvider
 
-DEFAULT_CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), 'config', 'domains.json'))
+DEFAULT_CONFIG_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', 'config', 'domains.json')
+)
 
 class DomainPlanner:
     def __init__(self, config_path: str | None = None) -> None:
@@ -23,6 +25,15 @@ class DomainPlanner:
         except Exception:
             self._cfg = {}
         domains = (self._cfg.get('domains') or {}) if isinstance(self._cfg, dict) else {}
+        if not domains:
+            domains = {
+                'geo': {'enabled': True, 'priority': 100},
+                'routing': {'enabled': True, 'priority': 90},
+                'transit': {'enabled': True, 'priority': 90},
+                'hotel': {'enabled': True, 'priority': 80},
+                'tickets': {'enabled': True, 'priority': 70},
+                'weather': {'enabled': True, 'priority': 60},
+            }
         self._registry.clear()
         for name, meta in domains.items():
             if not (isinstance(meta, dict) and meta.get('enabled', True)):

@@ -26,6 +26,7 @@ from src.plugins.plugin_manager import PluginManager
 from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.domain_planner import DomainPlanner
+from src.context_resolver import ContextResolver
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -85,6 +86,7 @@ class LangGraphApp:
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
         self.domain_planner = DomainPlanner()
+        self.context_resolver = ContextResolver()
         # Load plan type config (labels & overrides)
         _labels, _overrides = self._load_plan_type_config()
         self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
@@ -134,19 +136,32 @@ class LangGraphApp:
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("intent_analysis", self.intent_analysis_node)
+        workflow.add_node("context_resolver", self.context_resolver_node)
         workflow.add_node("model_selection", self.model_selection_node)
         workflow.add_node("router", self.router_node)
         workflow.add_node("executor", self.executor_node)
         workflow.add_node("validator", self.validator_node)
         workflow.add_node("stagnation_check", self.stagnation_check_node)
         workflow.set_entry_point("intent_analysis")
-        workflow.add_edge("intent_analysis", "model_selection")
+        workflow.add_edge("intent_analysis", "context_resolver")
+        workflow.add_edge("context_resolver", "model_selection")
         workflow.add_edge("model_selection", "router")
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
         workflow.add_edge("executor", "validator")
         workflow.add_edge("validator", "stagnation_check")
         workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "router", "stagnate": END})
         return workflow.compile()
+
+    
+
+    async def context_resolver_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        analysis = state.get('analysis') or {}
+        if not isinstance(analysis, dict):
+            return {}
+        resolved, _ = self.context_resolver.resolve(analysis, self.session_context)
+        # resolver mutates slots in-place; ensure state carries updated analysis
+        state['analysis'] = resolved
+        return {'analysis': state['analysis']}
 
     def _get_tool_calls_from_message(self, msg: BaseMessage) -> List[Dict]:
         raw_tool_calls = getattr(msg, 'tool_calls', []) or getattr(msg, 'additional_kwargs', {}).get('tool_calls', [])
@@ -231,6 +246,12 @@ class LangGraphApp:
             if domain_plan:
                 normalized_plan = self.plan_manager.merge_plan(normalized_plan, domain_plan)
             # 日志输出命中的子图
+            # 记录域规划遥测
+            try:
+                cid = self.last_query or latest_user.content
+                self.telemetry_recorder.record_domain_plans(cid, domain_matches, domain_plan)
+            except Exception:
+                pass
             if domain_matches:
                 lines = ['--- 🧭 [域规划] ---']
                 lines.append('  命中子图: ' + ', '.join(f"{n}({sc:.2f})" for n, sc, _ in domain_matches))
@@ -1261,34 +1282,8 @@ class LangGraphApp:
                 fallback_updates = self._apply_strategy_bias(fallback_updates, category)
             merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
         merged_plan = self._prune_plan_with_context(merged_plan)
-        # 动态补充公共交通规划（post_geo 保险）：当用户偏好公交且计划中尚无transit时
-        try:
-            prefer_transit = any(k in (self.last_query or '') for k in ['公交','地铁','公共交通','换乘'])
-            has_transit = any((it.get('tool') == 'amap__maps_direction_transit_integrated') for it in merged_plan)
-            geo_cache = self.session_context.get('geo_cache', {}) or {}
-            if prefer_transit and not has_transit and isinstance(geo_cache.get('origin'), dict) and isinstance(geo_cache.get('destination'), dict):
-                origin_loc = geo_cache.get('origin', {}).get('location')
-                dest_loc = geo_cache.get('destination', {}).get('location')
-                if origin_loc and dest_loc:
-                    slots = (state.get('analysis') or {}).get('slots', {}) if isinstance(state.get('analysis'), dict) else {}
-                    def _norm_city(val):
-                        try:
-                            txt = (val or '').strip()
-                            return txt[:-1] if txt.endswith('市') and len(txt) > 1 else txt
-                        except Exception:
-                            return ''
-                    city = _norm_city(slots.get('origin_city') or '')
-                    cityd = _norm_city(slots.get('destination_city') or '')
-                    upd = [{
-                        'tool': 'amap__maps_direction_transit_integrated',
-                        'args': {'origin': origin_loc, 'destination': dest_loc, 'city': city, 'cityd': cityd},
-                        'priority': 3.2,
-                        'metadata': {'type': 'transit', 'source': 'post_geo'}
-                    }]
-                    merged_plan = self.plan_manager.merge_plan(merged_plan, upd)
-        except Exception:
-            pass
         plan_hints = self.plan_manager.collect_hints(merged_plan)
+
         pending_hints = []
         for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
             if hint and hint not in pending_hints:
@@ -1544,34 +1539,7 @@ class LangGraphApp:
                 'response': final_response_content,
                 'telemetry': self.last_run_telemetry,
                 'plan': final_state.get('plan', []),
-                'validation_feedback': final_state.get('validation_feedback', []),
-            }merged_plan = self._prune_plan_with_context(merged_plan)
-        plan_hints = self.plan_manager.collect_hints(merged_plan)
-
-        pending_hints = []
-        for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
-            if hint and hint not in pending_hints:
-                pending_hints.append(hint)
-        await self._log_plan_overview(queue, merged_plan, "执行后进度")
-        if results:
-            self.telemetry_recorder.record_execution(invocations[-len(results):])
-        conversation_id = self.last_query or (state.get('messages')[0].content if state.get('messages') else 'unknown')
-        self.telemetry_recorder.record_plan_state(
-            conversation_id,
-            'executor',
-            self.plan_manager.telemetry_payload(merged_plan),
-        )
-        return {
-            'messages': tool_messages,
-            'telemetry': telemetry_state,
-            'plan': merged_plan,
-            'pending_tool_hints': pending_hints,
-            'last_cycle_had_tools': True,
-        }
-
-
-
-
+                'validation_feedback': final_state.get('validation_feedback', []),            }
 
     def _prune_plan_with_context(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not plan:

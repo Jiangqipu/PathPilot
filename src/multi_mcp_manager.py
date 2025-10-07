@@ -121,21 +121,20 @@ class MultiMCPManager:
             if isinstance(final_content, str):
                 if "API 调用失败" in final_content or "ENGINE_RESPONSE_DATA_ERROR" in final_content:
                     return {
-                # Normalize common string error patterns to structured failure
-                low = final_content.strip().lower()
-                if low.startswith('error:') or 'not found' in low:
-                    return {
                         "success": False,
-                        "error_type": "RESOURCE_NOT_FOUND",
+                        "error_type": "API_FAILURE",
                         "error_details": final_content,
                         "timestamp": timestamp,
                         "response_time": duration,
                         "server": server_name,
                         "tool": tool_name,
                     }
-    
+                # Normalize common string error patterns to structured failure
+                low = final_content.strip().lower()
+                if low.startswith('error:') or 'not found' in low:
+                    return {
                         "success": False,
-                        "error_type": "API_FAILURE",
+                        "error_type": "RESOURCE_NOT_FOUND",
                         "error_details": final_content,
                         "timestamp": timestamp,
                         "response_time": duration,

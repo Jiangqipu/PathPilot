@@ -56,6 +56,17 @@ class TelemetryRecorder:
         self.data.setdefault("plan_trace", []).append(entry)
         self._flush()
 
+    def record_domain_plans(self, conversation_id: str, matches, items) -> None:
+        entry = {
+            'conversation_id': conversation_id,
+            'stage': 'domain_plan',
+            'timestamp': datetime.utcnow().isoformat(),
+            'matches': [ {'name': n, 'score': sc, 'reason': rs} for (n, sc, rs) in (matches or []) ],
+            'items': [ {'tool': it.get('tool'), 'type': (it.get('metadata') or {}).get('type')} for it in (items or []) ],
+        }
+        self.data.setdefault('plan_trace', []).append(entry)
+        self._flush()
+
     def record_execution(self, results: Iterable[Dict[str, Any]]) -> None:
         for result in results:
             tool_name = result.get("tool")
