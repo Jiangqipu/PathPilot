@@ -10,7 +10,8 @@ class HotelSubgraph(PlanProvider):
     def can_handle(self, analysis: Dict[str, Any], state: Dict[str, Any]) -> Tuple[float, str]:
         q = (analysis or {}).get('original_query','') if isinstance(analysis, dict) else ''
         features = (analysis or {}).get('features', []) if isinstance(analysis, dict) else []
-        if any(k in q for k in HOTEL_TRIGGERS) or features:
+        feature_hit = any(isinstance(f, str) and any(tag in f for tag in HOTEL_TRIGGERS) for f in (features or []))
+        if any(k in q for k in HOTEL_TRIGGERS) or feature_hit:
             return 0.75,'hotel-demand'
         return 0.0,'no-hotel'
 
