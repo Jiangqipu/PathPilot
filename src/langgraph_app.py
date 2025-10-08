@@ -240,7 +240,30 @@ class LangGraphApp:
         normalized_plan = self._prune_plan_with_context(normalized_plan)
         # 域子图规划（等价重构阶段：追加且去重，不改变现有行为）
         try:
-            domain_plan, domain_matches = self.domain_planner.plan(asdict(analysis), {
+            analysis_dict = asdict(analysis)
+            try:
+                import os, json
+                cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'intent_rules.json'))
+                triggers = ["公交", "地铁", "公共交通", "换乘"]
+                if os.path.exists(cfg):
+                    with open(cfg, 'r', encoding='utf-8') as f:
+                        payload = json.load(f) or {}
+                    arr = payload.get('transit_triggers')
+                    if isinstance(arr, list) and arr:
+                        triggers = [str(x) for x in arr]
+            except Exception:
+                triggers = ["公交", "地铁", "公共交通", "换乘"]
+            oq = analysis_dict.get('original_query') or latest_user.content
+            feats = analysis_dict.get('features') or []
+            try:
+                if any(k in oq for k in triggers):
+                    if '公交' not in feats:
+                        feats.append('公交')
+                    analysis_dict['features'] = feats
+            except Exception:
+                pass
+
+            domain_plan, domain_matches = self.domain_planner.plan(analysis_dict, {
                 'session_context': self.session_context
             })
             if domain_plan:
