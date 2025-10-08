@@ -183,10 +183,8 @@ class LangGraphApp:
                 return f"  -> 🤖 AI -> 🛠️  请求工具: [{', '.join(tool_names)}]"
             else: return f"  -> 🤖 AI: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
         elif isinstance(msg, ToolMessage):
-            content_str, first_line = str(msg.content), ""
-            if content_str: first_line = content_str.split('\\n')[0].split('\n')[0]
-            summary = f"{first_line[:120]}{'...' if len(first_line) > 120 else ''}"
-            return f"  -> 🛠️  工具返回 ({msg.name.replace('__', '.')[:30]}): {summary}"
+            content_str = str(msg.content)
+            return "  -> 🛠️  工具返回 ({}): {}".format(msg.name.replace("__", ".")[:30], content_str)
         return "  -> ❔ 未知消息"
 
     def _contextualize_intent(self, query: str, analysis):
