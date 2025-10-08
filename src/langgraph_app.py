@@ -1252,6 +1252,75 @@ class LangGraphApp:
             status = '成功' if success else ('失败' if success is False else '未知')
             log_lines.append(f"  <- 结果: {status}; 用时 {rt_s}; 错误: {err_t or '-'}{fb}")
             metrics = log_entry.get('metrics')
+            # 关键要点提炼（按工具类型提取核心字段）
+            try:
+                call_name = log_entry.get("call")
+                res = payload.get("result") if isinstance(payload, dict) else None
+                if call_name == "12306.get-current-date" and isinstance(res, str):
+                    log_lines.append("  ↳ 日期: " + res)
+                elif call_name in ("12306.get-station-code-of-citys","12306.get-station-code-by-names") and isinstance(res, dict):
+                    pairs=[]
+                    for k,v in res.items():
+                        if isinstance(v, dict):
+                            code=v.get("station_code") or v.get("code")
+                            name=v.get("station_name") or v.get("station") or k
+                            if code:
+                                pairs.append(name + "->" + code)
+                    if pairs:
+                        log_lines.append("  ↳ 站点: " + " | ".join(pairs[:4]))
+                elif call_name == "12306.get-tickets" and isinstance(res, str):
+                    lines=[ln.strip() for ln in res.splitlines() if "->" in ln][:2]
+                    if lines:
+                        log_lines.append("  ↳ 车次: " + " / ".join(lines))
+                elif call_name == "amap.maps_geo" and isinstance(res, dict):
+                    arr=res.get("results")
+                    if isinstance(arr,list) and arr:
+                        it=arr[0]
+                        loc=str(it.get("location"))
+                        city=str(it.get("city") or "")
+                        dist=str(it.get("district") or "")
+                        ad=str(it.get("adcode") or "")
+                        city_show = city + ("·"+dist if dist else "")
+                        log_lines.append("  ↳ 位置: " + loc + "; 城市: " + city_show + "; adcode: " + ad)
+                elif call_name == "amap.maps_search_detail" and isinstance(res, dict):
+                    nm=str(res.get("name") or "")
+                    rating=str(res.get("rating") or "")
+                    loc=str(res.get("location") or "")
+                    log_lines.append("  ↳ 酒店: " + nm + " | 评分:" + (rating or "-") + " | 位置:" + loc)
+                elif call_name == "amap.maps_around_search" and isinstance(res, dict):
+                    pois=res.get("pois")
+                    if isinstance(pois,list) and pois:
+                        names=[(p.get("name") or "") + "(" + (p.get("id") or "") + ")" for p in pois[:3]]
+                        log_lines.append("  ↳ 附近: " + "，".join(names))
+                elif call_name == "amap.maps_direction_driving" and isinstance(res, dict):
+                    paths=(res.get("paths") or [])
+                    if paths:
+                        d=paths[0].get("distance"); t=paths[0].get("duration")
+                        try:
+                            km = (str(round(float(d)/1000,1)) + "km") if d is not None else "-"
+                        except Exception:
+                            km = str(d) if d is not None else "-"
+                        try:
+                            mins = int(int(t)/60) if t is not None else None
+                            tm = (str(mins) + "分钟") if mins is not None else "-"
+                        except Exception:
+                            tm = str(t) if t is not None else "-"
+                        log_lines.append("  ↳ 驾车: 距离" + km + " 用时" + tm)
+                elif call_name == "amap.maps_direction_transit_integrated" and isinstance(res, dict):
+                    dist=str(res.get("distance") or "-")
+                    dur=str(res.get("duration") or "-")
+                    log_lines.append("  ↳ 公交: 距离" + dist + " 用时" + dur)
+                elif call_name == "amap.maps_weather" and isinstance(res, dict):
+                    city=str(res.get("city") or "")
+                    f=None
+                    arr=res.get("forecasts")
+                    if isinstance(arr,list) and arr:
+                        f=arr[0]
+                    if isinstance(f,dict):
+                        info = city + " " + str(f.get("date","")) + " " + str(f.get("dayweather","")) + " " + str(f.get("daytemp","")) + "°C/" + str(f.get("nighttemp","")) + "°C"
+                        log_lines.append("  ↳ 天气: " + info)
+            except Exception:
+                pass
             if metrics:
                 invocations.append(metrics)
             if metrics:
