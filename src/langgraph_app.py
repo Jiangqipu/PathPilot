@@ -1021,7 +1021,6 @@ class LangGraphApp:
         
         # 执行主要工具调用
         execution_log.append(f"🔍 执行主查询: {server_name}.{tool_name}")
-        print(f"  -> 🔍 执行主查询: {server_name}.{tool_name}")
         primary_result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
         results.append({
             "server": server_name,
@@ -1047,7 +1046,6 @@ class LangGraphApp:
                     verify_args = args_converter(tool_args)
                     if verify_args:  # 只有能成功转换参数才执行
                         execution_log.append(f"🔍 并行验证查询: {verify_server}.{verify_tool}")
-                        print(f"  -> 🔍 并行验证查询: {verify_server}.{verify_tool}")
                         verification_result = await self.mcp_manager.call_tool(verify_server, verify_tool, verify_args)
                         results.append({
                             "server": verify_server,
@@ -1321,8 +1319,6 @@ class LangGraphApp:
                         log_lines.append("  ↳ 天气: " + info)
             except Exception:
                 pass
-            if metrics:
-                invocations.append(metrics)
             if metrics:
                 invocations.append(metrics)
         # 使用原始tool_calls顺序，为每个id生成对应的ToolMessage；重复调用复用相同payload
