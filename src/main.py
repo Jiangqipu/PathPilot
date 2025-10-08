@@ -57,17 +57,14 @@ async def main():
             llm_manager = UnifiedLLMManager()
             mcp_manager = MultiMCPManager()
             await mcp_manager.connect_all()
-            print("[debug] after connect_all")
             
             if not mcp_manager.connected_servers:
                 print("\n❌ 没有任何 MCP 服务连接成功，程序无法运行。")
                 return
     
             app = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
-            print("[debug] after app init")
     
             default_model = llm_manager.auto_select_default_model("deepseek-chat")
-            print("[debug] after auto_select_default_model")
             if not default_model:
                 print("\n⚠️ 未找到可用的语言模型，将启用本地计划路由（无模型）。")
             model_obj = llm_manager.get_current_model()

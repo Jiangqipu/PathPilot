@@ -1,12 +1,16 @@
 from __future__ import annotations
 from typing import Any, Dict, List, Tuple, Set, Optional
 from ..base.subgraph import PlanProvider
-import os, json
+import os
+import json
 
 
 def _load_transit_triggers() -> List[str]:
+    """Load transit trigger words from config/intent_rules.json if available."""
     try:
-        cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), .., .., config, intent_rules.json))
+        cfg = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), .., .., .., config, intent_rules.json)
+        )
         if os.path.exists(cfg):
             with open(cfg, r, encoding=utf-8) as f:
                 payload = json.load(f) or {}
@@ -37,7 +41,7 @@ class TransitSubgraph(PlanProvider):
         q = (analysis or {}).get(original_query, ) if isinstance(analysis, dict) else 
         cat = (analysis or {}).get(category) if isinstance(analysis, dict) else None
         features = (analysis or {}).get(features, []) if isinstance(analysis, dict) else []
-        if any(k in q for k in TRANSIT_TRIGGERS) or (cat in {route, travel_itinerary, transit}) or any(k in (公交, 地铁) for k in features):
+        if any(k in q for k in TRANSIT_TRIGGERS) or (cat in {route, travel_itinerary, transit}) or (公交 in features or 地铁 in features):
             return 0.8, transit-candidate
         return 0.0, no-transit-signal
 
@@ -52,8 +56,8 @@ class TransitSubgraph(PlanProvider):
             origin_loc = (geo_cache.get(origin) or {}).get(location)
             dest_loc = (geo_cache.get(destination) or {}).get(location)
             slots = (analysis or {}).get(slots, {}) if isinstance(analysis, dict) else {}
-            city = _norm_city(slots.get(origin_city) or slots.get(city) or )
-            cityd = _norm_city(slots.get(destination_city) or )
+            city = _norm_city(slots.get(origin_city) or slots.get(city))
+            cityd = _norm_city(slots.get(destination_city))
             items.append({
                 tool: amap__maps_direction_transit_integrated,
                 args: {origin: origin_loc, destination: dest_loc, city: city or , cityd: cityd or },
@@ -61,3 +65,4 @@ class TransitSubgraph(PlanProvider):
                 metadata: {type: transit, source: subgraph:transit}
             })
         return items
+PY

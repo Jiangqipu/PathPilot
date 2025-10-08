@@ -101,6 +101,7 @@ class LangGraphApp:
         self.runtime_tool_cache: Dict[str, Any] = {}
         self._last_plan_overview_signature: Optional[str] = None
         self._last_plan_overview_stage: Optional[str] = None
+        self._last_hint_signature: Optional[str] = None
 
     def clear_history(self):
         self.conversation_history = []
@@ -598,8 +599,14 @@ class LangGraphApp:
                 pending_hints.append(hint)
         hint_messages: List[BaseMessage] = []
         if pending_hints:
-            hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
-            log_lines.append(f"  -> 计划提示: {', '.join(pending_hints[:3])}")
+            sig = '|'.join(sorted(pending_hints))
+            if sig != (self._last_hint_signature or ''):
+                self._last_hint_signature = sig
+                hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
+                show = ', '.join(pending_hints[:3])
+                more = len(pending_hints) - 3
+                suffix = f" (+{more} 项)" if more > 0 else ''
+                log_lines.append(f"  -> 计划提示: {show}{suffix}")
         tools_for_llm = self._sorted_tools_for_llm(category)
         response = await self.llm_manager.tool_router_completion(
             messages=state['messages'] + hint_messages,
@@ -1220,9 +1227,33 @@ class LangGraphApp:
             except Exception:
                 pass
             log_lines.append(f"  -> 调用: {log_entry['call']}")
-            log_lines.append(f"     参数: {log_entry['args']}")
-            log_lines.append(f"  <- 返回: {log_entry['result']}")
+            try:
+                args_preview = {k: v for k, v in (log_entry.get('args') or {}).items() if k in ('address','keywords','origin','destination','city','cityd','date','fromStation','toStation')}
+            except Exception:
+                args_preview = log_entry.get('args')
+            log_lines.append(f"     参数: {args_preview}")
+            raw_payload = log_entry.get('result')
+            if isinstance(raw_payload, str):
+                try:
+                    payload = json.loads(raw_payload)
+                except Exception:
+                    payload = {}
+            else:
+                payload = raw_payload or {}
+            success = payload.get('success')
+            err_t = payload.get('error_type')
+            rt = payload.get('response_time')
+            fb = ''
+            if payload.get('fallback_used'):
+                src = payload.get('fallback_source') or '-'
+                rsn = payload.get('fallback_reason') or '-'
+                fb = f"; 回退: {src}({rsn})"
+            rt_s = f"{rt:.3f}s" if isinstance(rt,(int,float)) else '-'
+            status = '成功' if success else ('失败' if success is False else '未知')
+            log_lines.append(f"  <- 结果: {status}; 用时 {rt_s}; 错误: {err_t or '-'}{fb}")
             metrics = log_entry.get('metrics')
+            if metrics:
+                invocations.append(metrics)
             if metrics:
                 invocations.append(metrics)
         # 使用原始tool_calls顺序，为每个id生成对应的ToolMessage；重复调用复用相同payload
