@@ -3,6 +3,7 @@ import os
 import json
 import asyncio
 import traceback
+import re
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -102,6 +103,9 @@ class LangGraphApp:
         self._last_plan_overview_signature: Optional[str] = None
         self._last_plan_overview_stage: Optional[str] = None
         self._last_hint_signature: Optional[str] = None
+        self._last_domain_supp_sig: Optional[str] = None
+        # 默认并发上限（可通过实例属性覆盖）
+        self.max_parallel_tools: Optional[int] = 8
 
     def clear_history(self):
         self.conversation_history = []
@@ -530,11 +534,10 @@ class LangGraphApp:
                 for issue in item.get('issues', []):
                     lines.append(f"     · {issue}")
             await self._log_update('log', '\n'.join(lines), queue)
-        return {'validation_feedback': feedback, 'last_cycle_had_tools': True}
+            pass
 
     def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
         return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
-        
     def check_for_stagnation(self, state: AgentState, config: RunnableConfig) -> str:
         failures = state.get('consecutive_failures', 0)
         if failures >= self.max_consecutive_failures:
@@ -716,7 +719,7 @@ class LangGraphApp:
             payload = result.get('result')
             if isinstance(payload, dict):
                 station_map = self.session_context.setdefault('station_codes', {})
-                slot_key = plan_metadata.get('slot_key') if plan_metadata else None
+                slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
                 for item_key, item in payload.items():
                     if isinstance(item, dict):
                         name = item.get('name') or item.get('station') or item.get('station_name') or item_key
@@ -976,6 +979,10 @@ class LangGraphApp:
             metrics["fallback_reason"] = result.get("fallback_reason")
 
         result_content = json.dumps(result, ensure_ascii=False)
+        try:
+            await self._record_session_context(tool_name_full, result, tool_args, plan_metadata)
+        except Exception:
+            pass
         log_entry["result"] = result_content
         log_entry["metrics"] = metrics
         self.runtime_tool_cache[signature] = {
@@ -1197,14 +1204,30 @@ class LangGraphApp:
             if signature:
                 seen_signatures.add(signature)
             deduped_calls.append(tc)
-        tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in deduped_calls]
-        try:
-            results = await asyncio.gather(*tasks)
-        except BaseException as exc:
-            await self._log_update('log', f"  -> 异常调用详情: {deduped_calls}", queue)
-            await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
-            await self._log_update('log', traceback.format_exc(), queue)
-            raise
+        # 控制并发上限，避免过载
+        max_n = getattr(self, "max_parallel_tools", None)
+        if isinstance(max_n, int) and max_n and max_n > 0:
+            results = []
+            for i in range(0, len(deduped_calls), max_n):
+                chunk = deduped_calls[i:i+max_n]
+                tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
+                try:
+                    part = await asyncio.gather(*tasks)
+                except BaseException as exc:
+                    await self._log_update('log', f"  -> 异常调用详情: {chunk}", queue)
+                    await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(chunk)}", queue)
+                    await self._log_update('log', traceback.format_exc(), queue)
+                    raise
+                results.extend(part)
+        else:
+            tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in deduped_calls]
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException as exc:
+                await self._log_update('log', f"  -> 异常调用详情: {deduped_calls}", queue)
+                await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
+                await self._log_update('log', traceback.format_exc(), queue)
+                raise
         
         log_lines = ['\n--- 🛠️  [并行执行节点] ---']
         # 执行结果：构建签名->payload/metrics映射，保证每个tool_call_id都有对应的ToolMessage
@@ -1442,9 +1465,28 @@ class LangGraphApp:
             return []
         station_map = self.session_context.get('station_codes', {}) or {}
         geo_cache = self.session_context.get('geo_cache', {}) or {}
+        # Helper: quick resolvers
+        def has_geo_for_address(addr: str) -> bool:
+            if not addr:
+                return False
+            entry = geo_cache.get(addr)
+            return isinstance(entry, dict) and bool(entry.get('location'))
+
+        def has_geo_for_slot(slot_key: str) -> bool:
+            entry = geo_cache.get(slot_key)
+            return isinstance(entry, dict) and bool(entry.get('location'))
+
+        def has_station_for_city(city: str) -> bool:
+            return bool(station_map.get(city))
+
         resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
         resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
         pruned: List[Dict[str, Any]] = []
+        # Track if any hotel detail已完成，用于裁剪其余detail
+        any_detail_succeeded = any(
+            (isinstance(item, dict) and item.get('tool') == 'amap__maps_search_detail' and item.get('status') == PLAN_STATUS_COMPLETED)
+            for item in (plan or [])
+        )
         for item in plan or []:
             try:
                 md = (item.get('metadata') or {})
@@ -1461,12 +1503,29 @@ class LangGraphApp:
             status = item.get('status')
             if status == PLAN_STATUS_COMPLETED:
                 continue
-            if tool in {'12306__get-stations-code-in-city', '12306__get-station-code-by-names'}:
+            # 车站编码：若槽位已解析，或根据城市名已缓存编码，则裁剪
+            if tool in {'12306__get-stations-code-in-city', '12306__get-station-code-by-names', '12306__get-station-code-of-citys'}:
                 if slot_key and slot_key in resolved_station_slots:
                     continue
-                if tool == '12306__get-station-code-by-names' and resolved_station_slots:
+                args = item.get('args') or {}
+                city = args.get('city') or args.get('stationNames') or args.get('citys')
+                if isinstance(city, str) and has_station_for_city(city):
                     continue
-            if tool == 'amap__maps_geo' and slot_key in resolved_geo_slots:
+                if tool in {'12306__get-station-code-by-names', '12306__get-station-code-of-citys'} and resolved_station_slots:
+                    continue
+            # 地理定位：槽位已解析或地址已在缓存中
+            if tool == 'amap__maps_geo':
+                if slot_key in resolved_geo_slots:
+                    continue
+                addr = (item.get('args') or {}).get('address')
+                if isinstance(addr, str) and has_geo_for_address(addr):
+                    continue
+            if tool == 'amap__maps_text_search':
+                kw = (item.get('args') or {}).get('keywords')
+                if isinstance(kw, str) and has_geo_for_address(kw):
+                    continue
+            # 酒店详情：已有一个成功的detail，其他detail标记为可裁剪
+            if any_detail_succeeded and tool == 'amap__maps_search_detail':
                 continue
             pruned.append(item)
         return pruned
