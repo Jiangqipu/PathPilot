@@ -1,0 +1,1917 @@
+import sys
+import os
+import json
+import asyncio
+import traceback
+import re
+from collections import Counter
+from dataclasses import asdict
+from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
+
+from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage, SystemMessage
+from langchain_core.messages.tool import ToolCall
+from langchain_core.runnables import RunnableConfig
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.unified_llm_manager import UnifiedLLMManager
+from src.multi_mcp_manager import MultiMCPManager
+from src.slot_filler import SlotFiller
+from src.strategy_store import StrategyStore
+from src.telemetry import TelemetryRecorder
+from src.batch_processing_enhancer import BatchProcessingEnhancer
+from src.model_policy import ModelPolicy
+from src.plugins.plugin_manager import PluginManager
+from src.plan_manager import PlanManager
+from src.tool_argument_binder import ToolArgumentBinder
+from src.tool_runtime_coordinator import ToolRuntimeCoordinator
+from src.domain_planner import DomainPlanner
+from src.context_resolver import ContextResolver
+
+PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
+PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
+PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
+
+# 状态定义增加一个字段用于传递停滞原因
+class AgentState(TypedDict):
+    messages: Annotated[list, add_messages]
+    last_tool_signature: Optional[str]
+    consecutive_failures: int
+    call_history: List[str]
+    stagnation_reason: Optional[str]
+    telemetry: Dict[str, Any]
+    analysis: Optional[Dict[str, Any]]
+    plan: List[Dict[str, Any]]
+    plan_shared: bool
+    pending_tool_hints: List[str]
+    validation_feedback: List[Dict[str, Any]]
+    last_cycle_had_tools: bool
+    session_ctx: Dict[str, Any]
+
+class LangGraphApp:
+    PLAN_PROGRESS_LABELS = {
+        "geo": "地理定位",
+        "hotel_search": "地点详情",
+        "station_code": "站点编码",
+        "route": "路线规划",
+        "transit": "公共交通",
+        "tickets": "车票信息",
+        "weather": "天气信息",
+    }
+
+    PLAN_TYPE_OVERRIDES = {
+        "amap__maps_geo": "geo",
+        "amap__maps_text_search": "hotel_search",
+        "amap__maps_around_search": "hotel_search",
+        "amap__maps_search_detail": "hotel_search",
+        "amap__maps_direction_driving": "route",
+        "amap__maps_direction_walking": "route",
+        "amap__maps_direction_transit_integrated": "transit",
+        "12306__get-station-code-of-citys": "station_code",
+        "12306__get-station-code-by-names": "station_code",
+        "12306__get-tickets": "tickets",
+        "amap__maps_weather": "weather",
+    }
+
+    def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
+        self.llm_manager = llm_manager
+        self.mcp_manager = mcp_manager
+        self.max_consecutive_failures = max_consecutive_failures
+        self.repetition_window = repetition_window
+        self.tool_runtime = ToolRuntimeCoordinator(mcp_manager)
+        self.slot_filler = SlotFiller()
+        self.strategy_store = StrategyStore()
+        self.plan_manager = PlanManager()
+        self.telemetry_recorder = TelemetryRecorder()
+        self.batch_enhancer = BatchProcessingEnhancer()
+        self.model_policy = ModelPolicy()
+        self.plugin_manager = PluginManager()
+        self.domain_planner = DomainPlanner()
+        self.context_resolver = ContextResolver()
+        self.argument_binder = ToolArgumentBinder()
+        # Load plan type config (labels & overrides)
+        _labels, _overrides = self._load_plan_type_config()
+        self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
+        self.plan_type_overrides = _overrides or type(self).PLAN_TYPE_OVERRIDES
+
+        self.plugins_initialized = False
+        self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
+        self.graph = self._build_graph()
+        self.conversation_history: List[BaseMessage] = []
+        self.last_query: str = ""
+        self.last_run_telemetry: Dict[str, Any] = {}
+        self.runtime_tool_cache: Dict[str, Any] = {}
+        self._last_plan_overview_signature: Optional[str] = None
+        self._last_plan_overview_stage: Optional[str] = None
+        self._last_hint_signature: Optional[str] = None
+        self._last_domain_supp_sig: Optional[str] = None
+        # 默认并发上限（可通过实例属性覆盖）
+        self.max_parallel_tools: Optional[int] = 8
+
+    def clear_history(self):
+        self.conversation_history = []
+        self.last_run_telemetry = {}
+        self.runtime_tool_cache = {}
+        self.session_context = {"geo_cache": {}, "station_codes": {}}
+        self._last_plan_overview_signature = None
+        self._last_plan_overview_stage = None
+
+    async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
+        if queue: await queue.put({"type": type, "data": data})
+        elif type == 'log': print(data)
+
+    async def _log(self, queue: Optional[asyncio.Queue], message: str) -> None:
+        await self._log_update('log', message, queue)
+
+    
+    def _load_plan_type_config(self):
+        try:
+            import os, json
+            cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'plan_types.json')
+            cfg = os.path.abspath(cfg)
+            if os.path.exists(cfg):
+                with open(cfg, 'r', encoding='utf-8') as f:
+                    payload = json.load(f)
+                labels = payload.get('labels') if isinstance(payload, dict) else None
+                overrides = payload.get('overrides') if isinstance(payload, dict) else None
+                return (labels if isinstance(labels, dict) else None, overrides if isinstance(overrides, dict) else None)
+        except Exception:
+            return (None, None)
+        return (None, None)
+
+    def _build_graph(self):
+        workflow = StateGraph(AgentState)
+        workflow.add_node("intent_analysis", self.intent_analysis_node)
+        workflow.add_node("context_resolver", self.context_resolver_node)
+        workflow.add_node("model_selection", self.model_selection_node)
+        workflow.add_node("router", self.router_node)
+        workflow.add_node("executor", self.executor_node)
+        workflow.add_node("validator", self.validator_node)
+        workflow.add_node("stagnation_check", self.stagnation_check_node)
+        workflow.set_entry_point("intent_analysis")
+        workflow.add_edge("intent_analysis", "context_resolver")
+        workflow.add_edge("context_resolver", "model_selection")
+        workflow.add_edge("model_selection", "router")
+        workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
+        workflow.add_edge("executor", "validator")
+        workflow.add_edge("validator", "stagnation_check")
+        workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "router", "stagnate": END})
+        return workflow.compile()
+
+    
+
+    async def context_resolver_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        analysis = state.get('analysis') or {}
+        if not isinstance(analysis, dict):
+            return {}
+        session_ctx = state.get("session_ctx") or self.session_context
+        resolved, _ = self.context_resolver.resolve(analysis, session_ctx)
+        # resolver mutates slots in-place; ensure state carries updated analysis
+        state['analysis'] = resolved
+        return {'analysis': state['analysis']}
+
+    def _get_tool_calls_from_message(self, msg: BaseMessage) -> List[Dict]:
+        raw_tool_calls = getattr(msg, 'tool_calls', []) or getattr(msg, 'additional_kwargs', {}).get('tool_calls', [])
+        if not raw_tool_calls: return []
+        if isinstance(raw_tool_calls[0], dict): return raw_tool_calls
+        return [tc.dict() for tc in raw_tool_calls]
+
+    def _create_tool_signature(self, tool_name: str, tool_args: Dict) -> str:
+        sorted_args_str = json.dumps(tool_args, sort_keys=True); return f"{tool_name}|{sorted_args_str}"
+
+    def _summarize_message_for_log(self, msg: BaseMessage) -> str:
+        if isinstance(msg, SystemMessage): return f"  -> 🧠 System: [已加载系统指令]"
+        if isinstance(msg, HumanMessage): return f"  -> 👤 Human: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
+        elif isinstance(msg, AIMessage):
+            tool_calls = self._get_tool_calls_from_message(msg)
+            if tool_calls:
+                tool_names = [tc.get('name', 'unknown').replace('__', '.') for tc in tool_calls]
+                return f"  -> 🤖 AI -> 🛠️  请求工具: [{', '.join(tool_names)}]"
+            else: return f"  -> 🤖 AI: {msg.content[:100]}{'...' if len(msg.content) > 100 else ''}"
+        elif isinstance(msg, ToolMessage):
+            content_str = str(msg.content)
+            return "  -> 🛠️  工具返回 ({}): {}".format(msg.name.replace("__", ".")[:30], content_str)
+        return "  -> ❔ 未知消息"
+
+    def _contextualize_intent(self, query: str, analysis):
+        """基于对话上下文对意图进行补充，处理如“信阳呢”这类省略问法。
+        规则：
+        - 若当前分类为 general，且命中 “<城市>呢” 模式，且历史中出现过天气查询，则将其视作天气查询。
+        - 若未能从文本中获取城市，则回退使用最近一次天气查询的城市（若存在）。
+        """
+        try:
+            text = (query or '').strip()
+            if getattr(analysis, 'category', None) != 'general':
+                return analysis
+            m = re.match(r"^([\u4e00-\u9fa5]{2,8})(?:市)?呢$", text)
+            if not m:
+                return analysis
+            city = m.group(1)
+            # 历史中是否出现过天气工具调用
+            had_weather = any((isinstance(m_, ToolMessage) and (m_.name == 'amap__maps_weather')) for m_ in self.conversation_history)
+            if not had_weather and not self.session_context.get('last_weather_city'):
+                return analysis
+            # 规范化城市名（去掉“市”）
+            if city.endswith('市') and len(city) > 1:
+                city = city[:-1]
+            # 修正分析意图与槽位
+            analysis.category = 'weather'
+            slots = getattr(analysis, 'slots', None)
+            if isinstance(slots, dict):
+                slots.setdefault('city', city or self.session_context.get('last_weather_city'))
+                slots.setdefault('location', slots.get('city'))
+            return analysis
+        except Exception:
+            return analysis
+
+
+    async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        if state.get('analysis') and state.get('plan_shared'):
+            return {}
+        queue = config.get('configurable', {}).get('update_queue') if config else None
+        latest_user = next((m for m in reversed(state.get('messages', [])) if isinstance(m, HumanMessage)), None)
+        if not latest_user:
+            return {}
+        analysis = self.slot_filler.analyze(latest_user.content)
+        raw_plan = self.slot_filler.generate_plan(
+            analysis,
+            {
+                'geo_cache': self.session_context.get('geo_cache', {}),
+                'station_codes': self.session_context.get('station_codes', {}),
+            },
+        )
+        biased_plan = self._apply_strategy_bias(raw_plan, analysis.category)
+        normalized_plan = self.plan_manager.prepare_initial_plan(biased_plan)
+        normalized_plan = self._prune_plan_with_context(normalized_plan)
+        # 域子图规划（等价重构阶段：追加且去重，不改变现有行为）
+        try:
+            analysis_dict = asdict(analysis)
+            try:
+                import os, json
+                cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'intent_rules.json'))
+                triggers = ["公交", "地铁", "公共交通", "换乘"]
+                if os.path.exists(cfg):
+                    with open(cfg, 'r', encoding='utf-8') as f:
+                        payload = json.load(f) or {}
+                    arr = payload.get('transit_triggers')
+                    if isinstance(arr, list) and arr:
+                        triggers = [str(x) for x in arr]
+            except Exception:
+                triggers = ["公交", "地铁", "公共交通", "换乘"]
+            oq = analysis_dict.get('original_query') or latest_user.content
+            feats = analysis_dict.get('features') or []
+            try:
+                if any(k in oq for k in triggers):
+                    if '公交' not in feats:
+                        feats.append('公交')
+                    analysis_dict['features'] = feats
+            except Exception:
+                pass
+
+            domain_plan, domain_matches = self.domain_planner.plan(analysis_dict, {
+                'session_context': self.session_context
+            })
+            if domain_plan:
+                normalized_plan = self.plan_manager.merge_plan(normalized_plan, domain_plan)
+            # 日志输出命中的子图
+            # 记录域规划遥测
+            try:
+                cid = self.last_query or latest_user.content
+                self.telemetry_recorder.record_domain_plans(cid, domain_matches, domain_plan)
+            except Exception:
+                pass
+            if domain_matches:
+                lines = ['--- 🧭 [域规划] ---']
+                lines.append('  命中子图: ' + ', '.join(f"{n}({sc:.2f})" for n, sc, _ in domain_matches))
+                await self._log(queue, '\n'.join(lines))
+        except Exception:
+            pass
+
+        plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
+        messages: List[BaseMessage] = []
+        if plan_summary:
+            await self._log(queue, plan_summary)
+            messages.append(SystemMessage(content=plan_summary))
+        if normalized_plan:
+            conversation_id = self.last_query or latest_user.content
+            self.telemetry_recorder.record_plan(conversation_id, normalized_plan)
+            self.telemetry_recorder.record_plan_state(
+                conversation_id,
+                'intent_analysis',
+                self.plan_manager.telemetry_payload(normalized_plan),
+            )
+            await self._log_plan_overview(queue, normalized_plan, "分析阶段进度")
+        initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
+        return {
+            'analysis': asdict(analysis),
+            'plan': normalized_plan,
+            'plan_shared': bool(messages),
+            'messages': messages,
+            'pending_tool_hints': initial_hints,
+        }
+
+    async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        if category:
+            self.model_policy.apply(category, self.llm_manager)
+        else:
+            self.model_policy.ensure_default(self.llm_manager)
+        return {}
+
+    def _sorted_tools_for_llm(self, category: Optional[str]) -> List[Dict[str, Any]]:
+        ranked_tools: List[Tuple[float, Dict[str, Any]]] = []
+        for server, tool_dict in self.mcp_manager.tools_cache.items():
+            for tool_name, info in tool_dict.items():
+                full_name = f"{server}__{tool_name}"
+                if self.tool_runtime.is_disabled(full_name):
+                    continue
+                bias = self.strategy_store.tool_bias(full_name, category)
+                ranked_tools.append((bias, {
+                    'type': 'function',
+                    'function': {
+                        'name': full_name,
+                        'description': info.get('description'),
+                        'parameters': info.get('schema'),
+                    },
+                }))
+        ranked_tools.sort(key=lambda item: item[0], reverse=True)
+        return [spec for _, spec in ranked_tools]
+
+    def _apply_strategy_bias(self, plan: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
+        adjusted: List[Dict[str, Any]] = []
+        for item in plan:
+            entry = dict(item)
+            bias = self.strategy_store.tool_bias(entry.get('tool', ''), category)
+            entry['adjusted_priority'] = round(entry.get('priority', 0.0) + bias, 4)
+            adjusted.append(entry)
+        adjusted.sort(key=lambda x: x.get('adjusted_priority', x.get('priority', 0.0)), reverse=True)
+        return adjusted
+
+    def _summarize_plan(self, query: str, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ''
+        lines = ["⚙️ 规划摘要", f"- 用户需求: {query}"]
+        for idx, item in enumerate(plan[:6], start=1):
+            tool_readable = item.get('tool', '').replace('__', '.')
+            args_preview = json.dumps(item.get('args', {}), ensure_ascii=False)
+            priority = item.get('adjusted_priority', item.get('priority', 0.0))
+            status_key = item.get('status', self.plan_manager.STATUS_PENDING)
+            status_text = self.plan_manager.status_label(status_key)
+            lines.append(f'- 步骤{idx}: {tool_readable} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
+            if status_key == self.plan_manager.STATUS_FAILED and item.get('last_error'):
+                error = str(item['last_error'])
+                snippet = error if len(error) <= 60 else f"{error[:57]}..."
+                lines.append(f'  · 上次错误: {snippet}')
+        if len(plan) > 6:
+            lines.append(f'- 其余 {len(plan) - 6} 个步骤已记录，将在需要时并行执行。')
+        lines.append('- 原则: 避免串行重复调用，按优先级并行完成目标。')
+        return '\n'.join(lines)
+
+
+
+    def _plan_overview_signature(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        if not plan:
+            return None
+        try:
+            return json.dumps(plan, ensure_ascii=False, sort_keys=True)
+        except TypeError:
+            serialized: List[Any] = []
+            for item in plan:
+                if isinstance(item, dict):
+                    serialized.append({key: str(value) for key, value in item.items()})
+                else:
+                    serialized.append(str(item))
+            return json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+
+    def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
+        metadata = item.get("metadata") or {}
+        plan_type = metadata.get("type")
+        if plan_type:
+            return plan_type
+        tool_name = item.get("tool")
+        if not tool_name:
+            return None
+        return self.plan_type_overrides.get(tool_name)
+
+    def _render_progress_block(self, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ""
+        completed_counts: Dict[str, int] = {}
+        pending = 0
+        failed = 0
+        for entry in plan:
+            status = entry.get("status", PLAN_STATUS_PENDING)
+            if status == PLAN_STATUS_COMPLETED:
+                plan_type = self._resolve_plan_type(entry)
+                if plan_type:
+                    completed_counts[plan_type] = completed_counts.get(plan_type, 0) + 1
+            elif status == PLAN_STATUS_FAILED:
+                failed += 1
+            else:
+                pending += 1
+        collected_parts: List[str] = []
+        seen_types: set[str] = set()
+        for type_key, label in self.plan_type_labels.items():
+            count = completed_counts.get(type_key)
+            if count:
+                collected_parts.append(f"{label}:{count}")
+                seen_types.add(type_key)
+        for type_key, count in completed_counts.items():
+            if type_key in seen_types:
+                continue
+            label = self.plan_type_labels.get(type_key, type_key)
+            collected_parts.append(f"{label}:{count}")
+        if not collected_parts and pending == 0 and failed == 0:
+            return ""
+        lines = ["📈 进度概览"]
+        if collected_parts:
+            lines.append(f"- 已收集: {', '.join(collected_parts)}")
+        lines.append(f"- 待处理步骤: {pending}")
+        if failed:
+            lines.append(f"- 需关注步骤: {failed}")
+        return "\n".join(lines)
+
+    def _format_plan_item(self, item: Dict[str, Any]) -> str:
+        tool_name = (item.get("tool") or "").replace("__", ".")
+        preview = json.dumps(item.get("args", {}), ensure_ascii=False)
+        return f"{tool_name} -> {preview}"
+
+    def _render_plan_state_lists(self, plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return ""
+        completed: List[str] = []
+        pending: List[str] = []
+        failed: List[str] = []
+        for entry in plan:
+            status = entry.get("status", PLAN_STATUS_PENDING)
+            formatted = self._format_plan_item(entry)
+            if status == PLAN_STATUS_COMPLETED:
+                completed.append(formatted)
+            elif status == PLAN_STATUS_FAILED:
+                failed.append(formatted)
+            else:
+                pending.append(formatted)
+        lines = ["📋 计划状态"]
+        def summarise(kind: str, items: List[str], icon: str) -> None:
+            if not items:
+                return
+            lines.append(f"- {icon} {kind}({len(items)}):")
+            for entry in items:
+                lines.append(f"  - {entry}")
+        summarise("已完成", completed, "✅")
+        summarise("待执行", pending, "⏳")
+        summarise("需关注", failed, "⚠️")
+        if len(lines) == 1:
+            return ""
+        return "\n".join(lines)
+
+    async def _log_plan_overview(self, queue: Optional[asyncio.Queue], plan: List[Dict[str, Any]], stage: str) -> None:
+        if not plan:
+            return
+        signature = self._plan_overview_signature(plan)
+        if stage == "决策前进度" and signature is not None and signature == self._last_plan_overview_signature:
+            return
+        progress_block = self._render_progress_block(plan)
+        plan_state_block = self._render_plan_state_lists(plan)
+        if not progress_block and not plan_state_block:
+            return
+        await self._log(queue, f"--- 📊 {stage} ---")
+        if progress_block:
+            await self._log(queue, progress_block)
+        if plan_state_block:
+            await self._log(queue, plan_state_block)
+        if signature is not None:
+            self._last_plan_overview_signature = signature
+            self._last_plan_overview_stage = stage
+
+    async def validator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
+        should_loop = state.get('last_cycle_had_tools', False)
+        if not should_loop:
+            return {'validation_feedback': [], 'last_cycle_had_tools': False}
+        ai_message, tool_messages = self._find_last_tool_cycle(state)
+        if not ai_message or not tool_messages:
+            return {'validation_feedback': [], 'last_cycle_had_tools': False}
+        tool_calls = self._get_tool_calls_from_message(ai_message)
+        feedback: List[Dict[str, Any]] = []
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+
+        for tool_msg in tool_messages:
+            original_call = next((tc for tc in tool_calls if tc.get('id') == tool_msg.tool_call_id), None)
+            if not original_call:
+                continue
+            try:
+                parsed = json.loads(tool_msg.content)
+            except (json.JSONDecodeError, TypeError):
+                feedback.append({
+                    'tool': tool_msg.name,
+                    'is_valid': False,
+                    'issues': ['工具返回无法解析为JSON'],
+                    'reason': '返回内容格式异常',
+                })
+                continue
+            verdict = self._evaluate_tool_response(original_call.get('name', ''), parsed)
+            feedback.append({
+                'tool': original_call.get('name', ''),
+                'is_valid': verdict['is_valid'],
+                'issues': verdict['issues'],
+                'reason': verdict['reason'],
+            })
+            self.strategy_store.record_outcome(
+                original_call.get('name', ''),
+                category,
+                verdict['is_valid'],
+            )
+
+
+        if feedback:
+            lines = ['\n--- ✅ [验证反馈] ---']
+            for item in feedback:
+                status = '通过' if item['is_valid'] else '需关注'
+                lines.append(f"  -> {item['tool'].replace('__', '.')}: {status}")
+                if item.get('reason'):
+                    lines.append(f"     · {item['reason']}")
+                for issue in item.get('issues', []):
+                    lines.append(f"     · {issue}")
+            await self._log_update('log', '\n'.join(lines), queue)
+            pass
+
+    def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
+        return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
+    def check_for_stagnation(self, state: AgentState, config: RunnableConfig) -> str:
+        failures = state.get('consecutive_failures', 0)
+        if failures >= self.max_consecutive_failures:
+            state['stagnation_reason'] = f"连续失败达到 {failures} 次上限。"
+            return "stagnate"
+
+        history = state.get('call_history', [])
+        
+        # 1. 检查短期内的完全重复调用 (签名完全一致)
+        if len(history) >= self.repetition_window and any(c > 1 for c in Counter(history[-self.repetition_window:]).values()):
+            state['stagnation_reason'] = f"在最近 {self.repetition_window} 次调用中检测到完全重复的调用。"
+            return "stagnate"
+            
+        # 2. 新增：检查低效的串行调用模式
+        tool_name_history = [call.split('|')[0] for call in history]
+        policy = self.tool_runtime.repetition_policy
+        threshold = max(policy.threshold, 1)
+        check_span = 2 * threshold if threshold else len(tool_name_history)
+        check_window = tool_name_history[-check_span:] if check_span else tool_name_history
+        tool_counts = Counter(check_window)
+
+        for tool_name, count in tool_counts.items():
+            if tool_name in policy.patterns and count > threshold:
+                state['stagnation_reason'] = (
+                    f"检测到低效模式：工具 '{tool_name.replace('__','.')}' 在短期内被连续调用 {count} 次，超过了 {threshold} 次的阈值。"
+                )
+                return "stagnate"
+
+        return "continue"
+
+    async def router_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        state['stagnation_reason'] = None
+        queue = config.get('configurable', {}).get('update_queue')
+        await self._log_plan_overview(queue, state.get('plan', []), "决策前进度")
+        await self._log_update('progress', '🧠 正在思考...', queue)
+        log_lines = ['\n--- 🧠 [路由节点] ---']
+        relevant_messages: List[BaseMessage] = []
+        if state['messages']:
+            relevant_messages.append(state['messages'][0])
+            if len(state['messages']) > 1:
+                relevant_messages.append(state['messages'][1])
+            if len(state['messages']) > 3:
+                relevant_messages.extend(state['messages'][-2:])
+        log_lines.append(f"  -> 输入: (共 {len(state['messages'])} 条消息)")
+        unique_msgs_for_log: List[BaseMessage] = []
+        for msg in relevant_messages:
+            if msg not in unique_msgs_for_log:
+                unique_msgs_for_log.append(msg)
+        is_first_round = len(state['messages']) <= 2
+        for msg in unique_msgs_for_log:
+            if isinstance(msg, SystemMessage) and not is_first_round:
+                continue
+            log_lines.append(self._summarize_message_for_log(msg))
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        pending_hints = list(state.get('pending_tool_hints', []))
+        plan_hints = self.plan_manager.collect_hints(state.get('plan', []))
+        for hint in plan_hints:
+            if hint not in pending_hints:
+                pending_hints.append(hint)
+        if pending_hints:
+            sig = '|'.join(sorted(pending_hints))
+            if sig != (self._last_hint_signature or ''):
+                self._last_hint_signature = sig
+                hint_messages.append(SystemMessage(content='\n'.join(pending_hints)))
+                show = ', '.join(pending_hints[:3])
+                more = len(pending_hints) - 3
+                suffix = f" (+{more} 项)" if more > 0 else ''
+                log_lines.append(f"  -> 计划提示: {show}{suffix}")
+        # Mandatory tool calls injection
+        if auto_tool_calls:
+            tool_names = [tc.get('name','unknown').replace('__','.') for tc in auto_tool_calls]
+            log_lines.append("  <- 决策: 自动补齐工具 -> [" + ', '.join(tool_names) + "]")
+            response = AIMessage(content="", additional_kwargs={'tool_calls': auto_tool_calls})
+        else:
+            tools_for_llm = self._sorted_tools_for_llm(category)
+            response = await self.llm_manager.tool_router_completion(
+                messages=state['messages'] + hint_messages,
+                tools=tools_for_llm,
+            )
+        tool_calls = self._get_tool_calls_from_message(response)
+        if tool_calls:
+            tool_names = [tc.get('name', 'unknown_tool').replace('__', '.') for tc in tool_calls]
+            log_lines.append(f"  <- 决策: 调用工具 -> [{', '.join(tool_names)}]")
+        else:
+            log_lines.append('  <- 决策: 信息充足，生成最终回答')
+            await self._log_update('progress', '💬 正在生成最终回答...', queue)
+        await self._log_update('log', '
+'.join(log_lines), queue)
+        return {'messages': [response], 'pending_tool_hints': [], 'last_cycle_had_tools': bool(tool_calls)}
+
+    def _extract_province_and_institution(self, query: str) -> tuple:
+(self, query: str) -> tuple:
+        """提取查询中的省份和机构信息，用于地理常识验证"""
+        import re
+        
+        # 省份关键词匹配
+        province_patterns = {
+            '河南': '郑州', '北京': '北京', '上海': '上海', '广东': '广州', 
+            '江苏': '南京', '浙江': '杭州', '山东': '济南', '四川': '成都',
+            '湖北': '武汉', '湖南': '长沙', '陕西': '西安', '重庆': '重庆',
+            '天津': '天津', '辽宁': '沈阳', '吉林': '长春', '黑龙江': '哈尔滨'
+        }
+        
+        # 省级机构关键词（这些机构通常位于省会）
+        provincial_institutions = [
+            '省政府', '省委', '省人大', '省政协', '省法院', '省检察院',
+            '日报', '晚报', '电视台', '广播电台', '出版社', '大学',
+            '省医院', '省博物馆', '省图书馆', '省体育馆'
+        ]
+        
+        # 检查是否包含省份信息
+        detected_province = None
+        expected_city = None
+        for province, capital in province_patterns.items():
+            if province in query:
+                detected_province = province
+                expected_city = capital
+                break
+        
+        # 检查是否包含省级机构
+        is_provincial_institution = any(inst in query for inst in provincial_institutions)
+        
+        return detected_province, expected_city, is_provincial_institution
+
+    def _compute_mandatory_calls(self, state: AgentState) -> list:
+        """Based on current state/session, proactively issue must-have geo/text tools.
+        Returns a list of normalized tool call dict items: {'id','name','args'}
+        """
+        calls = []
+        try:
+            analysis = state.get('analysis') or {}
+            if not isinstance(analysis, dict):
+                return []
+            category = analysis.get('category')
+            if category not in {'route', 'travel_itinerary', 'transit'}:
+                return []
+            slots = analysis.get('slots') or {}
+            if not isinstance(slots, dict):
+                return []
+            geo_cache = self.session_context.get('geo_cache', {}) or {}
+            def slot_ready(slot_key: str) -> bool:
+                entry = geo_cache.get(slot_key)
+                return isinstance(entry, dict) and bool(entry.get('location'))
+            auto_id = 0
+            def tc(name: str, args: dict):
+                nonlocal auto_id
+                auto_id += 1
+                return {'id': f'auto-{auto_id}', 'name': name, 'args': args or {}}
+            # origin
+            origin_addr = slots.get('origin_address')
+            origin_city = slots.get('origin_city')
+            if origin_addr and not slot_ready('origin'):
+                args = {'keywords': origin_addr}
+                norm_city = self._normalize_city_value(origin_city)
+                if norm_city:
+                    args['city'] = norm_city; args['citylimit'] = True
+                else:
+                    args['citylimit'] = False
+                calls.append(tc('amap__maps_text_search', args))
+            # destination
+            dest_addr = slots.get('destination_address') or slots.get('hotel_target')
+            dest_city = slots.get('destination_city')
+            if dest_addr and not slot_ready('destination'):
+                args = {'keywords': dest_addr}
+                norm_city = self._normalize_city_value(dest_city)
+                if norm_city:
+                    args['city'] = norm_city; args['citylimit'] = True
+                else:
+                    args['citylimit'] = False
+                calls.append(tc('amap__maps_text_search', args))
+            return calls
+        except Exception:
+            return []
+
+    
+    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None):
+        if not result.get('success'):
+            return
+
+        slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
+        geo_cache = self.session_context.setdefault('geo_cache', {})
+
+        if tool_name == 'amap__maps_geo' and isinstance(result.get('result'), dict):
+            payload = result.get('result', {})
+            entry: Optional[Dict[str, Any]] = None
+            results = payload.get('results')
+            if isinstance(results, list) and results:
+                primary = results[0]
+                location = primary.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'name': primary.get('name'),
+                        'address': primary.get('formatted_address') or primary.get('address') or args.get('address'),
+                        'source': 'maps_geo',
+                        'raw': payload,
+                    }
+            else:
+                location = payload.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'source': 'maps_geo',
+                        'raw': payload,
+                    }
+            if entry:
+                # 使用状态中的会话上下文优先
+                geo_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
+                geo_cache = geo_ctx.setdefault(geo_cache, {})
+                if slot_key:
+                    geo_cache[slot_key] = entry
+                else:
+                    key = args.get('address') or args.get('origin') or args.get('destination')
+                    if key:
+                        geo_cache[key] = entry
+
+        elif tool_name == 'amap__maps_text_search':
+            pois = result.get('result', {}).get('pois')
+            if isinstance(pois, list) and pois:
+                primary = pois[0]
+                location = primary.get('location')
+                if location:
+                    entry = {
+                        'location': location,
+                        'name': primary.get('name'),
+                        'address': primary.get('address'),
+                        'source': 'maps_text_search',
+                        'raw': primary,
+                    }
+                    if slot_key:
+                        geo_cache[slot_key] = entry
+                    else:
+                        key = primary.get('name') or args.get('keywords')
+                        if key:
+                            geo_cache[key] = entry
+
+        if tool_name.startswith('12306__'):
+            payload = result.get('result')
+            if isinstance(payload, dict):
+                station_map = self.session_context.setdefault('station_codes', {})
+                slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
+                for item_key, item in payload.items():
+                    if isinstance(item, dict):
+                        name = item.get('name') or item.get('station') or item.get('station_name') or item_key
+                        code = item.get('code') or item.get('station_code')
+                        if name and code:
+                            station_map[name] = code
+                            if slot_key and slot_key not in station_map:
+                                station_map[slot_key] = code
+                if slot_key and slot_key not in station_map:
+                    resolved = payload.get(slot_key)
+                    if isinstance(resolved, dict):
+                        code = resolved.get('code') or resolved.get('station_code')
+                        if code:
+                            station_map[slot_key] = code
+                # 同步回实例属性，保证旧路径仍可读到
+                if isinstance(state.get("session_ctx"), dict):
+                    self.session_context[station_codes] = dict(station_map)
+
+
+
+    async def _enhance_station_code_result(self, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+        """Detect partial failures in city-based station code lookup and fall back to a name-based lookup."""
+        if not isinstance(result, dict):
+            return result
+
+        payload = result.get('result')
+        fallback_needed = False
+        missing_names: List[str] = []
+
+        if result.get('success'):
+            if isinstance(payload, dict):
+                if not payload:
+                    fallback_needed = True
+                else:
+                    for name, info in payload.items():
+                        if isinstance(info, dict) and info.get('error'):
+                            missing_names.append(name)
+                    fallback_needed = bool(missing_names)
+            elif isinstance(payload, str) and ('未检索到' in payload or '未找到' in payload):
+                fallback_needed = True
+        else:
+            fallback_needed = True
+
+        if not fallback_needed:
+            return result
+
+        station_names_arg = args.get('citys') or ''
+        if missing_names:
+            names_list = missing_names
+        else:
+            names_list = [name.strip() for name in str(station_names_arg).split('|') if name.strip()]
+        names_list = list(dict.fromkeys(names_list))
+
+        if not names_list:
+            return result
+
+        fallback_attempt_args: List[Dict[str, Any]] = []
+        aggregated_payload: Dict[str, Any] = {}
+        combined_response_time = result.get('response_time') or 0.0
+        latest_timestamp = result.get('timestamp')
+        last_failure: Optional[Dict[str, Any]] = None
+        last_attempt: Optional[Dict[str, Any]] = None
+
+        for candidate in names_list:
+            single_args = {'stationNames': str(candidate)}
+            fallback_attempt_args.append(single_args)
+            attempt_result = await self.mcp_manager.call_tool('12306', 'get-station-code-by-names', single_args)
+            last_attempt = attempt_result
+            if attempt_result.get('success'):
+                payload_block = attempt_result.get('result')
+                if isinstance(payload_block, dict):
+                    for key, info in payload_block.items():
+                        aggregated_payload[key] = info
+                combined_response_time += attempt_result.get('response_time') or 0.0
+                latest_timestamp = attempt_result.get('timestamp') or latest_timestamp
+            else:
+                last_failure = attempt_result
+
+        if aggregated_payload:
+            merged_payload: Dict[str, Any] = {}
+            if isinstance(payload, dict):
+                for name, info in payload.items():
+                    if isinstance(info, dict) and not info.get('error'):
+                        merged_payload[name] = info
+            for name, info in aggregated_payload.items():
+                merged_payload[name] = info
+            enhanced = dict(result)
+            enhanced['success'] = True
+            enhanced['result'] = merged_payload
+            enhanced['intelligent_fallback'] = True
+            enhanced['fallback_reason'] = 'STATION_CODE_CITY_LOOKUP_INCOMPLETE'
+            enhanced['fallback_source'] = '12306__get-station-code-by-names'
+            enhanced['fallback_args'] = {'stationNames': str(names_list[0]) if len(names_list) == 1 else '|'.join(str(name) for name in names_list)}
+            enhanced['fallback_attempts'] = fallback_attempt_args
+            unresolved = [name for name in names_list if name not in merged_payload]
+            if unresolved:
+                enhanced['unresolved_names'] = unresolved
+            enhanced['response_time'] = round(combined_response_time, 4)
+            enhanced['timestamp'] = latest_timestamp or result.get('timestamp')
+            return enhanced
+
+        failure_source = last_failure or last_attempt or {}
+        failure = {
+            'success': False,
+            'error_type': failure_source.get('error_type') or result.get('error_type') or 'FALLBACK_FAILURE',
+            'error_details': failure_source.get('error_details') or failure_source.get('error') or '站点名称检索失败',
+            'fallback_attempted': True,
+            'fallback_source': '12306__get-station-code-by-names',
+            'fallback_args': {'stationNames': str(names_list[0]) if len(names_list) == 1 else '|'.join(str(name) for name in names_list)},
+            'fallback_attempts': fallback_attempt_args,
+            'original_result': result,
+            'timestamp': failure_source.get('timestamp'),
+            'response_time': failure_source.get('response_time'),
+            'server': '12306',
+            'tool': 'get-station-code-by-names'
+        }
+        return failure
+
+    def _validate_geo_result_with_common_sense(self, query: str, geo_result: dict) -> dict:
+        """使用地理常识验证geo_result，如果不合理则标记需要回落"""
+        
+        if not geo_result.get("success") or not geo_result.get("result", {}).get("results"):
+            return geo_result
+        
+        # 提取地理常识信息
+        detected_province, expected_city, is_provincial = self._extract_province_and_institution(query)
+        
+        if not (detected_province and expected_city and is_provincial):
+            # 如果不是明显的省级机构查询，直接返回原结果
+            return geo_result
+        
+        results = geo_result["result"]["results"]
+        
+        # 检查结果是否在预期城市
+        for result in results:
+            result_city = result.get("city", "")
+            if expected_city in result_city:
+                # 找到了在预期城市的结果，认为合理
+                return geo_result
+        
+        # 所有结果都不在预期城市，标记为需要回落
+        print(f"  -> ⚠️  地理常识验证失败: {detected_province}的省级机构应在{expected_city}，但结果显示在其他城市")
+        
+        return {
+            "success": False,
+            "error": f"地理常识验证失败: {detected_province}省级机构应位于{expected_city}，但地理编码结果不符合常识",
+            "error_type": "GEO_COMMON_SENSE_FAILURE",
+            "original_result": geo_result,
+            "validation_info": {
+                "detected_province": detected_province,
+                "expected_city": expected_city,
+                "actual_cities": [r.get("city", "") for r in results]
+            }
+        }
+
+    async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
+        # Normalize OpenAI function-style tool calls to name/args
+        if isinstance(tool_call, dict) and 'function' in tool_call and isinstance(tool_call.get('function'), dict):
+            fn = tool_call.get('function') or {}
+            name = fn.get('name')
+            args = fn.get('arguments')
+            if isinstance(args, str):
+                try:
+                    import json as _json
+                    args = _json.loads(args)
+                except Exception:
+                    args = {}
+            elif not isinstance(args, dict):
+                args = {}
+            tool_call['name'] = name
+            tool_call['args'] = args
+        tool_id = tool_call.get("id")
+        tool_name_full = tool_call.get("name")
+        if isinstance(tool_name_full, str) and '__' not in tool_name_full and '.' in tool_name_full:
+            tool_name_full = tool_name_full.replace('.', '__', 1)
+            try:
+                tool_call['name'] = tool_name_full
+            except Exception:
+                pass
+        tool_args = tool_call.get("args", {}) or {}
+        plan_metadata = self._lookup_plan_metadata(tool_name_full, tool_args, plan_snapshot)
+        log_entry: Dict[str, Any] = {"call": "无效调用", "args": tool_args, "result": "", "metrics": {}}
+
+        if not tool_name_full or "__" not in tool_name_full:
+            error_msg = f"无效的工具调用格式: {tool_name_full}"
+            result = {"success": False, "error": error_msg, "error_type": "INVALID_TOOL_NAME"}
+            payload = json.dumps(result, ensure_ascii=False)
+            log_entry["result"] = payload
+            log_entry["metrics"] = {
+                "tool": tool_name_full or "unknown",
+                "server": "unknown",
+                "success": False,
+                "error_type": "INVALID_TOOL_NAME",
+                "response_time": None,
+                "timestamp": None,
+            }
+            return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full or "invalid")
+
+        server_name, tool_name = tool_name_full.split("__", 1)
+
+        # 参数一致性校验/纠偏：避免 LLM 在 geo 查询时篡改 city
+        try:
+            if server_name == 'amap' and tool_name == 'maps_geo' and isinstance(tool_args, dict):
+                addr = tool_args.get('address')
+                city_arg = tool_args.get('city')
+                expected_city = None
+                # 1) 从计划快照中根据相同 address 找到预期 city
+                try:
+                    for _item in (plan_snapshot or []):
+                        if isinstance(_item, dict) and _item.get('tool') == f"{server_name}__{tool_name}":
+                            _args = _item.get('args') or {}
+                            if isinstance(_args, dict) and _args.get('address') == addr and _args.get('city'):
+                                expected_city = _args.get('city')
+                                break
+                except Exception:
+                    pass
+                # 2) 如未命中，用简单启发从 address 提取（截取常见尾缀前的短词）
+                if not expected_city and isinstance(addr, str):
+                    # 先尝试通过配置映射定位城市
+                    try:
+                        mapped = self.context_resolver._resolve_city_by_poi(addr)
+                    except Exception:
+                        mapped = None
+                    if mapped:
+                        expected_city = mapped
+                    else:
+                        m = re.search(r'([一-龥]{2,6})(?:市|县|区)?', addr)
+                        if m:
+                            cand = m.group(1)
+                            if cand not in ('附近','景区','酒店','大厦','集团','游客','服务','中心'):
+                                expected_city = cand
+                if expected_city:
+                    expected_city_norm = self._normalize_city_value(expected_city)
+                else:
+                    expected_city_norm = None
+                if expected_city_norm and city_arg and city_arg != expected_city_norm:
+                    tool_args['city'] = expected_city_norm
+        except Exception:
+            pass
+    
+
+        if self.tool_runtime.is_disabled(tool_name_full):
+            result = {
+                "success": False,
+                "error": "当前工具已被禁用，请选择其他方式。",
+                "error_type": "DISABLED_TOOL",
+            }
+            payload = json.dumps(result, ensure_ascii=False)
+            log_entry["result"] = payload
+            log_entry["metrics"] = {
+                "tool": tool_name_full,
+                "server": server_name,
+                "success": False,
+                "error_type": "DISABLED_TOOL",
+                "response_time": None,
+                "timestamp": None,
+            }
+            return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full)
+
+        signature = self._create_tool_signature(tool_name_full, tool_args)
+        cached_entry = self.runtime_tool_cache.get(signature)
+        if cached_entry:
+            cached_metrics = dict(cached_entry["metrics"])
+            cached_metrics["from_cache"] = True
+            log_entry["result"] = cached_entry["payload"]
+            log_entry["metrics"] = cached_metrics
+            return log_entry, ToolMessage(content=cached_entry["payload"], tool_call_id=tool_id, name=tool_name_full)
+
+        log_entry["call"] = f"{server_name}.{tool_name}"
+
+        result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+
+        result = await self.tool_runtime.post_process(
+            tool_name_full,
+            tool_args,
+            result,
+            self.session_context,
+            plan_metadata,
+        )
+
+        metrics = {
+            "tool": tool_name_full,
+            "server": server_name,
+            "success": bool(result.get("success")),
+            "error_type": result.get("error_type"),
+            "response_time": result.get("response_time"),
+            "timestamp": result.get("timestamp"),
+        }
+        if result.get("intelligent_fallback"):
+            metrics["fallback_used"] = True
+            metrics["fallback_reason"] = result.get("fallback_reason")
+
+        result_content = json.dumps(result, ensure_ascii=False)
+        try:
+            await self._record_session_context(tool_name_full, result, tool_args, plan_metadata)
+        except Exception:
+            pass
+        log_entry["result"] = result_content
+        log_entry["metrics"] = metrics
+        self.runtime_tool_cache[signature] = {
+            "result": result,
+            "payload": result_content,
+            "metrics": metrics,
+        }
+        return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
+
+    def _lookup_plan_metadata(self, tool_name: Optional[str], args: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not tool_name or "__" not in tool_name:
+            return None
+        signature = self._create_tool_signature(tool_name, args)
+        for item in plan_snapshot or []:
+            if not isinstance(item, dict):
+                continue
+            plan_tool = item.get('tool')
+            plan_args = item.get('args', {}) or {}
+            if plan_tool and signature == self._create_tool_signature(plan_tool, plan_args):
+                metadata = item.get('metadata')
+                return dict(metadata) if isinstance(metadata, dict) else None
+        return None
+
+    async def _execute_with_parallel_verification(self, server_name: str, tool_name: str, tool_args: Dict[str, Any]) -> List[Dict]:
+        """执行并行验证：对某些工具自动并行调用相关验证工具"""
+        
+                
+        # 定义并行验证规则（完全通用，基于工具特性而非具体内容）
+        parallel_strategies = {
+            # 高德地图：地理编码 <-> 文本搜索 互相验证
+            ("amap", "maps_geo"): [
+                ("amap", "maps_text_search", self._convert_geo_to_text_args),
+            ],
+            ("amap", "maps_text_search"): [
+                ("amap", "maps_geo", self._convert_text_to_geo_args),
+            ],
+        }
+        
+        results = []
+        execution_log = []  # 收集执行日志
+        
+        # 执行主要工具调用
+        execution_log.append(f"🔍 执行主查询: {server_name}.{tool_name}")
+        primary_result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+        results.append({
+            "server": server_name,
+            "tool": tool_name,
+            "args": tool_args,
+            "result": primary_result,
+            "type": "primary"
+        })
+        
+        # 记录主查询结果
+        if primary_result.get("success"):
+            execution_log.append(f"  ✅ 主查询成功")
+        else:
+            execution_log.append(f"  ❌ 主查询失败: {primary_result.get('error', 'Unknown error')}")
+        
+        # 检查是否有并行验证策略
+        strategy_key = (server_name, tool_name)
+        if strategy_key in parallel_strategies:
+            execution_log.append(f"🔄 启动并行验证机制")
+            for verify_server, verify_tool, args_converter in parallel_strategies[strategy_key]:
+                try:
+                    # 转换参数
+                    verify_args = args_converter(tool_args)
+                    if verify_args:  # 只有能成功转换参数才执行
+                        execution_log.append(f"🔍 并行验证查询: {verify_server}.{verify_tool}")
+                        verification_result = await self.mcp_manager.call_tool(verify_server, verify_tool, verify_args)
+                        results.append({
+                            "server": verify_server,
+                            "tool": verify_tool,
+                            "args": verify_args,
+                            "result": verification_result,
+                            "type": "verification"
+                        })
+                        
+                        # 记录验证查询结果
+                        if verification_result.get("success"):
+                            execution_log.append(f"  ✅ 验证查询成功")
+                        else:
+                            execution_log.append(f"  ❌ 验证查询失败: {verification_result.get('error', 'Unknown error')}")
+                    else:
+                        execution_log.append(f"  ⚠️  参数转换失败，跳过验证查询: {verify_server}.{verify_tool}")
+                except Exception as e:
+                    execution_log.append(f"  ❌ 验证查询异常: {verify_server}.{verify_tool} - {str(e)}")
+        else:
+            execution_log.append(f"ℹ️  无并行验证策略")
+        
+        # 将执行日志添加到所有结果中，供后续整合时使用
+        for result in results:
+            result["execution_log"] = execution_log.copy()
+
+        
+        return results
+    
+    def _convert_geo_to_text_args(self, geo_args: Dict[str, Any]) -> Dict[str, Any]:
+        """将地理编码参数转换为文本搜索参数"""
+        address = geo_args.get("address")
+        if not address:
+            return None
+        
+        text_args = {
+            "keywords": address,
+            "citylimit": False  # 默认不限制城市，让文本搜索发挥智能优势
+        }
+        
+        # 如果原查询有城市参数，也传递给文本搜索
+        if "city" in geo_args and geo_args["city"]:
+            text_args["city"] = geo_args["city"]
+            text_args["citylimit"] = True
+        
+        return text_args
+    
+    def _convert_text_to_geo_args(self, text_args: Dict[str, Any]) -> Dict[str, Any]:
+        """将文本搜索参数转换为地理编码参数"""
+        keywords = text_args.get("keywords")
+        if not keywords:
+            return None
+        
+        geo_args = {
+            "address": keywords
+        }
+        
+        # 如果文本搜索有城市参数，也传递给地理编码
+        if "city" in text_args and text_args["city"]:
+            geo_args["city"] = text_args["city"]
+        
+        return geo_args
+    
+    def _integrate_parallel_results(self, results: List[Dict], original_args: Dict) -> Dict:
+        """整合并行查询结果，供LLM智能选择"""
+        
+                
+        overall_success = any(
+            isinstance(result_info.get("result"), dict) and result_info["result"].get("success")
+            for result_info in results
+        )
+        integrated = {
+            "success": overall_success,
+            "parallel_verification": True,
+            "query_info": {
+                "original_args": original_args,
+                "total_methods": len(results),
+                "verification_note": "系统已使用多种查询方法获取结果，请根据结果质量和相关性选择最合适的信息。"
+            },
+            "results": {}
+        }
+        
+        # 添加执行日志到结果开头
+        if results and "execution_log" in results[0]:
+            execution_log = results[0]["execution_log"]
+            integrated["execution_summary"] = {
+                "title": "🔍 并行验证执行过程",
+                "process": execution_log,
+                "summary": f"共执行了 {len(results)} 个查询方法，包含 {len([r for r in results if r['type'] == 'primary'])} 个主查询和 {len([r for r in results if r['type'] == 'verification'])} 个验证查询"
+            }
+        
+        # 整理各个工具的结果
+        for result_info in results:
+            tool_key = f"{result_info['server']}.{result_info['tool']}"
+            
+            integrated["results"][tool_key] = {
+                "method": result_info["tool"],
+                "type": result_info["type"],
+                "success": result_info["result"].get("success", False),
+                "data": result_info["result"].get("result"),
+                "error": result_info["result"].get("error"),
+                "args_used": result_info["args"]
+            }
+            
+            if not result_info["result"].get("success"):
+                integrated["results"][tool_key]["error_type"] = result_info["result"].get("error_type")
+        
+        # 添加智能选择指导
+        integrated["selection_guidance"] = {
+            "instruction": "系统已通过多种方法查询相同信息，请智能选择最佳结果。选择标准：",
+            "criteria": [
+                "1. 相关性：结果与查询内容的匹配程度",
+                "2. 准确性：地理位置和信息的合理性",
+                "3. 完整性：提供信息的详细程度", 
+                "4. 可信度：不同方法结果的一致性"
+            ],
+            "decision_process": [
+                "比较各方法的结果质量和可信度",
+                "如果地理编码和文本搜索结果不一致，优先考虑文本搜索的语义理解优势",
+                "合并互补信息，提供最全面准确的答案",
+                "明确说明选择理由和信息来源"
+            ]
+        }
+
+        
+        return integrated
+
+    async def executor_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
+        last_message = state['messages'][-1]
+        tool_calls = self._get_tool_calls_from_message(last_message)
+        if not tool_calls:
+            return {'messages': [], 'telemetry': state.get('telemetry', {}), 'plan': state.get('plan', []), 'pending_tool_hints': state.get('pending_tool_hints', []), 'last_cycle_had_tools': False}
+        await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
+        if queue:
+            await asyncio.sleep(0.1)
+        plan_snapshot = list(state.get('plan', []))
+        deduped_calls = []
+        seen_signatures = set()
+        binder_logs: List[str] = []
+        analysis_snapshot = state.get('analysis') if isinstance(state.get('analysis'), dict) else (state.get('analysis') or {})
+        state_session_ctx = state.get('session_ctx') if isinstance(state.get('session_ctx'), dict) else self.session_context
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                name = tc.get('name')
+                args = tc.get('args', {})
+            else:
+                name = getattr(tc, 'name', None)
+                args = getattr(tc, 'args', None) or {}
+            plan_item = self._match_plan_item(name, plan_snapshot, args)
+            original_args = dict(args) if isinstance(args, dict) else {}
+            if isinstance(args, dict):
+                state_payload = dict(state) if isinstance(state, dict) else {}
+                if 'session_ctx' not in state_payload:
+                    state_payload['session_ctx'] = state_session_ctx
+                slot_key = (plan_item or {}).get('metadata', {}).get('slot_key') if isinstance(plan_item, dict) else None
+                if slot_key:
+                    state_payload['binder_slot_key'] = slot_key
+                    state_payload['binder_slot_city_key'] = f"{slot_key}_city"
+                if name == 'amap__maps_geo':
+                    desired_city = None
+                    if isinstance(analysis_snapshot, dict):
+                        slots_ctx = analysis_snapshot.get('slots', {}) if isinstance(analysis_snapshot.get('slots'), dict) else {}
+                        if slot_key:
+                            desired_city = slots_ctx.get(f'{slot_key}_city')
+                        if not desired_city:
+                            desired_city = slots_ctx.get('city')
+                        if not desired_city and isinstance(slots_ctx, dict):
+                            addr = args.get('address')
+                            if addr and slots_ctx.get('origin_address') == addr:
+                                desired_city = slots_ctx.get('origin_city')
+                            elif addr and slots_ctx.get('destination_address') == addr:
+                                desired_city = slots_ctx.get('destination_city')
+                    desired_city_norm = self._normalize_city_value(desired_city)
+                    current_city_norm = self._normalize_city_value(args.get('city'))
+                    if desired_city_norm and desired_city_norm != current_city_norm:
+                        args['city'] = desired_city_norm
+                        binder_logs.append(f"  -> 参数校正: {name.replace('__', '.')} => city={desired_city_norm}")
+                changed = self.argument_binder.bind(
+                    name,
+                    args,
+                    plan_item=plan_item,
+                    analysis=analysis_snapshot,
+                    state=state_payload,
+                )
+                if changed:
+                    updates = [f"{k}={args.get(k)}" for k, v in args.items() if original_args.get(k) != v]
+                    if updates:
+                        binder_logs.append(f"  -> 参数补全: {name.replace('__', '.')} => {', '.join(updates)}")
+                if not isinstance(tc, dict) and hasattr(tc, 'args'):
+                    setattr(tc, 'args', args)
+            signature = self._create_tool_signature(name, args) if name else None
+            if signature and signature in seen_signatures:
+                continue
+            if name and self.tool_runtime.should_skip_tool(name, args):
+                continue
+            if signature:
+                seen_signatures.add(signature)
+            deduped_calls.append(tc)
+        # 控制并发上限，避免过载
+        max_n = getattr(self, "max_parallel_tools", None)
+        if isinstance(max_n, int) and max_n and max_n > 0:
+            results = []
+            for i in range(0, len(deduped_calls), max_n):
+                chunk = deduped_calls[i:i+max_n]
+                tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
+                try:
+                    part = await asyncio.gather(*tasks)
+                except BaseException as exc:
+                    await self._log_update('log', f"  -> 异常调用详情: {chunk}", queue)
+                    await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(chunk)}", queue)
+                    await self._log_update('log', traceback.format_exc(), queue)
+                    raise
+                results.extend(part)
+        else:
+            tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in deduped_calls]
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException as exc:
+                await self._log_update('log', f"  -> 异常调用详情: {deduped_calls}", queue)
+                await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
+                await self._log_update('log', traceback.format_exc(), queue)
+                raise
+        
+        log_lines = ['\n--- 🛠️  [并行执行节点] ---']
+        log_lines.extend(binder_logs)
+        # 执行结果：构建签名->payload/metrics映射，保证每个tool_call_id都有对应的ToolMessage
+        executed_by_sig = {}
+        telemetry_state = dict(state.get('telemetry', {}))
+        invocations = list(telemetry_state.get('tool_invocations', []))
+        for log_entry, tool_message in results:
+            try:
+                full_name = getattr(tool_message, 'name', None) or log_entry.get('call', '').replace('.', '__')
+                signature = self._create_tool_signature(full_name, log_entry.get('args', {}) or {})
+                executed_by_sig[signature] = {
+                    'payload': log_entry.get('result'),
+                    'metrics': log_entry.get('metrics'),
+                    'name': full_name,
+                }
+            except Exception:
+                pass
+            log_lines.append(f"  -> 调用: {log_entry['call']}")
+            try:
+                args_preview = {k: v for k, v in (log_entry.get('args') or {}).items() if k in ('address','keywords','origin','destination','city','cityd','date','fromStation','toStation')}
+            except Exception:
+                args_preview = log_entry.get('args')
+            log_lines.append(f"     参数: {args_preview}")
+            raw_payload = log_entry.get('result')
+            if isinstance(raw_payload, str):
+                try:
+                    payload = json.loads(raw_payload)
+                except Exception:
+                    payload = {}
+            else:
+                payload = raw_payload or {}
+            success = payload.get('success')
+            err_t = payload.get('error_type')
+            rt = payload.get('response_time')
+            fb = ''
+            if payload.get('fallback_used'):
+                src = payload.get('fallback_source') or '-'
+                rsn = payload.get('fallback_reason') or '-'
+                fb = f"; 回退: {src}({rsn})"
+            rt_s = f"{rt:.3f}s" if isinstance(rt,(int,float)) else '-'
+            status = '成功' if success else ('失败' if success is False else '未知')
+            log_lines.append(f"  <- 结果: {status}; 用时 {rt_s}; 错误: {err_t or '-'}{fb}")
+            metrics = log_entry.get('metrics')
+            # 关键要点提炼（按工具类型提取核心字段）
+            try:
+                call_name = log_entry.get("call")
+                res = payload.get("result") if isinstance(payload, dict) else None
+                if call_name == "12306.get-current-date" and isinstance(res, str):
+                    log_lines.append("  ↳ 日期: " + res)
+                elif call_name in ("12306.get-station-code-of-citys","12306.get-station-code-by-names") and isinstance(res, dict):
+                    pairs=[]
+                    for k,v in res.items():
+                        if isinstance(v, dict):
+                            code=v.get("station_code") or v.get("code")
+                            name=v.get("station_name") or v.get("station") or k
+                            if code:
+                                pairs.append(name + "->" + code)
+                    if pairs:
+                        log_lines.append("  ↳ 站点: " + " | ".join(pairs[:4]))
+                elif call_name == "12306.get-tickets" and isinstance(res, str):
+                    lines=[ln.strip() for ln in res.splitlines() if "->" in ln][:2]
+                    if lines:
+                        log_lines.append("  ↳ 车次: " + " / ".join(lines))
+                elif call_name == "amap.maps_geo" and isinstance(res, dict):
+                    arr=res.get("results")
+                    if isinstance(arr,list) and arr:
+                        it=arr[0]
+                        loc=str(it.get("location"))
+                        city=str(it.get("city") or "")
+                        dist=str(it.get("district") or "")
+                        ad=str(it.get("adcode") or "")
+                        city_show = city + ("·"+dist if dist else "")
+                        log_lines.append("  ↳ 位置: " + loc + "; 城市: " + city_show + "; adcode: " + ad)
+                elif call_name == "amap.maps_search_detail" and isinstance(res, dict):
+                    nm=str(res.get("name") or "")
+                    rating=str(res.get("rating") or "")
+                    loc=str(res.get("location") or "")
+                    log_lines.append("  ↳ 酒店: " + nm + " | 评分:" + (rating or "-") + " | 位置:" + loc)
+                elif call_name == "amap.maps_around_search" and isinstance(res, dict):
+                    pois=res.get("pois")
+                    if isinstance(pois,list) and pois:
+                        names=[(p.get("name") or "") + "(" + (p.get("id") or "") + ")" for p in pois[:3]]
+                        log_lines.append("  ↳ 附近: " + "，".join(names))
+                elif call_name == "amap.maps_direction_driving" and isinstance(res, dict):
+                    paths=(res.get("paths") or [])
+                    if paths:
+                        d=paths[0].get("distance"); t=paths[0].get("duration")
+                        try:
+                            km = (str(round(float(d)/1000,1)) + "km") if d is not None else "-"
+                        except Exception:
+                            km = str(d) if d is not None else "-"
+                        try:
+                            mins = int(int(t)/60) if t is not None else None
+                            tm = (str(mins) + "分钟") if mins is not None else "-"
+                        except Exception:
+                            tm = str(t) if t is not None else "-"
+                        log_lines.append("  ↳ 驾车: 距离" + km + " 用时" + tm)
+                elif call_name == "amap.maps_direction_transit_integrated" and isinstance(res, dict):
+                    dist=str(res.get("distance") or "-")
+                    dur=str(res.get("duration") or "-")
+                    log_lines.append("  ↳ 公交: 距离" + dist + " 用时" + dur)
+                elif call_name == "amap.maps_weather" and isinstance(res, dict):
+                    city=str(res.get("city") or "")
+                    f=None
+                    arr=res.get("forecasts")
+                    if isinstance(arr,list) and arr:
+                        f=arr[0]
+                    if isinstance(f,dict):
+                        info = city + " " + str(f.get("date","")) + " " + str(f.get("dayweather","")) + " " + str(f.get("daytemp","")) + "°C/" + str(f.get("nighttemp","")) + "°C"
+                        log_lines.append("  ↳ 天气: " + info)
+            except Exception:
+                pass
+            if metrics:
+                invocations.append(metrics)
+        # 使用原始tool_calls顺序，为每个id生成对应的ToolMessage；重复调用复用相同payload
+        tool_messages: List[ToolMessage] = []
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                t_name = tc.get('name'); t_args = tc.get('args', {}) or {}; t_id = tc.get('id')
+            else:
+                t_name = getattr(tc, 'name', None); t_args = getattr(tc, 'args', None) or {}; t_id = getattr(tc, 'id', None)
+            sig = self._create_tool_signature(t_name, t_args) if t_name else None
+            payload = None
+            if sig and sig in executed_by_sig:
+                payload = executed_by_sig[sig]['payload']
+            # Fallback 1: try signature without optional 'city' for geo/text search
+            if payload is None and isinstance(t_args, dict) and t_name in ('amap__maps_geo','amap__maps_text_search'):
+                alt_args = dict(t_args); alt_args.pop('city', None)
+                alt_sig = self._create_tool_signature(t_name, alt_args)
+                if alt_sig in executed_by_sig:
+                    payload = executed_by_sig[alt_sig]['payload']
+            # Fallback 2: reuse any payload executed with the same tool name
+            if payload is None and t_name:
+                for k,v in executed_by_sig.items():
+                    if v.get('name') == t_name:
+                        payload = v.get('payload'); break
+            if payload is None:
+                payload = json.dumps({'success': False, 'error': 'DUPLICATE_CALL_REPLAY_MISSING', 'error_type': 'REPLAY_ERROR'}, ensure_ascii=False)
+            tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
+        telemetry_state['tool_invocations'] = invocations[-200:]
+        await self._log_update('log', '\n'.join(log_lines), queue)
+        should_batch, pattern, batch_data = self.batch_enhancer.should_enable_batch_processing(tool_messages)
+        plan_updates: List[Dict[str, Any]] = []
+        new_hints: List[str] = []
+        if should_batch and pattern:
+            generated_calls = self.batch_enhancer.generate_batch_tool_calls(pattern, batch_data, user_query=self.last_query)
+            if generated_calls:
+                normalized: List[Tuple[Optional[str], Dict[str, Any]]] = []
+                for call in generated_calls:
+                    call_name = getattr(call, 'name', None)
+                    call_args = getattr(call, 'args', None)
+                    if call_name is None and isinstance(call, dict):
+                        call_name = call.get('name')
+                    if call_args is None:
+                        call_args = call.get('args', {}) if isinstance(call, dict) else {}
+                    normalized.append((call_name or pattern.detail_tool, call_args))
+                    plan_updates.append({
+                        'tool': call_name or pattern.detail_tool,
+                        'args': call_args,
+                        'priority': 3.5,
+                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': True},
+                    })
+                readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
+                new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
+        analysis = state.get('analysis') or {}
+        category = analysis.get('category') if isinstance(analysis, dict) else None
+        if plan_updates and category:
+            plan_updates = self._apply_strategy_bias(plan_updates, category)
+        merged_plan = self.plan_manager.merge_plan(state.get('plan', []), plan_updates)
+        completed_signatures = self.tool_runtime.consume_completed_signatures()
+        merged_plan = self.plan_manager.mark_results(merged_plan, tool_calls, tool_messages, completed_signatures)
+        merged_plan = self._prune_plan_with_context(merged_plan)
+        retained_plan: List[Dict[str, Any]] = []
+        fallback_updates: List[Dict[str, Any]] = []
+        for plan_item in merged_plan:
+            if plan_item.get('tool') == 'amap__maps_geo' and plan_item.get('status') == self.plan_manager.STATUS_FAILED:
+                metadata = plan_item.setdefault('metadata', {})
+                if metadata.get('fallback_added'):
+                    continue
+                fallback_args = self._convert_geo_to_text_args(plan_item.get('args', {}))
+                if not fallback_args:
+                    retained_plan.append(plan_item)
+                    continue
+                metadata['fallback_added'] = True
+                fallback_updates.append({
+                    'tool': 'amap__maps_text_search',
+                    'args': fallback_args,
+                    'priority': plan_item.get('priority', 3.0),
+                    'metadata': {
+                        'source': 'geo_fallback',
+                        'origin_tool': 'amap__maps_geo',
+                        'slot_key': metadata.get('slot_key'),
+                    },
+                })
+                hint_msg = 'geo失败：已改用 amap.maps_text_search 处理相同地址。'
+                if hint_msg not in new_hints:
+                    new_hints.append(hint_msg)
+            else:
+                retained_plan.append(plan_item)
+        merged_plan = retained_plan
+        if fallback_updates:
+            if category:
+                fallback_updates = self._apply_strategy_bias(fallback_updates, category)
+            merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
+        merged_plan = self._prune_plan_with_context(merged_plan)
+        plan_hints = self.plan_manager.collect_hints(merged_plan)
+
+        pending_hints = []
+        for hint in plan_hints + new_hints + list(state.get('pending_tool_hints', [])):
+            if hint and hint not in pending_hints:
+                pending_hints.append(hint)
+        await self._log_plan_overview(queue, merged_plan, "执行后进度")
+        if results:
+            self.telemetry_recorder.record_execution(invocations[-len(results):])
+        conversation_id = self.last_query or (state.get('messages')[0].content if state.get('messages') else 'unknown')
+        self.telemetry_recorder.record_plan_state(
+            conversation_id,
+            'executor',
+            self.plan_manager.telemetry_payload(merged_plan),
+        )
+        return {
+            'messages': tool_messages,
+            'telemetry': telemetry_state,
+            'plan': merged_plan,
+            'pending_tool_hints': pending_hints,
+            'last_cycle_had_tools': True,
+        }
+
+
+
+
+
+    def _prune_plan_with_context(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not plan:
+            return []
+        station_map = self.session_context.get('station_codes', {}) or {}
+        geo_cache = self.session_context.get('geo_cache', {}) or {}
+        # Helper: quick resolvers
+        def has_geo_for_address(addr: str) -> bool:
+            if not addr:
+                return False
+            entry = geo_cache.get(addr)
+            return isinstance(entry, dict) and bool(entry.get('location'))
+
+        def has_geo_for_slot(slot_key: str) -> bool:
+            entry = geo_cache.get(slot_key)
+            return isinstance(entry, dict) and bool(entry.get('location'))
+
+        def has_station_for_city(city: str) -> bool:
+            return bool(station_map.get(city))
+
+        resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
+        resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
+        pruned: List[Dict[str, Any]] = []
+        # Track if any hotel detail已完成，用于裁剪其余detail
+        any_detail_succeeded = any(
+            (isinstance(item, dict) and item.get('tool') == 'amap__maps_search_detail' and item.get('status') == PLAN_STATUS_COMPLETED)
+            for item in (plan or [])
+        )
+        for item in plan or []:
+            try:
+                md = (item.get('metadata') or {})
+                if md.get('type') == 'hotel_search':
+                    q = self.last_query or ''
+                    if not re.search('酒店|住宿|宾馆', q):
+                        # 移除与酒店无关的搜索步骤
+                        continue
+            except Exception:
+                pass
+            tool = item.get('tool')
+            metadata = item.get('metadata') or {}
+            slot_key = metadata.get('slot_key')
+            status = item.get('status')
+            if status == PLAN_STATUS_COMPLETED:
+                continue
+            # 车站编码：若槽位已解析，或根据城市名已缓存编码，则裁剪
+            if tool in {'12306__get-stations-code-in-city', '12306__get-station-code-by-names', '12306__get-station-code-of-citys'}:
+                if slot_key and slot_key in resolved_station_slots:
+                    continue
+                args = item.get('args') or {}
+                city = args.get('city') or args.get('stationNames') or args.get('citys')
+                if isinstance(city, str) and has_station_for_city(city):
+                    continue
+                if tool in {'12306__get-station-code-by-names', '12306__get-station-code-of-citys'} and resolved_station_slots:
+                    continue
+            # 地理定位：槽位已解析或地址已在缓存中
+            if tool == 'amap__maps_geo':
+                if slot_key in resolved_geo_slots:
+                    continue
+                addr = (item.get('args') or {}).get('address')
+                if isinstance(addr, str) and has_geo_for_address(addr):
+                    continue
+            if tool == 'amap__maps_text_search':
+                kw = (item.get('args') or {}).get('keywords')
+                if isinstance(kw, str) and has_geo_for_address(kw):
+                    continue
+            # 酒店详情：已有一个成功的detail，其他detail标记为可裁剪
+            if any_detail_succeeded and tool == 'amap__maps_search_detail':
+                continue
+            pruned.append(item)
+        return pruned
+
+    async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
+        """专门负责记录停滞状态的日志。"""
+        log_lines = []
+        stagnation_reason = state.get('stagnation_reason')
+        if stagnation_reason:
+            log_lines.extend([
+                "\n--- 🚦 [循环健康检查] ---",
+                f"  -> 决策: 停滞！原因: {stagnation_reason} 流程将强制结束。"
+            ])
+            if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
+            return
+
+        failures = state.get('consecutive_failures', 0)
+        if failures > 0:
+             log_lines.extend(["\n--- 🚦 [循环健康检查] ---", f"  -> 决策: 未停滞 (连续失败: {failures})。流程将继续。"])
+        if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
+
+
+    def _match_plan_item(self, tool_name: Optional[str], plan_snapshot: List[Dict[str, Any]], call_args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not tool_name or not plan_snapshot:
+            return None
+        for item in plan_snapshot:
+            if not isinstance(item, dict) or item.get('tool') != tool_name:
+                continue
+            plan_args = item.get('args') or {}
+            if self._args_subset(plan_args, call_args):
+                return item
+        return next((item for item in plan_snapshot if isinstance(item, dict) and item.get('tool') == tool_name), None)
+
+    def _args_subset(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
+        if not isinstance(expected, dict):
+            return False
+        if not isinstance(actual, dict):
+            return False
+        for key, value in expected.items():
+            other = actual.get(key)
+            if other is None:
+                return False
+            if isinstance(value, dict):
+                if not self._args_subset(value, other):
+                    return False
+            else:
+                if other != value:
+                    return False
+        return True
+
+    def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        if cleaned.endswith('市') and len(cleaned) > 1:
+            cleaned = cleaned[:-1]
+        # 非中文或长度异常视为无效城市，交由后续映射处理
+        if not re.fullmatch(r'[\u4e00-\u9fa5]{2,8}', cleaned):
+            return None
+        return cleaned or None
+
+    def _find_last_tool_cycle(self, state: AgentState) -> tuple[Optional[AIMessage], List[ToolMessage]]:
+        messages = state['messages']
+        last_ai_message_idx = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage) and self._get_tool_calls_from_message(messages[i])), -1)
+        if last_ai_message_idx == -1: return None, []
+        tool_messages = messages[last_ai_message_idx + 1:]
+        if not all(isinstance(m, ToolMessage) for m in tool_messages): return None, []
+        return messages[last_ai_message_idx], tool_messages
+
+    def _has_meaningful_content(self, data: Any, depth: int = 0) -> bool:
+        if data is None:
+            return False
+        if isinstance(data, str):
+            return bool(data.strip())
+        if isinstance(data, (int, float, bool)):
+            return True
+        if isinstance(data, dict):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(value, depth + 1) for value in data.values())
+        if isinstance(data, (list, tuple)):
+            if not data:
+                return False
+            return any(self._has_meaningful_content(item, depth + 1) for item in data)
+        return True
+
+    def _evaluate_tool_response(self, tool_name: str, payload: Any) -> Dict[str, Any]:
+        issues: List[str] = []
+        reason = ''
+        if not isinstance(payload, dict):
+            if self._has_meaningful_content(payload):
+                return {'is_valid': True, 'issues': issues, 'reason': '返回内容非结构化但非空'}
+            issues.append('返回内容为空或格式不受支持')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('success') is False:
+            issues.append(str(payload.get('error_details') or payload.get('error') or '工具返回失败'))
+            return {'is_valid': False, 'issues': issues, 'reason': '工具标记失败'}
+
+        result_payload = payload.get('result')
+        if result_payload is None:
+            for key in ('data', 'records', 'pois', 'items'):
+                if key in payload:
+                    result_payload = payload.get(key)
+                    break
+
+        if not self._has_meaningful_content(result_payload):
+            message = payload.get('message')
+            if isinstance(message, str) and message.strip():
+                issues.append(message.strip())
+            issues.append('结果内容为空')
+            return {'is_valid': False, 'issues': issues, 'reason': '缺少有效数据'}
+
+        if payload.get('fallback_used'):
+            reason = '结构化检查通过（回退结果）'
+        else:
+            reason = '结构化检查通过'
+        return {'is_valid': True, 'issues': issues, 'reason': reason}
+
+
+    def _analyze_tool_results(self, ai_message: AIMessage, tool_messages: List[ToolMessage]) -> Dict[str, Any]:
+        analysis = {'had_success': False, 'first_failure_signature': None, 'new_signatures': []}
+        tool_calls_made = self._get_tool_calls_from_message(ai_message)
+
+        for tool_msg in tool_messages:
+            original_call = next((tc for tc in tool_calls_made if tc.get('id') == tool_msg.tool_call_id), None)
+            if not original_call: continue
+            current_signature = self._create_tool_signature(original_call.get('name'), original_call.get('args', {}))
+            analysis['new_signatures'].append(current_signature)
+            try:
+                result = json.loads(tool_msg.content)
+                is_failure = result.get("success") is False
+                if not is_failure: analysis['had_success'] = True
+                elif not analysis['first_failure_signature']: analysis['first_failure_signature'] = current_signature
+            except (json.JSONDecodeError, TypeError):
+                if not analysis['first_failure_signature']: analysis['first_failure_signature'] = self._create_tool_signature(tool_msg.name, {"error": "unparseable_response"})
+        return analysis
+
+    async def _update_failure_state(self, state: AgentState, analysis: Dict[str, Any], queue: Optional[asyncio.Queue]) -> Dict[str, Any]:
+        updated_history = state.get('call_history', []) + analysis['new_signatures']
+        if analysis['had_success']:
+            await self._log_update('log', "  -> [进展探测] ✅ 成功", queue)
+            return {"last_tool_signature": None, "consecutive_failures": 0, "call_history": updated_history}
+        else:
+            consecutive_failures = state.get('consecutive_failures', 0)
+            last_signature = state.get('last_tool_signature')
+            first_failure_signature = analysis['first_failure_signature']
+            if first_failure_signature and first_failure_signature == last_signature:
+                new_failures = consecutive_failures + 1
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 连续失败。次数: {new_failures}", queue)
+                return {"consecutive_failures": new_failures, "call_history": updated_history}
+            else:
+                await self._log_update('log', f"  -> [进展探测] ⚠️ 新的失败。签名: {first_failure_signature}", queue)
+                return {"last_tool_signature": first_failure_signature, "consecutive_failures": 1, "call_history": updated_history}
+
+    async def stagnation_check_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get('configurable', {}).get('update_queue')
+        await self._log_stagnation_status(state, queue)
+        ai_message, tool_messages = self._find_last_tool_cycle(state)
+        if not ai_message or not tool_messages:
+            return {'last_cycle_had_tools': False}
+        analysis_results = self._analyze_tool_results(ai_message, tool_messages)
+        updates = await self._update_failure_state(state, analysis_results, queue)
+        if updates is None:
+            updates = {}
+        updates['last_cycle_had_tools'] = False
+        return updates
+
+    async def run(self, user_query: str, update_queue: Optional[asyncio.Queue] = None):
+        if not self.plugins_initialized:
+            await self.plugin_manager.initialize_all()
+            self.plugins_initialized = True
+        if not self.conversation_history:
+            system_prompt = (
+                "你是一个追求极致效率和高稳定性的顶级智能助手。"
+                "**首要指令：效率最大化**。在每一步思考中，你都必须优先选择能够最快、最直接地解决用户问题的路径。因此，在决定调用任何工具之前，你必须遵循以下思考模式："
+                "1. **分析需求**: 为了完整回答问题，我总共需要哪些独立的信息片段？"
+                "2. **检查依赖**: 这些信息片段之间是否存在依赖关系（例如，必须先获取A才能查询B）？"
+                "3. **并行执行**: 将所有 **没有依赖关系** 的信息查询任务，通过一次性并行调用多个工具来完成。"
+                "**示例**: 当用户需要查询北京天安门和上海外滩两个地标的详细信息时，你必须在第一步就 **同时** 发起两个 `amap__maps_text_search` 调用。**重要**: 对于包含地理位置的查询，必须严格按照后面的地图工具选择策略选择工具，不得混用。机构名称如河南日报报业大厦必须用maps_text_search。**严禁**串行调用。"
+                "**反面教材**: 当用户要求查找'附近带有游泳池的5家酒店'时，**严禁**像这样思考：'先搜酒店列表 -> 查第1家详情 -> 查第2家详情 -> ...'。正确的做法是：'一次性搜索所有符合条件的酒店'，如果工具不支持直接筛选，则'获取酒店列表后，一次性并行查询所有酒店的详情'。"
+                "**核心原则：智能恢复**。当工具返回错误时，你必须像一个专家一样诊断问题并选择最佳策略。工具会返回结构化的错误信息，包含 `error_type` 和 `error_details`。"
+                "你必须遵循以下恢复策略："
+                "- **IF `error_type` is `INVALID_PARAMETERS`**: "
+                "  仔细阅读 `error_details` 和 `suggestion`，分析是哪个参数错了。结合用户原始问题和工具的 schema 描述，**修正参数** 后重试。例如，如果提示`city`不能为空，就从用户问题中找到城市信息并加上。"
+                "- **IF `error_type` is `RESOURCE_NOT_FOUND`**: "
+                "  这意味着当前工具无法找到用户指定的资源。**不要**用同一个工具重试。你应该切换到一个功能相关但**更宽泛**或**不同角度**的工具。例如，当 `get-station-code-of-citys` 找不到 '曲阜' 时，你应该切换到 `get-station-code-by-names` 去直接查 '曲阜' 这个站名。"
+                "- **IF `error_type` is `API_FAILURE` or `NETWORK_ERROR`**: "
+                "  这通常是外部服务暂时不可用。**不要**立即重试同一个工具。如果工具列表里有功能类似的替代品，请尝试替代品。如果没有，请向用户报告该服务暂时无法使用，并询问是否需要其他帮助。"
+                "**重要：地图工具选择策略（覆盖所有其他规则）**："                "对于地理位置相关的查询，你必须根据用户输入的特征智能选择最合适的工具："                "1. **使用 `amap__maps_geo` (地理编码)** - 当用户提供的是完整的结构化地址时："                "   - 示例：河南省郑州市中原区建设路123号、北京市朝阳区国贸中心2号楼、上海市浦东新区陆家嘴金融中心"                "   - 特征：包含省/市/区/街道等行政区划层级信息，地址结构完整"                "   - 适用场景：地址解析、获取精确坐标、行政区划查询"                "2. **使用 `amap__maps_text_search` (文本搜索)** - 当用户提供的是名称、关键词或不完整信息时："                "   - 示例：河南日报报业大厦、郑州火车站、附近的咖啡店、北京大学"                "   - 特征：机构名称、建筑物名称、地标名称、或搜索类查询"                "   - 适用场景：POI搜索、设施查找、地标定位"                "3. **判断原则（最高优先级）**："                "   - 如果查询包含完整的 省+市+区+具体地址 格式 → 优先使用 `maps_geo`"                "   - 如果查询是机构名称、建筑名称、地标名称 → 优先使用 `maps_text_search`"                "   - 如果不确定，建议优先尝试 `maps_text_search`，因为它的语义理解能力更强"                "4. **并行验证机制**："                "   - 系统已配置自动并行验证，当使用一个地图工具时会自动调用另一个进行交叉验证"                "   - 你会收到两种方法的结果，请根据结果质量和相关性智能选择最佳答案"                "   - 通常 `maps_text_search` 在语义理解方面更强，`maps_geo` 在地址解析方面更准确"
+                "**基本原则：任务导向**。你的最终任务是生成一段清晰的文本总结。你应该优先使用那些能‘获取’或‘查询’信息的工具。对于功能描述为‘创建’、‘生成’或‘分享’最终产出（如地图链接）的工具，只有在用户明确要求时才应考虑使用。"
+            )
+            self.conversation_history.append(SystemMessage(content=system_prompt))
+        self.conversation_history.append(HumanMessage(content=user_query))
+        self.runtime_tool_cache = {}
+        self.last_query = user_query
+        graph_input_state: AgentState = {
+            'messages': self.conversation_history,
+            'last_tool_signature': None,
+            'consecutive_failures': 0,
+            'call_history': [],
+            'stagnation_reason': None,
+            'telemetry': {'tool_invocations': []},
+            'analysis': None,
+            'plan': [],
+            'plan_shared': False,
+            'pending_tool_hints': [],
+            'validation_feedback': [],
+            'session_ctx': self.session_context,
+            'last_cycle_had_tools': False,
+        }
+        config = {"recursion_limit": 80}
+        if update_queue: config["configurable"] = {"update_queue": update_queue}
+        if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
+        final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        self.session_context = final_state.get('session_ctx', self.session_context)
+        self.conversation_history = final_state["messages"]
+        self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
+        last_message = final_state["messages"][-1]
+        final_response_content = "处理已结束。"
+        self.runtime_tool_cache = {}
+        
+        stagnation_reason = final_state.get('stagnation_reason')
+        if stagnation_reason:
+            final_response_content = f"抱歉，我在处理您的请求时似乎陷入了一个低效的循环，已提前终止。请尝试缩小范围或换一种方式提问。\n(技术细节: {stagnation_reason})"
+        elif isinstance(last_message, AIMessage):
+            final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
+
+        if update_queue:
+            await self._log_update('final_answer', final_response_content, update_queue)
+        else:
+            tools_used = list(set([msg.name.replace("__", ".") for msg in final_state["messages"] if isinstance(msg, ToolMessage)]))
+            current_model = self.llm_manager.get_current_model()
+            provider_name = current_model.name if current_model else "unknown"
+            return {
+                'query': user_query,
+                'llm_provider': provider_name,
+                'tools_used': tools_used,
+                'response': final_response_content,
+                'telemetry': self.last_run_telemetry,
+                'plan': final_state.get('plan', []),
+                'validation_feedback': final_state.get('validation_feedback', []),
+            }

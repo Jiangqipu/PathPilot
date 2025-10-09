@@ -173,10 +173,44 @@ class LangGraphApp:
         return {'analysis': state['analysis']}
 
     def _get_tool_calls_from_message(self, msg: BaseMessage) -> List[Dict]:
-        raw_tool_calls = getattr(msg, 'tool_calls', []) or getattr(msg, 'additional_kwargs', {}).get('tool_calls', [])
-        if not raw_tool_calls: return []
-        if isinstance(raw_tool_calls[0], dict): return raw_tool_calls
-        return [tc.dict() for tc in raw_tool_calls]
+        """Extract and normalize tool_calls from an LLM message.
+
+        - Supports OpenAI function-style tool calls: {id, type:'function', function:{name,arguments}}
+        - Always returns dicts with 'id', 'name', and 'args' keys.
+        """
+        raw = getattr(msg, 'tool_calls', []) or getattr(msg, 'additional_kwargs', {}).get('tool_calls', [])
+        if not raw:
+            return []
+        items: List[Dict[str, Any]] = []
+        for tc in raw:
+            if hasattr(tc, 'dict'):
+                try:
+                    tc = tc.dict()
+                except Exception:
+                    try:
+                        tc = dict(tc or {})
+                    except Exception:
+                        continue
+            if not isinstance(tc, dict):
+                continue
+            if 'function' in tc and isinstance(tc.get('function'), dict):
+                fn = tc.get('function') or {}
+                name = fn.get('name')
+                args = fn.get('arguments')
+                if isinstance(args, str):
+                    try:
+                        import json as _json
+                        args = _json.loads(args)
+                    except Exception:
+                        args = {}
+                elif not isinstance(args, dict):
+                    args = {}
+                items.append({'id': tc.get('id'), 'name': name, 'args': args})
+            else:
+                name = tc.get('name')
+                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                items.append({'id': tc.get('id'), 'name': name, 'args': args})
+        return items
 
     def _create_tool_signature(self, tool_name: str, tool_args: Dict) -> str:
         sorted_args_str = json.dumps(tool_args, sort_keys=True); return f"{tool_name}|{sorted_args_str}"
@@ -883,6 +917,21 @@ class LangGraphApp:
         }
 
     async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
+        # Normalize OpenAI function-style tool calls to name/args
+        if isinstance(tool_call, dict) and 'function' in tool_call and isinstance(tool_call.get('function'), dict):
+            fn = tool_call.get('function') or {}
+            name = fn.get('name')
+            args = fn.get('arguments')
+            if isinstance(args, str):
+                try:
+                    import json as _json
+                    args = _json.loads(args)
+                except Exception:
+                    args = {}
+            elif not isinstance(args, dict):
+                args = {}
+            tool_call['name'] = name
+            tool_call['args'] = args
         tool_id = tool_call.get("id")
         tool_name_full = tool_call.get("name")
         if isinstance(tool_name_full, str) and '__' not in tool_name_full and '.' in tool_name_full:
