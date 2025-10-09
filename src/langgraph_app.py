@@ -930,16 +930,25 @@ class LangGraphApp:
                     pass
                 # 2) 如未命中，用简单启发从 address 提取（截取常见尾缀前的短词）
                 if not expected_city and isinstance(addr, str):
-                    # 取地址中可能的城市名（2-6汉字，去常见后缀）
-                    m = re.search(r'([一-龥]{2,6})(?:市|县|区)?', addr)
-                    if m:
-                        cand = m.group(1)
-                        # 过滤明显非地名词（如“附近”“景区”等）
-                        if cand not in ('附近','景区','酒店','大厦','集团','游客','服务','中心'):
-                            expected_city = cand
-                # 3) 若发现 city 与 expected 不一致，则覆盖
-                if expected_city and city_arg and city_arg != expected_city:
-                    tool_args['city'] = expected_city
+                    # 先尝试通过配置映射定位城市
+                    try:
+                        mapped = self.context_resolver._resolve_city_by_poi(addr)
+                    except Exception:
+                        mapped = None
+                    if mapped:
+                        expected_city = mapped
+                    else:
+                        m = re.search(r'([一-龥]{2,6})(?:市|县|区)?', addr)
+                        if m:
+                            cand = m.group(1)
+                            if cand not in ('附近','景区','酒店','大厦','集团','游客','服务','中心'):
+                                expected_city = cand
+                if expected_city:
+                    expected_city_norm = self._normalize_city_value(expected_city)
+                else:
+                    expected_city_norm = None
+                if expected_city_norm and city_arg and city_arg != expected_city_norm:
+                    tool_args['city'] = expected_city_norm
         except Exception:
             pass
     
@@ -1222,6 +1231,29 @@ class LangGraphApp:
                 state_payload = dict(state) if isinstance(state, dict) else {}
                 if 'session_ctx' not in state_payload:
                     state_payload['session_ctx'] = state_session_ctx
+                slot_key = (plan_item or {}).get('metadata', {}).get('slot_key') if isinstance(plan_item, dict) else None
+                if slot_key:
+                    state_payload['binder_slot_key'] = slot_key
+                    state_payload['binder_slot_city_key'] = f"{slot_key}_city"
+                if name == 'amap__maps_geo':
+                    desired_city = None
+                    if isinstance(analysis_snapshot, dict):
+                        slots_ctx = analysis_snapshot.get('slots', {}) if isinstance(analysis_snapshot.get('slots'), dict) else {}
+                        if slot_key:
+                            desired_city = slots_ctx.get(f'{slot_key}_city')
+                        if not desired_city:
+                            desired_city = slots_ctx.get('city')
+                        if not desired_city and isinstance(slots_ctx, dict):
+                            addr = args.get('address')
+                            if addr and slots_ctx.get('origin_address') == addr:
+                                desired_city = slots_ctx.get('origin_city')
+                            elif addr and slots_ctx.get('destination_address') == addr:
+                                desired_city = slots_ctx.get('destination_city')
+                    desired_city_norm = self._normalize_city_value(desired_city)
+                    current_city_norm = self._normalize_city_value(args.get('city'))
+                    if desired_city_norm and desired_city_norm != current_city_norm:
+                        args['city'] = desired_city_norm
+                        binder_logs.append(f"  -> 参数校正: {name.replace('__', '.')} => city={desired_city_norm}")
                 changed = self.argument_binder.bind(
                     name,
                     args,
@@ -1615,6 +1647,19 @@ class LangGraphApp:
                 if other != value:
                     return False
         return True
+
+    def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        if cleaned.endswith('市') and len(cleaned) > 1:
+            cleaned = cleaned[:-1]
+        # 非中文或长度异常视为无效城市，交由后续映射处理
+        if not re.fullmatch(r'[\u4e00-\u9fa5]{2,8}', cleaned):
+            return None
+        return cleaned or None
 
     def _find_last_tool_cycle(self, state: AgentState) -> tuple[Optional[AIMessage], List[ToolMessage]]:
         messages = state['messages']

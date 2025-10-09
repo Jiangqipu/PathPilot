@@ -369,26 +369,43 @@ class ToolRuntimeCoordinator:
                 primary = payload["results"][0]
                 location = primary.get("location")
                 if location:
+                    city = primary.get("city") or primary.get("district") or tool_args.get("city")
                     entry = {
                         "location": location,
                         "name": primary.get("name"),
                         "address": primary.get("formatted_address") or primary.get("address") or tool_args.get("address"),
+                        "city": self._sanitize_city(city),
                         "source": "maps_geo",
+                        "quality": "high",
+                        "confidence": 0.9,
                         "raw": primary,
                     }
             elif payload.get("location"):
                 entry = {
                     "location": payload.get("location"),
+                    "city": self._sanitize_city(tool_args.get("city")),
                     "source": "maps_geo",
+                    "quality": "high",
+                    "confidence": 0.9,
                     "raw": payload,
                 }
-        if entry:
-            if slot_key:
-                geo_cache[slot_key] = entry
-            else:
-                key = tool_args.get("address") or tool_args.get("origin") or tool_args.get("destination")
-                if key:
-                    geo_cache[key] = entry
+        if not entry or not entry.get("location"):
+            return
+        existing = None
+        if slot_key:
+            existing = geo_cache.get(slot_key)
+        else:
+            key = tool_args.get("address") or tool_args.get("origin") or tool_args.get("destination")
+            if key:
+                existing = geo_cache.get(key)
+        if existing and not self._should_replace_geo_entry(existing, entry):
+            return
+        if slot_key:
+            geo_cache[slot_key] = entry
+        else:
+            key = tool_args.get("address") or tool_args.get("origin") or tool_args.get("destination")
+            if key:
+                geo_cache[key] = entry
 
     def _context_store_text_search_result(
         self,
@@ -409,20 +426,39 @@ class ToolRuntimeCoordinator:
         location = primary.get("location")
         if not location:
             return
+        city = primary.get("city") or tool_args.get("city")
         entry = {
             "location": location,
             "name": primary.get("name"),
             "address": primary.get("address"),
+            "city": self._sanitize_city(city),
             "source": "maps_text_search",
+            "quality": "medium",
+            "confidence": 0.6,
             "raw": primary,
         }
         slot_key = (plan_metadata or {}).get("slot_key")
         if slot_key:
+            existing = geo_cache.get(slot_key)
+            if existing and not self._should_replace_geo_entry(existing, entry):
+                return
             geo_cache[slot_key] = entry
         else:
             key = primary.get("name") or tool_args.get("keywords")
             if key:
+                existing = geo_cache.get(key)
+                if existing and not self._should_replace_geo_entry(existing, entry):
+                    return
                 geo_cache[key] = entry
+
+    def _should_replace_geo_entry(self, existing: Optional[Dict[str, Any]], candidate: Dict[str, Any]) -> bool:
+        def _rank(entry: Optional[Dict[str, Any]]) -> int:
+            if not entry:
+                return -1
+            quality = entry.get("quality")
+            rank_map = {"high": 3, "medium": 2, "unknown": 1, "missing": 0}
+            return rank_map.get(str(quality), 1)
+        return _rank(candidate) >= _rank(existing)
 
     def _context_store_station_codes(
         self,

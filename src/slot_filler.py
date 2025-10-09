@@ -247,78 +247,52 @@ class SlotFiller:
         self._ensure_station_resolution('origin', slots.get('origin_city'), station_codes)
         self._ensure_station_resolution('destination', slots.get('destination_city'), station_codes)
 
-        station_name_candidates = []
-        if slots.get("origin_city"):
-            origin_name = self._normalize_station_name(slots["origin_city"])
+        station_name_candidates: List[str] = []
+        if slots.get('origin_city'):
+            origin_name = self._normalize_station_name(slots['origin_city'])
             if origin_name:
                 station_name_candidates.append(origin_name)
-        if slots.get("destination_city"):
-            destination_name = self._normalize_station_name(slots["destination_city"])
+        if slots.get('destination_city'):
+            destination_name = self._normalize_station_name(slots['destination_city'])
             if destination_name and destination_name not in station_name_candidates:
                 station_name_candidates.append(destination_name)
 
-        if category == "weather":
-            city = slots.get("city") or slots.get("location") or slots.get("destination_city")
+        if category == 'weather':
+            city = slots.get('city') or slots.get('location') or slots.get('destination_city')
             if city:
                 plan.append(self._plan_item(
-                    tool="amap__maps_weather",
-                    args={"city": city},
+                    tool='amap__maps_weather',
+                    args={'city': city},
                     priority=5.0,
                 ))
             return plan
 
-        if category in {"route", "travel_itinerary"}:
-            # Geocode origin/destination if coordinates missing
-            if slots.get("origin_address") and "origin" not in geo_cache:
-                if self._looks_like_poi_name(slots.get('origin_address')):
-                    plan.append(self._plan_item(
-                        tool="amap__maps_text_search",
-                        args=self._text_args_for_address(slots.get('origin_address'), slots.get('origin_city')),
-                        priority=6.2,
-                        metadata={"slot_key": "origin", "type": "poi_text"}
-                    ))
-                plan.append(self._plan_item(
-                    tool="amap__maps_geo",
-                    args=self._geo_args(slots.get("origin_address"), slots.get("origin_city")),
-                    priority=6.0,
-                    metadata={"slot_key": "origin", "type": "geo"}
-                ))
-            if slots.get("destination_address") and "destination" not in geo_cache:
-                if self._looks_like_poi_name(slots.get('destination_address')):
-                    plan.append(self._plan_item(
-                        tool="amap__maps_text_search",
-                        args=self._text_args_for_address(slots.get('destination_address'), slots.get('destination_city')),
-                        priority=6.2,
-                        metadata={"slot_key": "destination", "type": "poi_text"}
-                    ))
-                plan.append(self._plan_item(
-                    tool="amap__maps_geo",
-                    args=self._geo_args(slots.get("destination_address"), slots.get("destination_city")),
-                    priority=6.0,
-                    metadata={"slot_key": "destination", "type": "geo"}
-                ))
+        origin_entry = geo_cache.get('origin') if isinstance(geo_cache, dict) else None
+        destination_entry = geo_cache.get('destination') if isinstance(geo_cache, dict) else None
+        origin_ready = isinstance(origin_entry, dict) and origin_entry.get('location') and origin_entry.get('quality') in (None, 'high', 'medium')
+        destination_ready = isinstance(destination_entry, dict) and destination_entry.get('location') and destination_entry.get('quality') in (None, 'high', 'medium')
 
-            if (category == "travel_itinerary" or any(k in (analysis.original_query or "") for k in ['酒店','住宿','宾馆']) or bool(analysis.features)) and slots.get("destination_address"):
-                keywords = slots["destination_address"]
+        if category in {'route', 'travel_itinerary'}:
+            if (category == 'travel_itinerary' or any(k in (analysis.original_query or '') for k in ['酒店', '住宿', '宾馆']) or bool(analysis.features)) and slots.get('destination_address'):
+                keywords = slots['destination_address']
                 if analysis.features:
-                    keywords += " " + " ".join(analysis.features)
-                keywords += " 酒店"
-                text_args = {"keywords": keywords}
-                city_for_search = slots.get("destination_city") or self._extract_city(slots.get("destination_address", ""))
+                    keywords += ' ' + ' '.join(analysis.features)
+                keywords += ' 酒店'
+                text_args = {'keywords': keywords}
+                city_for_search = slots.get('destination_city') or self._extract_city(slots.get('destination_address', ''))
                 city_for_search = self._sanitize_city_field(city_for_search)
                 if city_for_search:
-                    text_args["city"] = city_for_search
-                    text_args["citylimit"] = True
+                    text_args['city'] = city_for_search
+                    text_args['citylimit'] = True
                 else:
-                    text_args["citylimit"] = False
+                    text_args['citylimit'] = False
                 plan.append(self._plan_item(
-                    tool="amap__maps_text_search",
+                    tool='amap__maps_text_search',
                     args=text_args,
                     priority=4.0,
-                    metadata={"type": "hotel_search"}
+                    metadata={'type': 'hotel_search'}
                 ))
 
-            # Station codes for tickets
             origin_city = self._sanitize_city_field(slots.get('origin_city'))
             if origin_city and 'origin' not in station_codes:
                 plan.append(self._plan_item(
@@ -346,62 +320,66 @@ class SlotFiller:
                         metadata={'type': 'station_code_by_name', 'source': 'fallback_candidate'}
                     ))
 
-            if "origin" in geo_cache and "destination" in geo_cache:
-                prefer_transit = any(kw in (analysis.original_query or "") for kw in ['公交','地铁','公共交通','换乘'])
-                if prefer_transit:
-                    plan.append(self._plan_item(
-                        tool="amap__maps_direction_transit_integrated",
-                        args={
-                            'origin': geo_cache['origin'].get('location'),
-                            'destination': geo_cache['destination'].get('location'),
-                            'city': self._sanitize_city_field(slots.get('origin_city') or self._extract_city(slots.get('origin_address',''))) or '',
-                            'cityd': self._sanitize_city_field(slots.get('destination_city') or self._extract_city(slots.get('destination_address',''))) or ''
-                        },
-                        priority=3.2,
-                        metadata={"type": "transit"}
-                    ))
+            if not (origin_ready and destination_ready):
+                return plan
+
+            prefer_transit = any(kw in (analysis.original_query or '') for kw in ['公交', '地铁', '公共交通', '换乘'])
+            origin_city_for_route = self._sanitize_city_field(slots.get('origin_city') or self._extract_city(slots.get('origin_address', ''))) or ''
+            destination_city_for_route = self._sanitize_city_field(slots.get('destination_city') or self._extract_city(slots.get('destination_address', ''))) or ''
+            if prefer_transit:
                 plan.append(self._plan_item(
-                    tool="amap__maps_direction_driving",
+                    tool='amap__maps_direction_transit_integrated',
                     args={
-                        "origin": geo_cache["origin"].get("location"),
-                        "destination": geo_cache["destination"].get("location"),
+                        'origin': origin_entry.get('location'),
+                        'destination': destination_entry.get('location'),
+                        'city': origin_city_for_route,
+                        'cityd': destination_city_for_route
                     },
-                    priority=3.0,
-                    metadata={"type": "route"}
+                    priority=3.2,
+                    metadata={'type': 'transit'}
                 ))
+            plan.append(self._plan_item(
+                tool='amap__maps_direction_driving',
+                args={
+                    'origin': origin_entry.get('location'),
+                    'destination': destination_entry.get('location'),
+                },
+                priority=3.0,
+                metadata={'type': 'route'}
+            ))
 
             if self._can_fetch_tickets(slots, station_codes):
                 plan.append(self._plan_item(
-                    tool="12306__get-tickets",
+                    tool='12306__get-tickets',
                     args={
-                        "date": slots.get("target_date"),
-                        "fromStation": station_codes["origin"],
-                        "toStation": station_codes["destination"],
-                        "trainFilterFlags": "GCD",
+                        'date': slots.get('target_date'),
+                        'fromStation': station_codes['origin'],
+                        'toStation': station_codes['destination'],
+                        'trainFilterFlags': 'GCD',
                     },
                     priority=2.5,
-                    metadata={"type": "tickets"}
+                    metadata={'type': 'tickets'}
                 ))
 
             return plan
 
-        if category == "hotel_search":
-            keywords = slots.get("hotel_target") or slots.get("destination_address") or analysis.original_query
+        if category == 'hotel_search':
+            keywords = slots.get('hotel_target') or slots.get('destination_address') or analysis.original_query
             if features := analysis.features:
-                keywords += " " + " ".join(features)
-            text_args = {"keywords": keywords}
-            city_for_search = slots.get("destination_city") or self._extract_city(keywords)
+                keywords += ' ' + ' '.join(features)
+            text_args = {'keywords': keywords}
+            city_for_search = slots.get('destination_city') or self._extract_city(keywords)
             city_for_search = self._sanitize_city_field(city_for_search)
             if city_for_search:
-                text_args["city"] = city_for_search
-                text_args["citylimit"] = True
+                text_args['city'] = city_for_search
+                text_args['citylimit'] = True
             else:
-                text_args["citylimit"] = False
+                text_args['citylimit'] = False
             plan.append(self._plan_item(
-                tool="amap__maps_text_search",
+                tool='amap__maps_text_search',
                 args=text_args,
                 priority=4.0,
-                metadata={"type": "hotel_search"}
+                metadata={'type': 'hotel_search'}
             ))
             return plan
 
@@ -446,7 +424,6 @@ class SlotFiller:
             return plan
 
         return plan
-
     def _sanitize_city_field(self, city: Optional[str]) -> Optional[str]:
         if not city:
             return None

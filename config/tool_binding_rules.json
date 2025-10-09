@@ -53,6 +53,36 @@
         "analysis.slots.city",
         "state.session_ctx.geo_cache.origin.city"
       ]
+    },
+    "amap__maps_geo": {
+      "city": [
+        "analysis.slots.{state.binder_slot_city_key}",
+        "analysis.slots.city",
+        "plan.args.city",
+        "state.session_ctx.geo_cache.{plan.args.address}.city",
+        "state.session_ctx.geo_cache.origin.city",
+        "state.session_ctx.geo_cache.destination.city"
+      ]
+    },
+    "amap__maps_direction_transit_integrated": {
+      "city": [
+        "analysis.slots.origin_city",
+        "state.session_ctx.geo_cache.origin.city",
+        "state.session_ctx.geo_cache.{analysis.slots.origin_address}.city"
+      ],
+      "cityd": [
+        "analysis.slots.destination_city",
+        "state.session_ctx.geo_cache.destination.city",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city"
+      ]
+    },
+    "amap__maps_direction_driving": {
+      "origin": [
+        "state.session_ctx.geo_cache.origin.location"
+      ],
+      "destination": [
+        "state.session_ctx.geo_cache.destination.location"
+      ]
     }
   }
 }

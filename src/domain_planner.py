@@ -27,6 +27,7 @@ class DomainPlanner:
         domains = (self._cfg.get('domains') or {}) if isinstance(self._cfg, dict) else {}
         if not domains:
             domains = {
+                'location': {'enabled': True, 'priority': 110},
                 'geo': {'enabled': True, 'priority': 100},
                 'routing': {'enabled': True, 'priority': 90},
                 'transit': {'enabled': True, 'priority': 90},
