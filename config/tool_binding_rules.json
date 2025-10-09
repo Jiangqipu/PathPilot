@@ -1,0 +1,58 @@
+{
+  "rules": {
+    "12306__get-station-code-of-citys": {
+      "city": [
+        "plan.args.city",
+        "analysis.slots.destination_city",
+        "analysis.slots.city",
+        "state.session_ctx.geo_cache.destination.city",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city"
+      ]
+    },
+    "12306__get-stations-code-in-city": {
+      "city": [
+        "plan.args.city",
+        "analysis.slots.destination_city",
+        "analysis.slots.city",
+        "state.session_ctx.geo_cache.destination.city",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city"
+      ]
+    },
+    "12306__get-station-code-by-names": {
+      "stationNames": [
+        "analysis.slots.destination_city",
+        "analysis.slots.destination",
+        "analysis.slots.destination_address"
+      ]
+    },
+    "12306__get-tickets": {
+      "date": [
+        "analysis.slots.date",
+        "analysis.slots.target_date"
+      ],
+      "fromStation": [
+        "state.session_ctx.station_codes.origin",
+        "state.session_ctx.station_codes.{analysis.slots.origin_city}",
+        "state.session_ctx.station_codes.{analysis.slots.city}"
+      ],
+      "toStation": [
+        "state.session_ctx.station_selector.best.code",
+        "state.session_ctx.station_codes.destination",
+        "state.session_ctx.station_codes.{analysis.slots.destination_city}"
+      ]
+    },
+    "amap__maps_around_search": {
+      "location": [
+        "state.session_ctx.geo_cache.destination.location",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.location"
+      ]
+    },
+    "amap__maps_text_search": {
+      "city": [
+        "analysis.slots.origin_city",
+        "analysis.slots.city",
+        "state.session_ctx.geo_cache.origin.city"
+      ]
+    }
+  }
+}

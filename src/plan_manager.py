@@ -38,6 +38,25 @@ class PlanManager:
         self.hint_templates = {**self._DEFAULT_HINT_TEMPLATES, **self._config.get("hint_templates", {})}
         self.telemetry_limit = int(self._config.get("telemetry_max_items", 12))
 
+        self._equivalence = {}
+        self._args_ignore = {}
+        try:
+            eq = self._config.get("equivalence", {})
+            if isinstance(eq, dict):
+                # invert map: tool -> canonical key
+                inv = {}
+                for canon, arr in eq.items():
+                    if not isinstance(arr, list):
+                        continue
+                    for t in arr:
+                        inv[str(t)] = canon
+                self._equivalence = inv
+            ai = self._config.get("args_ignore", {})
+            if isinstance(ai, dict):
+                self._args_ignore = {str(k): list(v) if isinstance(v, list) else [] for k, v in ai.items()}
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Plan lifecycle helpers
     # ------------------------------------------------------------------
@@ -79,7 +98,7 @@ class PlanManager:
             if call_id:
                 call_lookup[str(call_id)] = call
 
-        results_by_tool: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+        results_by_tool: Dict[str, List[Tuple[str, Dict[str, Any], Dict[str, Any]]]] = {}
         for message in tool_messages or []:
             call = call_lookup.get(getattr(message, 'tool_call_id', '') or '')
             if not call:
@@ -93,7 +112,8 @@ class PlanManager:
             call_args = call.get('args', {})
             if not isinstance(call_args, dict):
                 call_args = {}
-            results_by_tool.setdefault(tool_name, []).append((call_args, payload))
+            canonical = self._canonical_tool(tool_name)
+            results_by_tool.setdefault(canonical, []).append((call_args, payload))
 
         parsed_completed: List[Tuple[str, Dict[str, Any]]] = []
         for signature in completed_signatures or []:
@@ -107,9 +127,10 @@ class PlanManager:
             if not isinstance(plan_args, dict):
                 plan_args = {}
             payload = None
-            match_list = results_by_tool.get(tool_name, [])
+            canonical = self._canonical_tool(tool_name)
+            match_list = results_by_tool.get(canonical, [])
             for idx, (call_args, candidate) in enumerate(match_list):
-                if self._args_match(plan_args, call_args):
+                if self._args_relaxed_match(tool_name, plan_args, call_args):
                     payload = candidate
                     del match_list[idx]
                     break
@@ -118,7 +139,7 @@ class PlanManager:
 
             if payload is None:
                 for comp_tool, comp_args in parsed_completed:
-                    if comp_tool == tool_name and self._args_match(plan_args, comp_args):
+                    if self._canonical_tool(comp_tool)==self._canonical_tool(tool_name) and self._args_relaxed_match(comp_tool, plan_args, comp_args):
                         item['status'] = self.STATUS_SUCCEEDED
                         item.pop('last_error', None)
                         item.pop('last_error_type', None)
@@ -294,6 +315,31 @@ class PlanManager:
             except (json.JSONDecodeError, TypeError):
                 return {}
         return {}
+
+    def _canonical_tool(self, tool_name: str | None) -> str:
+        if not tool_name:
+            return ""
+        return self._equivalence.get(tool_name, tool_name)
+
+    def _strip_ignored(self, tool_name: str, args: dict) -> dict:
+        if not isinstance(args, dict):
+            return {}
+        ignore = set(self._args_ignore.get(tool_name, [])) | set(self._args_ignore.get(self._canonical_tool(tool_name), []))
+        if not ignore:
+            return args
+        out = {}
+        for k, v in args.items():
+            if k in ignore:
+                continue
+            out[k] = v
+        return out
+
+    def _args_relaxed_match(self, tool_name: str, expected: dict, actual: dict) -> bool:
+        if not expected:
+            return True
+        exp = self._strip_ignored(tool_name, expected) or {}
+        act = self._strip_ignored(tool_name, actual) or {}
+        return self._args_match(exp, act)
 
     def _summarize(self, result: Any) -> str:
         if result is None:

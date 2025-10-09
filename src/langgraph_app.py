@@ -47,6 +47,7 @@ class AgentState(TypedDict):
     pending_tool_hints: List[str]
     validation_feedback: List[Dict[str, Any]]
     last_cycle_had_tools: bool
+    session_ctx: Dict[str, Any]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -163,7 +164,8 @@ class LangGraphApp:
         analysis = state.get('analysis') or {}
         if not isinstance(analysis, dict):
             return {}
-        resolved, _ = self.context_resolver.resolve(analysis, self.session_context)
+        session_ctx = state.get("session_ctx") or self.session_context
+        resolved, _ = self.context_resolver.resolve(analysis, session_ctx)
         # resolver mutates slots in-place; ensure state carries updated analysis
         state['analysis'] = resolved
         return {'analysis': state['analysis']}
@@ -688,6 +690,9 @@ class LangGraphApp:
                         'raw': payload,
                     }
             if entry:
+                # 使用状态中的会话上下文优先
+                geo_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
+                geo_cache = geo_ctx.setdefault(geo_cache, {})
                 if slot_key:
                     geo_cache[slot_key] = entry
                 else:
@@ -734,6 +739,10 @@ class LangGraphApp:
                         code = resolved.get('code') or resolved.get('station_code')
                         if code:
                             station_map[slot_key] = code
+                # 同步回实例属性，保证旧路径仍可读到
+                if isinstance(state.get("session_ctx"), dict):
+                    self.session_context[station_codes] = dict(station_map)
+
 
 
     async def _enhance_station_code_result(self, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1196,6 +1205,18 @@ class LangGraphApp:
             else:
                 name = getattr(tc, 'name', None)
                 args = getattr(tc, 'args', None) or {}
+            
+            # Bind missing city for 12306 city lookup from planned items
+            try:
+                if name == "12306__get-station-code-of-citys" and isinstance(args, dict) and not args.get("city"):
+                    for _it in (plan_snapshot or []):
+                        if isinstance(_it, dict) and _it.get("tool") in {"12306__get-stations-code-in-city", "12306__get-station-code-of-citys"}:
+                            _a = _it.get("args") or {}
+                            if isinstance(_a, dict) and _a.get("city"):
+                                args["city"] = _a.get("city")
+                                break
+            except Exception:
+                pass
             signature = self._create_tool_signature(name, args) if name else None
             if signature and signature in seen_signatures:
                 continue

@@ -10,5 +10,29 @@
     "pending": "计划任务：调用 {tool}，参数 {args}",
     "failed": "计划任务失败：重新评估 {tool} 参数 {args}。上次错误：{error}",
     "default": "计划任务：调用 {tool}"
+  },
+  "equivalence": {
+    "station_code": [
+      "12306__get-stations-code-in-city",
+      "12306__get-station-code-of-citys",
+      "12306__get-station-code-by-names"
+    ],
+    "geo_lookup": [
+      "amap__maps_geo",
+      "amap__maps_text_search"
+    ]
+  },
+  "args_ignore": {
+    "amap__maps_geo": [
+      "city"
+    ],
+    "amap__maps_text_search": [
+      "city",
+      "citylimit"
+    ],
+    "amap__maps_search_detail": [],
+    "12306__get-stations-code-in-city": [],
+    "12306__get-station-code-of-citys": [],
+    "12306__get-station-code-by-names": []
   }
 }
