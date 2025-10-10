@@ -110,6 +110,8 @@ class LangGraphApp:
         self._last_domain_supp_sig: Optional[str] = None
         # 默认并发上限（可通过实例属性覆盖）
         self.max_parallel_tools: Optional[int] = 8
+        # 路由日志：避免重复打印相同的 Human 内容
+        self._last_router_human_sig: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -129,6 +131,7 @@ class LangGraphApp:
         self.session_context = {"geo_cache": {}, "station_codes": {}}
         self._last_plan_overview_signature = None
         self._last_plan_overview_stage = None
+        self._last_router_human_sig = None
 
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -799,10 +802,18 @@ class LangGraphApp:
             if msg not in unique_msgs_for_log:
                 unique_msgs_for_log.append(msg)
         is_first_round = len(state['messages']) <= 2
+        # 抑制重复的 Human 日志：仅首轮展示，后续若内容未变则隐藏
+        latest_human = next((m for m in reversed(state['messages']) if isinstance(m, HumanMessage)), None)
+        human_sig = (latest_human.content.strip() if isinstance(latest_human, HumanMessage) and isinstance(latest_human.content, str) else None)
+        suppress_human = (not is_first_round and human_sig and getattr(self, "_last_router_human_sig", None) == human_sig)
         for msg in unique_msgs_for_log:
             if isinstance(msg, SystemMessage) and not is_first_round:
                 continue
+            if suppress_human and isinstance(msg, HumanMessage) and msg is latest_human:
+                continue
             log_lines.append(self._summarize_message_for_log(msg))
+        if human_sig:
+            self._last_router_human_sig = human_sig
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
         pending_hints = list(state.get('pending_tool_hints', []))
@@ -2063,3 +2074,16 @@ class LangGraphApp:
                 'plan': final_state.get('plan', []),
                 'validation_feedback': final_state.get('validation_feedback', []),
             }
+        # 路由日志：避免重复打印相同的 Human 内容
+        self._last_router_human_sig: Optional[str] = None
+        self._last_router_human_sig = None
+        # 抑制重复的 Human 日志：仅首轮展示，后续若内容未变则隐藏
+        latest_human = None
+        for _m in reversed(state[messages]):
+            if isinstance(_m, HumanMessage):
+                latest_human = _m
+                break
+        human_sig = (latest_human.content.strip() if isinstance(latest_human, HumanMessage) and isinstance(latest_human.content, str) else None)
+        if human_sig:
+            self._last_router_human_sig = human_sig
+        suppress_human = (not is_first_round and human_sig and self._last_router_human_sig == human_sig)
