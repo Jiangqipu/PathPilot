@@ -1,0 +1,6 @@
+{
+  "geo": { "enabled": true, "max_batch": 2 },
+  "transit": { "enabled": true },
+  "tickets": { "enabled": true },
+  "detail": { "enabled": true, "top_n": 3 }
+}
