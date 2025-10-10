@@ -30,7 +30,16 @@
         "walking": 5,
         "bicycling": 20,
         "driving": 150
+      },
+      "mode_enabled": {
+        "walking": true,
+        "bicycling": true,
+        "driving": true
       }
+    },
+    "transit_guard": {
+      "same_city_only": false,
+      "max_distance_km": null
     }
   }
 }

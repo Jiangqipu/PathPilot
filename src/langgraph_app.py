@@ -1191,6 +1191,51 @@ class LangGraphApp:
                     log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "MISSING_COORDINATES"}}
                     from langchain_core.messages import ToolMessage as _TM
                     return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+                # 可选：同城/距离守卫（默认关闭，通过配置开启）
+                try:
+                    cfg = getattr(self, 'prefetch_cfg', {}) or {}
+                    dcfg = (cfg.get('direction') or {})
+                    tguard = (dcfg.get('transit_guard') or {})
+                    same_only = bool(tguard.get('same_city_only'))
+                    max_km = tguard.get('max_distance_km')
+                    # 同城守卫
+                    if same_only:
+                        oc = self._normalize_city_value(tool_args.get('city')) if tool_args.get('city') else None
+                        dc = self._normalize_city_value(tool_args.get('cityd')) if tool_args.get('cityd') else None
+                        if oc and dc and oc != dc:
+                            msg = f"公交路径仅支持同城规划：{oc} ≠ {dc}。请改用跨城交通或拆分行程。"
+                            result = {"success": False, "error": msg, "error_type": "TRANSIT_CROSS_CITY_BLOCKED", "from_city": oc, "to_city": dc}
+                            payload = json.dumps(result, ensure_ascii=False)
+                            log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "TRANSIT_CROSS_CITY_BLOCKED"}}
+                            from langchain_core.messages import ToolMessage as _TM
+                            return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+                    # 距离守卫
+                    if isinstance(max_km, (int, float)) and max_km is not None and float(max_km) > 0:
+                        try:
+                            def _parse_lnglat(s):
+                                a,b = s.split(',',1)
+                                return float(a.strip()), float(b.strip())
+                            o_lng, o_lat = _parse_lnglat(tool_args.get('origin'))
+                            d_lng, d_lat = _parse_lnglat(tool_args.get('destination'))
+                            from math import radians, sin, cos, asin, sqrt
+                            R = 6371.0
+                            dlat = radians(d_lat - o_lat)
+                            dlon = radians(d_lng - o_lng)
+                            a = sin(dlat/2)**2 + cos(radians(o_lat)) * cos(radians(d_lat)) * sin(dlon/2)**2
+                            c = 2 * asin(sqrt(a))
+                            dist_km = R * c
+                        except Exception:
+                            dist_km = None
+                        if isinstance(dist_km, (int, float)) and dist_km > float(max_km):
+                            msg = f"公交距离约{dist_km:.1f}km，超过阈值{float(max_km):.0f}km。请改用跨城交通或缩小范围。"
+                            result = {"success": False, "error": msg, "error_type": "TRANSIT_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
+                            payload = json.dumps(result, ensure_ascii=False)
+                            log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "TRANSIT_DISTANCE_BLOCKED"}}
+                            from langchain_core.messages import ToolMessage as _TM
+                            return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+                except Exception:
+                    pass
+
         except Exception:
             pass
 
@@ -1231,9 +1276,10 @@ class LangGraphApp:
                 guard = (dcfg.get('cross_city_guard') or {})
                 enabled = bool(guard.get('enabled', True))
                 modes = guard.get('modes') if isinstance(guard.get('modes'), list) else ['driving','walking','bicycling']
+                mode_enabled = guard.get('mode_enabled') if isinstance(guard.get('mode_enabled'), dict) else {'driving': True, 'walking': True, 'bicycling': True}
                 # 将工具名映射为模式名
                 mode = 'driving' if tool_name == 'maps_direction_driving' else ('walking' if tool_name == 'maps_direction_walking' else 'bicycling')
-                if enabled and mode in modes:
+                if enabled and mode in modes and bool(mode_enabled.get(mode, True)):
                     def _parse_lnglat(s):
                         a,b = s.split(',',1)
                         return float(a.strip()), float(b.strip())
