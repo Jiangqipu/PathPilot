@@ -451,6 +451,44 @@ class ToolRuntimeCoordinator:
                     return
                 geo_cache[key] = entry
 
+    
+
+    def _context_store_around_pois(
+        self,
+        tool_full_name: str,
+        tool_args: Dict[str, Any],
+        result: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
+        plan_metadata: Dict[str, Any],
+    ) -> None:
+        """Persist around_search POIs for downstream detail/batch usage."""
+        if not result.get("success"):
+            return
+        payload = result.get("result") or {}
+        pois = payload.get("pois")
+        if not isinstance(pois, list) or not pois:
+            return
+        compact: List[Dict[str, Any]] = []
+        for p in pois[:10]:
+            if not isinstance(p, dict):
+                continue
+            item = {
+                "id": p.get("id"),
+                "name": p.get("name"),
+                "address": p.get("address"),
+                "location": p.get("location"),
+                "city": p.get("city") or tool_args.get("city"),
+            }
+            if item["id"]:
+                compact.append(item)
+        if not compact:
+            return
+        session_context.setdefault("poi_candidates", compact)
+        session_context["poi_candidates"] = compact
+        if tool_args.get("keywords"):
+            session_context["poi_query"] = tool_args.get("keywords")
+        if tool_args.get("location"):
+            session_context["poi_anchor"] = tool_args.get("location")
     def _should_replace_geo_entry(self, existing: Optional[Dict[str, Any]], candidate: Dict[str, Any]) -> bool:
         def _rank(entry: Optional[Dict[str, Any]]) -> int:
             if not entry:

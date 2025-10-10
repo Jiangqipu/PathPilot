@@ -44,7 +44,8 @@
     "amap__maps_around_search": {
       "location": [
         "state.session_ctx.geo_cache.destination.location",
-        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.location"
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.location",
+        "state.session_ctx.geo_cache.{analysis.slots.hotel_target}.location"
       ]
     },
     "amap__maps_text_search": {
@@ -82,6 +83,12 @@
       ],
       "destination": [
         "state.session_ctx.geo_cache.destination.location"
+      ]
+    },
+    "amap__maps_search_detail": {
+      "id": [
+        "plan.metadata.id",
+        "state.session_ctx.poi_candidates.0.id"
       ]
     }
   }

@@ -63,6 +63,11 @@
       "fallbacks": [
         "station_code_city"
       ]
+    },
+    "amap__maps_around_search": {
+      "context_handlers": [
+        "store_around_pois"
+      ]
     }
   }
 }
