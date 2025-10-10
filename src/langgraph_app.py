@@ -1314,46 +1314,8 @@ class LangGraphApp:
         except Exception:
             pass
 
-        # 参数一致性校验/纠偏：避免 LLM 在 geo 查询时篡改 city
-        try:
-            if server_name == 'amap' and tool_name == 'maps_geo' and isinstance(tool_args, dict):
-                addr = tool_args.get('address')
-                city_arg = tool_args.get('city')
-                expected_city = None
-                # 1) 从计划快照中根据相同 address 找到预期 city
-                try:
-                    for _item in (plan_snapshot or []):
-                        if isinstance(_item, dict) and _item.get('tool') == f"{server_name}__{tool_name}":
-                            _args = _item.get('args') or {}
-                            if isinstance(_args, dict) and _args.get('address') == addr and _args.get('city'):
-                                expected_city = _args.get('city')
-                                break
-                except Exception:
-                    pass
-                # 2) 如未命中，用简单启发从 address 提取（截取常见尾缀前的短词）
-                if not expected_city and isinstance(addr, str):
-                    # 先尝试通过配置映射定位城市
-                    try:
-                        mapped = self.context_resolver._resolve_city_by_poi(addr)
-                    except Exception:
-                        mapped = None
-                    if mapped:
-                        expected_city = mapped
-                    else:
-                        m = re.search(r'([一-龥]{2,6})(?:市|县|区)?', addr)
-                        if m:
-                            cand = m.group(1)
-                            if cand not in ('附近','景区','酒店','大厦','集团','游客','服务','中心'):
-                                expected_city = cand
-                if expected_city:
-                    expected_city_norm = self._normalize_city_value(expected_city)
-                else:
-                    expected_city_norm = None
-                if expected_city_norm and city_arg and city_arg != expected_city_norm:
-                    tool_args['city'] = expected_city_norm
-        except Exception:
-            pass
-    
+                # 已移除城市纠偏逻辑，避免地域特化；保留原始 LLM 参数
+
 
         if self.tool_runtime.is_disabled(tool_name_full):
             result = {

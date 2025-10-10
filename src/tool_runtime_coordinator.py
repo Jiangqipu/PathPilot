@@ -716,27 +716,9 @@ class ToolRuntimeCoordinator:
                 return new_result, signature
         return result, None
 
-    def _validate_geo_result_with_common_sense(self, query: str, geo_result: Dict[str, Any]) -> Dict[str, Any]:
-        if not geo_result.get("success") or not geo_result.get("result", {}).get("results"):
-            return geo_result
-        detected_province, expected_city, is_provincial = self._extract_province_and_institution(query)
-        if not (detected_province and expected_city and is_provincial):
-            return geo_result
-        results = geo_result["result"]["results"]
-        for result in results:
-            if expected_city in result.get("city", ""):
-                return geo_result
-        return {
-            "success": False,
-            "error": f"地理常识验证失败: {detected_province}省级机构应位于{expected_city}",
-            "error_type": "GEO_COMMON_SENSE_FAILURE",
-            "original_result": geo_result,
-            "validation_info": {
-                "detected_province": detected_province,
-                "expected_city": expected_city,
-                "actual_cities": [r.get("city", "") for r in results],
-            },
-        }
+    def _validate_geo_result_with_common_sense(self, query: dict, geo_result: dict) -> dict:
+        # removed: pass-through
+        return geo_result
 
     def _extract_province_and_institution(self, query: str) -> Tuple[Optional[str], Optional[str], bool]:
         import re
