@@ -20,6 +20,7 @@
     "12306__get-station-code-of-citys": "station_code",
     "12306__get-station-code-by-names": "station_code",
     "12306__get-tickets": "tickets",
-    "amap__maps_weather": "weather"
+    "amap__maps_weather": "weather",
+    "12306__get-stations-code-in-city": "station_code"
   }
 }

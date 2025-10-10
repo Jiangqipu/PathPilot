@@ -59,6 +59,9 @@
     "12306__get-stations-code-in-city": {
       "context_handlers": [
         "store_station_codes"
+      ],
+      "fallbacks": [
+        "station_code_city"
       ]
     }
   }

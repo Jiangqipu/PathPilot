@@ -69,6 +69,7 @@ class LangGraphApp:
         "amap__maps_direction_driving": "route",
         "amap__maps_direction_walking": "route",
         "amap__maps_direction_transit_integrated": "transit",
+        "12306__get-stations-code-in-city": "station_code",
         "12306__get-station-code-of-citys": "station_code",
         "12306__get-station-code-by-names": "station_code",
         "12306__get-tickets": "tickets",
@@ -1395,7 +1396,7 @@ class LangGraphApp:
                 res = payload.get("result") if isinstance(payload, dict) else None
                 if call_name == "12306.get-current-date" and isinstance(res, str):
                     log_lines.append("  ↳ 日期: " + res)
-                elif call_name in ("12306.get-station-code-of-citys","12306.get-station-code-by-names") and isinstance(res, dict):
+                elif call_name in ("12306.get-station-code-of-citys","12306.get-station-code-by-names","12306.get-stations-code-in-city") and isinstance(res, dict):
                     pairs=[]
                     for k,v in res.items():
                         if isinstance(v, dict):
