@@ -324,6 +324,65 @@ class LangGraphApp:
         except Exception:
             pass
 
+        # Prefetch small batch of geo/text_search to warm up session context
+        try:
+            prefetch = []
+            gc = self.session_context.get(geo_cache, {}) if isinstance(self.session_context, dict) else {}
+            for item in normalized_plan:
+                try:
+                    tool = item.get(tool)
+                    if tool not in (amap__maps_geo, amap__maps_text_search):
+                        continue
+                    if item.get(status) == self.plan_manager.STATUS_SUCCEEDED:
+                        continue
+                    md = item.get(metadata) or {}
+                    slot_key = md.get(slot_key)
+                    if slot_key and isinstance(gc, dict) and gc.get(slot_key, {}).get(location):
+                        continue
+                    if tool == amap__maps_geo and isinstance(gc, dict):
+                        addr = (item.get(args) or {}).get(address)
+                        if isinstance(addr, str) and gc.get(addr, {}).get(location):
+                            continue
+                    prefetch.append(item)
+                    if len(prefetch) >= 2:
+                        break
+                except Exception:
+                    continue
+            if prefetch:
+                import asyncio
+                tasks = []
+                for it in prefetch:
+                    try:
+                        tool_full = it.get(tool)
+                        server, tool = tool_full.split(__, 1)
+                        args = dict(it.get(args) or {})
+                        tasks.append(self.mcp_manager.call_tool(server, tool, args))
+                    except Exception:
+                        continue
+                results = []
+                if tasks:
+                    try:
+                        results = await asyncio.gather(*tasks, return_exceptions=True)
+                    except Exception:
+                        results = []
+                for it, raw in zip(prefetch, results or []):
+                    try:
+                        if not isinstance(raw, dict):
+                            continue
+                        tool_full = it.get(tool)
+                        args = dict(it.get(args) or {})
+                        merged = await self.tool_runtime.post_process(tool_full, args, raw, self.session_context, it.get(metadata) or {})
+                        if merged.get(success):
+                            it[status] = self.plan_manager.STATUS_SUCCEEDED
+                            try:
+                                it[last_result_excerpt] = self._summarize(merged.get(result))
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
         plan_summary = self._summarize_plan(latest_user.content, normalized_plan)
         messages: List[BaseMessage] = []
         if plan_summary:
