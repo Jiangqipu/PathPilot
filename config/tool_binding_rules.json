@@ -75,6 +75,14 @@
         "analysis.slots.destination_city",
         "state.session_ctx.geo_cache.destination.city",
         "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city"
+      ],
+      "origin": [
+        "state.session_ctx.geo_cache.origin.location",
+        "state.session_ctx.geo_cache.{analysis.slots.origin_address}.location"
+      ],
+      "destination": [
+        "state.session_ctx.geo_cache.destination.location",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.location"
       ]
     },
     "amap__maps_direction_driving": {

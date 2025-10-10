@@ -918,6 +918,7 @@ class LangGraphApp:
                     if key:
                         geo_cache[key] = entry
 
+        
         elif tool_name == 'amap__maps_text_search':
             pois = result.get('result', {}).get('pois')
             if isinstance(pois, list) and pois:
@@ -937,6 +938,25 @@ class LangGraphApp:
                         key = primary.get('name') or args.get('keywords')
                         if key:
                             geo_cache[key] = entry
+
+        elif tool_name == 'amap__maps_search_detail' and isinstance(result.get('result'), dict):
+            payload = result.get('result') or {}
+            loc = payload.get('location')
+            if loc:
+                entry = {
+                    'location': loc,
+                    'name': payload.get('name'),
+                    'address': payload.get('address'),
+                    'city': payload.get('city'),
+                    'source': 'maps_search_detail',
+                    'raw': payload,
+                }
+                if slot_key:
+                    geo_cache[slot_key] = entry
+                else:
+                    key = payload.get('name') or args.get('id')
+                    if key:
+                        geo_cache[key] = entry
 
         if tool_name.startswith('12306__'):
             payload = result.get('result')
@@ -1142,6 +1162,37 @@ class LangGraphApp:
             return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full or "invalid")
 
         server_name, tool_name = tool_name_full.split("__", 1)
+
+        # 预校验：公交路径必须具备坐标
+        try:
+            if server_name == 'amap' and tool_name == 'maps_direction_transit_integrated':
+                def _is_latlng(v):
+                    if not isinstance(v, str) or ',' not in v:
+                        return False
+                    try:
+                        a,b = v.split(',',1)
+                        float(a.strip()); float(b.strip())
+                        return True
+                    except Exception:
+                        return False
+                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
+                    # 试图从会话上下文补齐
+                    oc = (self.session_context.get('geo_cache', {}) or {}).get('origin', {}) if isinstance(self.session_context, dict) else {}
+                    dc = (self.session_context.get('geo_cache', {}) or {}).get('destination', {}) if isinstance(self.session_context, dict) else {}
+                    o_fix = oc.get('location'); d_fix = dc.get('location')
+                    if _is_latlng(o_fix) and not _is_latlng(tool_args.get('origin')):
+                        tool_args['origin'] = o_fix
+                    if _is_latlng(d_fix) and not _is_latlng(tool_args.get('destination')):
+                        tool_args['destination'] = d_fix
+                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
+                    error_msg = '缺少出发/目的地坐标，请先通过地理查询或详情获取坐标后再规划公交路径'
+                    result = {"success": False, "error": error_msg, "error_type": "MISSING_COORDINATES"}
+                    payload = json.dumps(result, ensure_ascii=False)
+                    log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "MISSING_COORDINATES"}}
+                    from langchain_core.messages import ToolMessage as _TM
+                    return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+        except Exception:
+            pass
 
         # 参数一致性校验/纠偏：避免 LLM 在 geo 查询时篡改 city
         try:
