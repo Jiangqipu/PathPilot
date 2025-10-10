@@ -1788,6 +1788,70 @@ class LangGraphApp:
             if category:
                 fallback_updates = self._apply_strategy_bias(fallback_updates, category)
             merged_plan = self.plan_manager.merge_plan(merged_plan, fallback_updates)
+        # 自动追加 detail：当 geo 失败触发的 text_search 已完成且无坐标时，取 top-1 poi 的 id 追加 detail
+        try:
+            detail_updates: List[Dict[str, Any]] = []
+            # 建立现有 detail 查询集合，避免重复
+            existing_detail_ids = set()
+            for _it in merged_plan:
+                if isinstance(_it, dict) and _it.get('tool') == 'amap__maps_search_detail':
+                    _args = _it.get('args') or {}
+                    _id = _args.get('id')
+                    if _id:
+                        existing_detail_ids.add(str(_id))
+            for _it in merged_plan:
+                if not isinstance(_it, dict):
+                    continue
+                if _it.get('tool') != 'amap__maps_text_search':
+                    continue
+                if _it.get('status') != self.plan_manager.STATUS_SUCCEEDED:
+                    continue
+                t_args = _it.get('args') or {}
+                sig = self._create_tool_signature('amap__maps_text_search', t_args)
+                payload = None
+                try:
+                    payload = executed_by_sig.get(sig, {}).get('payload') if isinstance(executed_by_sig, dict) else None
+                except Exception:
+                    payload = None
+                if isinstance(payload, str):
+                    try:
+                        payload = json.loads(payload)
+                    except Exception:
+                        payload = {}
+                pois = None
+                try:
+                    if isinstance(payload, dict):
+                        _res = payload.get('result') or {}
+                        pois = _res.get('pois') if isinstance(_res, dict) else None
+                except Exception:
+                    pois = None
+                if not (isinstance(pois, list) and pois):
+                    continue
+                top = pois[0] if isinstance(pois[0], dict) else None
+                if not top:
+                    continue
+                # 若 text_search 已返回 location，则无需追加 detail
+                if top.get('location'):
+                    continue
+                poi_id = top.get('id')
+                if not poi_id or str(poi_id) in existing_detail_ids:
+                    continue
+                md = _it.get('metadata') or {}
+                detail_updates.append({
+                    'tool': 'amap__maps_search_detail',
+                    'args': {'id': poi_id},
+                    'priority': _it.get('priority', 3.2),
+                    'metadata': {
+                        'source': 'auto_detail_from_text',
+                        'slot_key': md.get('slot_key')
+                    }
+                })
+            if detail_updates:
+                if category:
+                    detail_updates = self._apply_strategy_bias(detail_updates, category)
+                merged_plan = self.plan_manager.merge_plan(merged_plan, detail_updates)
+        except Exception:
+            pass
         merged_plan = self._prune_plan_with_context(merged_plan)
         plan_hints = self.plan_manager.collect_hints(merged_plan)
 
