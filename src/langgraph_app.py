@@ -1194,6 +1194,73 @@ class LangGraphApp:
         except Exception:
             pass
 
+
+        # 预校验：驾车/步行/骑行必须具备坐标，并按阈值限制超长距离（跨城守卫）
+        try:
+            if server_name == 'amap' and tool_name in ('maps_direction_driving', 'maps_direction_walking', 'maps_direction_bicycling'):
+                def _is_latlng(v):
+                    if not isinstance(v, str) or ',' not in v:
+                        return False
+                    try:
+                        a,b = v.split(',',1)
+                        float(a.strip()); float(b.strip())
+                        return True
+                    except Exception:
+                        return False
+                # 坐标前置校验与会话补齐
+                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
+                    oc = (self.session_context.get('geo_cache', {}) or {}).get('origin', {}) if isinstance(self.session_context, dict) else {}
+                    dc = (self.session_context.get('geo_cache', {}) or {}).get('destination', {}) if isinstance(self.session_context, dict) else {}
+                    o_fix = oc.get('location'); d_fix = dc.get('location')
+                    if _is_latlng(o_fix) and not _is_latlng(tool_args.get('origin')):
+                        tool_args['origin'] = o_fix
+                    if _is_latlng(d_fix) and not _is_latlng(tool_args.get('destination')):
+                        tool_args['destination'] = d_fix
+                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
+                    label = {'maps_direction_driving':'驾车','maps_direction_walking':'步行','maps_direction_bicycling':'骑行'}.get(tool_name,'路线规划')
+                    error_msg = f'缺少出发/目的地坐标，请先通过地理查询或详情获取坐标后再规划{label}路线'
+                    result = {"success": False, "error": error_msg, "error_type": "MISSING_COORDINATES"}
+                    payload = json.dumps(result, ensure_ascii=False)
+                    log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "MISSING_COORDINATES"}}
+                    from langchain_core.messages import ToolMessage as _TM
+                    return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+
+                # 跨城距离阈值守卫（配置驱动）
+                cfg = getattr(self, 'prefetch_cfg', {}) or {}
+                dcfg = (cfg.get('direction') or {})
+                guard = (dcfg.get('cross_city_guard') or {})
+                enabled = bool(guard.get('enabled', True))
+                modes = guard.get('modes') if isinstance(guard.get('modes'), list) else ['driving','walking','bicycling']
+                # 将工具名映射为模式名
+                mode = 'driving' if tool_name == 'maps_direction_driving' else ('walking' if tool_name == 'maps_direction_walking' else 'bicycling')
+                if enabled and mode in modes:
+                    def _parse_lnglat(s):
+                        a,b = s.split(',',1)
+                        return float(a.strip()), float(b.strip())
+                    try:
+                        o_lng, o_lat = _parse_lnglat(tool_args.get('origin'))
+                        d_lng, d_lat = _parse_lnglat(tool_args.get('destination'))
+                        from math import radians, sin, cos, asin, sqrt
+                        R = 6371.0
+                        dlat = radians(d_lat - o_lat)
+                        dlon = radians(d_lng - o_lng)
+                        a = sin(dlat/2)**2 + cos(radians(o_lat)) * cos(radians(d_lat)) * sin(dlon/2)**2
+                        c = 2 * asin(sqrt(a))
+                        dist_km = R * c
+                    except Exception:
+                        dist_km = None
+                    max_km = float(guard.get('max_distance_km') or 80)
+                    if isinstance(dist_km, (int, float)) and dist_km > max_km:
+                        label = {'driving':'驾车','walking':'步行','bicycling':'骑行'}.get(mode, '路线')
+                        msg = f'{label}距离约{dist_km:.1f}km，超过阈值{max_km:.0f}km。请改用跨城交通或确认是否需要长距离{label}规划。'
+                        result = {"success": False, "error": msg, "error_type": "CROSS_CITY_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
+                        payload = json.dumps(result, ensure_ascii=False)
+                        log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "CROSS_CITY_DISTANCE_BLOCKED"}}
+                        from langchain_core.messages import ToolMessage as _TM
+                        return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
+        except Exception:
+            pass
+
         # 参数一致性校验/纠偏：避免 LLM 在 geo 查询时篡改 city
         try:
             if server_name == 'amap' and tool_name == 'maps_geo' and isinstance(tool_args, dict):

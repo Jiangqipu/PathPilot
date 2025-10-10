@@ -1,6 +1,30 @@
 {
-  "geo": { "enabled": true, "max_batch": 2 },
-  "transit": { "enabled": true },
-  "tickets": { "enabled": true },
-  "detail": { "enabled": true, "top_n": 3 }
+  "geo": {
+    "enabled": true,
+    "max_batch": 2
+  },
+  "transit": {
+    "enabled": true
+  },
+  "tickets": {
+    "enabled": true
+  },
+  "detail": {
+    "enabled": true,
+    "top_n": 3
+  },
+  "direction": {
+    "precheck": {
+      "require_coordinates": true
+    },
+    "cross_city_guard": {
+      "enabled": true,
+      "max_distance_km": 80,
+      "modes": [
+        "driving",
+        "walking",
+        "bicycling"
+      ]
+    }
+  }
 }
