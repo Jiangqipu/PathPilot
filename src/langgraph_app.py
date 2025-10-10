@@ -462,6 +462,99 @@ class LangGraphApp:
                     "last_result_excerpt": self._summarize(merged.get("result")),
                     "metadata": {"type":"transit","source":"orchestrator"}
                 })
+        # Tickets prefetch: require station codes and date
+        try:
+            station_map = session_ctx.get("station_codes", {}) if isinstance(session_ctx, dict) else {}
+            slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
+            date = slots.get("target_date") or slots.get("date")
+            from_code = None
+            to_code = None
+            if isinstance(station_map, dict):
+                from_code = station_map.get("origin") or station_map.get((slots.get("origin_city") or "").rstrip("市"))
+                to_code = station_map.get("destination") or station_map.get((slots.get("destination_city") or "").rstrip("市"))
+            if date and from_code and to_code:
+                t_args = {"date": date, "fromStation": from_code, "toStation": to_code}
+                await self._log_update("log", f"  -> 预取车票: {from_code} -> {to_code} 于 {date}", queue)
+                t_raw = await self.mcp_manager.call_tool("12306", "get-tickets", t_args)
+                t_merged = await self.tool_runtime.post_process("12306__get-tickets", t_args, t_raw, session_ctx, {"type":"tickets","source":"orchestrator"})
+                if isinstance(t_merged, dict) and t_merged.get("success"):
+                    matched = False
+                    for it in updated_plan:
+                        if it.get("tool") == "12306__get-tickets":
+                            it["status"] = self.plan_manager.STATUS_SUCCEEDED
+                            try:
+                                it["last_result_excerpt"] = self._summarize(t_merged.get("result"))
+                            except Exception:
+                                pass
+                            matched = True
+                            break
+                    if not matched:
+                        updated_plan.append({"tool":"12306__get-tickets","args":t_args,"priority":2.8,"status":self.plan_manager.STATUS_SUCCEEDED,"last_result_excerpt": self._summarize(t_merged.get("result")),"metadata":{"type":"tickets","source":"orchestrator"}})
+        except Exception:
+            pass
+        
+        # Tickets prefetch: require station codes and date
+        try:
+            station_map = session_ctx.get("station_codes", {}) if isinstance(session_ctx, dict) else {}
+            slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
+            date = slots.get("target_date") or slots.get("date")
+            from_code = None
+            to_code = None
+            if isinstance(station_map, dict):
+                from_code = station_map.get("origin") or station_map.get((slots.get("origin_city") or "").rstrip("市"))
+                to_code = station_map.get("destination") or station_map.get((slots.get("destination_city") or "").rstrip("市"))
+            if date and from_code and to_code:
+                t_args = {"date": date, "fromStation": from_code, "toStation": to_code}
+                await self._log_update("log", f"  -> 预取车票: {from_code} -> {to_code} 于 {date}", queue)
+                t_raw = await self.mcp_manager.call_tool("12306", "get-tickets", t_args)
+                t_merged = await self.tool_runtime.post_process("12306__get-tickets", t_args, t_raw, session_ctx, {"type":"tickets","source":"orchestrator"})
+                if isinstance(t_merged, dict) and t_merged.get("success"):
+                    matched = False
+                    for it in updated_plan:
+                        if it.get("tool") == "12306__get-tickets":
+                            it["status"] = self.plan_manager.STATUS_SUCCEEDED
+                            try:
+                                it["last_result_excerpt"] = self._summarize(t_merged.get("result"))
+                            except Exception:
+                                pass
+                            matched = True
+                            break
+                    if not matched:
+                        updated_plan.append({"tool":"12306__get-tickets","args":t_args,"priority":2.8,"status":self.plan_manager.STATUS_SUCCEEDED,"last_result_excerpt": self._summarize(t_merged.get("result")),"metadata":{"type":"tickets","source":"orchestrator"}})
+        except Exception:
+            pass
+
+                # Tickets prefetch: require station codes and date
+        try:
+            station_map = session_ctx.get("station_codes", {}) if isinstance(session_ctx, dict) else {}
+            slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
+            date = slots.get("target_date") or slots.get("date")
+            from_code = None
+            to_code = None
+            if isinstance(station_map, dict):
+                from_code = station_map.get("origin") or station_map.get((slots.get("origin_city") or "").rstrip("市"))
+                to_code = station_map.get("destination") or station_map.get((slots.get("destination_city") or "").rstrip("市"))
+            if date and from_code and to_code:
+                t_args = {"date": date, "fromStation": from_code, "toStation": to_code}
+                await self._log_update("log", f"  -> 预取车票: {from_code} -> {to_code} 于 {date}", queue)
+                t_raw = await self.mcp_manager.call_tool("12306", "get-tickets", t_args)
+                t_merged = await self.tool_runtime.post_process("12306__get-tickets", t_args, t_raw, session_ctx, {"type":"tickets","source":"orchestrator"})
+                if isinstance(t_merged, dict) and t_merged.get("success"):
+                    matched = False
+                    for it in updated_plan:
+                        if it.get("tool") == "12306__get-tickets":
+                            it["status"] = self.plan_manager.STATUS_SUCCEEDED
+                            try:
+                                it["last_result_excerpt"] = self._summarize(t_merged.get("result"))
+                            except Exception:
+                                pass
+                            matched = True
+                            break
+                    if not matched:
+                        updated_plan.append({"tool":"12306__get-tickets","args":t_args,"priority":2.8,"status":self.plan_manager.STATUS_SUCCEEDED,"last_result_excerpt": self._summarize(t_merged.get("result")),"metadata":{"type":"tickets","source":"orchestrator"}})
+        except Exception:
+            pass
+
         return {"plan": updated_plan, "session_ctx": session_ctx}
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
