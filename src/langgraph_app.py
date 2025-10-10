@@ -146,6 +146,7 @@ class LangGraphApp:
         workflow = StateGraph(AgentState)
         workflow.add_node("intent_analysis", self.intent_analysis_node)
         workflow.add_node("context_resolver", self.context_resolver_node)
+        workflow.add_node("subgraph_orchestrator", self.subgraph_orchestrator_node)
         workflow.add_node("model_selection", self.model_selection_node)
         workflow.add_node("router", self.router_node)
         workflow.add_node("executor", self.executor_node)
@@ -153,7 +154,8 @@ class LangGraphApp:
         workflow.add_node("stagnation_check", self.stagnation_check_node)
         workflow.set_entry_point("intent_analysis")
         workflow.add_edge("intent_analysis", "context_resolver")
-        workflow.add_edge("context_resolver", "model_selection")
+        workflow.add_edge("context_resolver", "subgraph_orchestrator")
+        workflow.add_edge("subgraph_orchestrator", "model_selection")
         workflow.add_edge("model_selection", "router")
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
         workflow.add_edge("executor", "validator")
@@ -406,8 +408,64 @@ class LangGraphApp:
             'pending_tool_hints': initial_hints,
         }
 
+
+    
+    async def subgraph_orchestrator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        queue = config.get("configurable", {}).get("update_queue") if config else None
+        analysis = state.get("analysis") or {}
+        if not isinstance(analysis, dict):
+            return {}
+        features = analysis.get("features") or []
+        category = analysis.get("category")
+        should_transit = False
+        try:
+            if any(k in features for k in ("公交","地铁","公共交通")) or category in {"route","travel_itinerary","transit"}:
+                should_transit = True
+        except Exception:
+            should_transit = False
+        session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
+        gc = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
+        origin_loc = (gc.get("origin") or {}).get("location") if isinstance(gc, dict) else None
+        dest_loc = (gc.get("destination") or {}).get("location") if isinstance(gc, dict) else None
+        if not (should_transit and origin_loc and dest_loc):
+            return {}
+        slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
+        city = slots.get("origin_city") or slots.get("city")
+        cityd = slots.get("destination_city")
+        args = {"origin": origin_loc, "destination": dest_loc}
+        if city: args["city"] = self._normalize_city_value(city)
+        if cityd: args["cityd"] = self._normalize_city_value(cityd)
+        try:
+            await self._log_update("log", "\n--- 🚦 [子图编排] 触发公交路径预取 ---", queue)
+            raw = await self.mcp_manager.call_tool("amap", "maps_direction_transit_integrated", args)
+            merged = await self.tool_runtime.post_process("amap__maps_direction_transit_integrated", args, raw, session_ctx, {"type":"transit","source":"orchestrator"})
+        except Exception:
+            return {}
+        updated_plan = list(state.get("plan", []))
+        if merged.get("success"):
+            matched = False
+            for it in updated_plan:
+                if it.get("tool") == "amap__maps_direction_transit_integrated":
+                    it["status"] = self.plan_manager.STATUS_SUCCEEDED
+                    try:
+                        it["last_result_excerpt"] = self._summarize(merged.get("result"))
+                    except Exception:
+                        pass
+                    matched = True
+                    break
+            if not matched:
+                updated_plan.append({
+                    "tool": "amap__maps_direction_transit_integrated",
+                    "args": args,
+                    "priority": 3.2,
+                    "status": self.plan_manager.STATUS_SUCCEEDED,
+                    "last_result_excerpt": self._summarize(merged.get("result")),
+                    "metadata": {"type":"transit","source":"orchestrator"}
+                })
+        return {"plan": updated_plan, "session_ctx": session_ctx}
+
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-        analysis = state.get('analysis') or {}
+        analysis = state.get("analysis") or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
         if category:
             self.model_policy.apply(category, self.llm_manager)
