@@ -24,7 +24,13 @@
         "driving",
         "walking",
         "bicycling"
-      ]
+      ],
+      "default_max_km": 80,
+      "per_mode": {
+        "walking": 5,
+        "bicycling": 20,
+        "driving": 150
+      }
     }
   }
 }

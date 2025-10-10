@@ -1249,7 +1249,14 @@ class LangGraphApp:
                         dist_km = R * c
                     except Exception:
                         dist_km = None
-                    max_km = float(guard.get('max_distance_km') or 80)
+                    # 阈值选择优先级：per_mode[mode] > default_max_km > max_distance_km(兼容旧配置) > 80
+                    per_mode = guard.get('per_mode') if isinstance(guard.get('per_mode'), dict) else {}
+                    default_max = guard.get('default_max_km')
+                    sel = per_mode.get(mode) if mode in per_mode else (default_max if default_max is not None else guard.get('max_distance_km'))
+                    try:
+                        max_km = float(sel if sel is not None else 80)
+                    except Exception:
+                        max_km = 80.0
                     if isinstance(dist_km, (int, float)) and dist_km > max_km:
                         label = {'driving':'驾车','walking':'步行','bicycling':'骑行'}.get(mode, '路线')
                         msg = f'{label}距离约{dist_km:.1f}km，超过阈值{max_km:.0f}km。请改用跨城交通或确认是否需要长距离{label}规划。'
