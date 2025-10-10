@@ -1659,7 +1659,9 @@ class LangGraphApp:
                     nm=str(res.get("name") or "")
                     rating=str(res.get("rating") or "")
                     loc=str(res.get("location") or "")
-                    log_lines.append("  ↳ 酒店: " + nm + " | 评分:" + (rating or "-") + " | 位置:" + loc)
+                    t = str(res.get("type") or "")
+                    label = "酒店" if ("酒店" in t or "宾馆" in t or "民宿" in t) else "地点"
+                    log_lines.append("  ↳ " + label + ": " + nm + " | 评分:" + (rating or "-") + " | 位置:" + loc)
                 elif call_name == "amap.maps_around_search" and isinstance(res, dict):
                     pois=res.get("pois")
                     if isinstance(pois,list) and pois:
