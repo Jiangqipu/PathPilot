@@ -22,10 +22,23 @@ class BatchProcessingPattern:
         self.priority_keywords = priority_keywords or []
 
 class BatchProcessingEnhancer:
-    """批量处理增强器 - 为各种MCP服务提供智能批量处理能力"""
+    """批量处理增强器 - 为各种MCP服务提供智能批量处理能力
+    - 接入 config/prefetch.json 的 detail 配置（enabled/top_n）
+    - 通过 top_n 限制批量详情数量（不超过各模式 max_batch_size）
+    """
     
     def __init__(self):
         self.patterns = self._initialize_patterns()
+        # 加载可选的预取配置（失败时回退为空配置）
+        self._prefetch_cfg: Dict[str, Any] = {}
+        try:
+            import os, json
+            cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'prefetch.json'))
+            if os.path.exists(cfg_path):
+                with open(cfg_path, 'r', encoding='utf-8') as f:
+                    self._prefetch_cfg = json.load(f) or {}
+        except Exception:
+            self._prefetch_cfg = {}
         
     def _initialize_patterns(self) -> List[BatchProcessingPattern]:
         """初始化批量处理模式 - 可扩展到更多MCP服务"""
@@ -76,7 +89,16 @@ class BatchProcessingEnhancer:
             if not isinstance(batch_data, list) or len(batch_data) < 2:
                 return False, None, []
                 
-            batch_data = batch_data[:matching_pattern.max_batch_size]
+            # detail 预取开关与上限
+            detail_cfg = (self._prefetch_cfg.get('detail') or {})
+            if not detail_cfg.get('enabled', True):
+                return False, None, []
+            try:
+                top_n = int((detail_cfg.get('top_n', 3) or 3))
+            except Exception:
+                top_n = 3
+            limit = max(1, min(matching_pattern.max_batch_size, top_n))
+            batch_data = batch_data[:limit]
             return True, matching_pattern, batch_data
             
         except (json.JSONDecodeError, AttributeError, KeyError):
