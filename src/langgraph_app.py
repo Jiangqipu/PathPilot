@@ -726,13 +726,10 @@ class LangGraphApp:
                         'raw': payload,
                     }
             if entry:
-                # 使用状态中的会话上下文优先
-                geo_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
-                geo_cache = geo_ctx.setdefault(geo_cache, {})
                 if slot_key:
                     geo_cache[slot_key] = entry
                 else:
-                    key = args.get('address') or args.get('origin') or args.get('destination')
+                    key = args.get("address") or args.get("origin") or args.get("destination")
                     if key:
                         geo_cache[key] = entry
 
