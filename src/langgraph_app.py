@@ -806,12 +806,18 @@ class LangGraphApp:
         
         return detected_province, expected_city, is_provincial_institution
     
-    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None):
+    async def _record_session_context(self, tool_name: str, result: Dict[str, Any], args: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None, session_ctx: Optional[Dict[str, Any]] = None):
         if not result.get('success'):
             return
 
-        slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
-        geo_cache = self.session_context.setdefault('geo_cache', {})
+        meta_dict = metadata if isinstance(metadata, dict) else {}
+        slot_key = meta_dict.get('slot_key') if isinstance(meta_dict, dict) else None
+
+        target_ctx = session_ctx if isinstance(session_ctx, dict) else self.session_context
+        if not isinstance(target_ctx, dict):
+            target_ctx = self.session_context
+
+        geo_cache = target_ctx.setdefault('geo_cache', {})
 
         if tool_name == 'amap__maps_geo' and isinstance(result.get('result'), dict):
             payload = result.get('result', {})
@@ -825,6 +831,8 @@ class LangGraphApp:
                         'location': location,
                         'name': primary.get('name'),
                         'address': primary.get('formatted_address') or primary.get('address') or args.get('address'),
+                        'city': primary.get('city') or primary.get('citycode'),
+                        'adcode': primary.get('adcode'),
                         'source': 'maps_geo',
                         'raw': payload,
                     }
@@ -833,6 +841,8 @@ class LangGraphApp:
                 if location:
                     entry = {
                         'location': location,
+                        'city': payload.get('city'),
+                        'adcode': payload.get('adcode'),
                         'source': 'maps_geo',
                         'raw': payload,
                     }
@@ -844,7 +854,6 @@ class LangGraphApp:
                     if key:
                         geo_cache[key] = entry
 
-        
         elif tool_name == 'amap__maps_text_search':
             pois = result.get('result', {}).get('pois')
             if isinstance(pois, list) and pois:
@@ -855,6 +864,8 @@ class LangGraphApp:
                         'location': location,
                         'name': primary.get('name'),
                         'address': primary.get('address'),
+                        'city': primary.get('city') or primary.get('cityname') or primary.get('adname') or primary.get('pname'),
+                        'adcode': primary.get('adcode'),
                         'source': 'maps_text_search',
                         'raw': primary,
                     }
@@ -887,26 +898,52 @@ class LangGraphApp:
         if tool_name.startswith('12306__'):
             payload = result.get('result')
             if isinstance(payload, dict):
-                station_map = self.session_context.setdefault('station_codes', {})
-                slot_key = metadata.get('slot_key') if isinstance(metadata, dict) else None
+                station_map = target_ctx.setdefault('station_codes', {})
                 for item_key, item in payload.items():
-                    if isinstance(item, dict):
-                        name = item.get('name') or item.get('station') or item.get('station_name') or item_key
-                        code = item.get('code') or item.get('station_code')
-                        if name and code:
-                            station_map[name] = code
-                            if slot_key and slot_key not in station_map:
-                                station_map[slot_key] = code
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get('name') or item.get('station') or item.get('station_name') or item_key
+                    code = item.get('code') or item.get('station_code')
+                    if not (name and code):
+                        continue
+                    station_map[name] = code
+                    try:
+                        norm_name = self._normalize_city_value(name)
+                    except Exception:
+                        norm_name = None
+                    if norm_name and norm_name not in station_map:
+                        station_map[norm_name] = code
+                    if slot_key:
+                        station_map[slot_key] = code
+                        try:
+                            norm_slot = self._normalize_city_value(slot_key)
+                        except Exception:
+                            norm_slot = None
+                        if norm_slot and norm_slot not in station_map:
+                            station_map[norm_slot] = code
+                    city_arg = args.get('city') or args.get('citys') or args.get('stationNames')
+                    if isinstance(city_arg, str):
+                        for seg in city_arg.split('|'):
+                            seg = seg.strip()
+                            if not seg:
+                                continue
+                            station_map.setdefault(seg, code)
+                            try:
+                                norm_seg = self._normalize_city_value(seg)
+                            except Exception:
+                                norm_seg = None
+                            if norm_seg and norm_seg not in station_map:
+                                station_map[norm_seg] = code
                 if slot_key and slot_key not in station_map:
                     resolved = payload.get(slot_key)
                     if isinstance(resolved, dict):
                         code = resolved.get('code') or resolved.get('station_code')
                         if code:
                             station_map[slot_key] = code
-                # 同步回实例属性，保证旧路径仍可读到
-                if isinstance(state.get("session_ctx"), dict):
-                    self.session_context[station_codes] = dict(station_map)
 
+        if target_ctx is not self.session_context:
+            self.session_context.setdefault('geo_cache', {}).update(target_ctx.get('geo_cache', {}))
+            self.session_context.setdefault('station_codes', {}).update(target_ctx.get('station_codes', {}))
 
 
     async def _enhance_station_code_result(self, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1326,7 +1363,7 @@ class LangGraphApp:
 
         result_content = json.dumps(result, ensure_ascii=False)
         try:
-            await self._record_session_context(tool_name_full, result, tool_args, plan_metadata)
+            await self._record_session_context(tool_name_full, result, tool_args, plan_metadata, state_session_ctx)
         except Exception:
             pass
         log_entry["result"] = result_content

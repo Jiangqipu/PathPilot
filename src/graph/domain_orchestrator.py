@@ -183,22 +183,77 @@ class ParallelDomainOrchestrator:
         analysis: Dict[str, Any],
         session_ctx: Dict[str, Any],
     ) -> Optional[asyncio.Future]:
-        station_map = (session_ctx or {}).get("station_codes", {}) if isinstance(session_ctx, dict) else {}
-        slots = (analysis or {}).get("slots", {}) if isinstance(analysis, dict) else {}
-        date = slots.get("target_date") or slots.get("date")
-        from_code = None
-        to_code = None
-        if isinstance(station_map, dict):
-            from_code = station_map.get("origin") or station_map.get((slots.get("origin_city") or "").rstrip("市"))
-            to_code = station_map.get("destination") or station_map.get((slots.get("destination_city") or "").rstrip("市"))
+        station_map_raw = (session_ctx or {}).get('station_codes', {}) if isinstance(session_ctx, dict) else {}
+        slots = (analysis or {}).get('slots', {}) if isinstance(analysis, dict) else {}
+        date = slots.get('target_date') or slots.get('date')
+        geo_cache = (session_ctx or {}).get('geo_cache', {}) if isinstance(session_ctx, dict) else {}
+
+        if not isinstance(station_map_raw, dict):
+            station_map_raw = {}
+        normalized_lookup: Dict[str, str] = {}
+        for key, value in station_map_raw.items():
+            if not isinstance(key, str) or not value:
+                continue
+            normalized_lookup.setdefault(key, value)
+            norm_key = self._normalize_city(key)
+            if norm_key and norm_key not in normalized_lookup:
+                normalized_lookup[norm_key] = value
+
+        dest_candidates: List[str] = [
+            'destination',
+            slots.get('destination'),
+            slots.get('destination_city'),
+            slots.get('destination_address'),
+            slots.get('hotel_target'),
+        ]
+        dest_geo = geo_cache.get('destination') if isinstance(geo_cache, dict) else {}
+        if isinstance(dest_geo, dict):
+            dest_candidates.extend([dest_geo.get('city'), dest_geo.get('district'), dest_geo.get('name')])
+
+        origin_candidates: List[str] = [
+            'origin',
+            slots.get('origin'),
+            slots.get('origin_city'),
+            slots.get('origin_address'),
+        ]
+        origin_geo = geo_cache.get('origin') if isinstance(geo_cache, dict) else {}
+        if isinstance(origin_geo, dict):
+            origin_candidates.extend([origin_geo.get('city'), origin_geo.get('district'), origin_geo.get('name')])
+
+        to_code = self._resolve_station_code(normalized_lookup, dest_candidates)
+        from_code = self._resolve_station_code(normalized_lookup, origin_candidates)
+
+        dest_key_set = {self._norm_city(cand) for cand in dest_candidates if isinstance(cand, str)}
+        if not from_code:
+            for key, code in normalized_lookup.items():
+                norm_key = self._norm_city(key) if isinstance(key, str) else key
+                if code == to_code:
+                    continue
+                if norm_key in dest_key_set:
+                    continue
+                from_code = code
+                break
+
+        logs: List[str] = ["--- 🚄 [子图] 车票信息 ---"]
         if not (date and from_code and to_code):
-            return None
+            logs.append(f"  -> 条件不足: date={date} from={from_code} to={to_code}")
+            async def skipped() -> DomainTaskResult:
+                return DomainTaskResult(
+                    name="tickets",
+                    status=self.STATUS_SKIPPED,
+                    tool=None,
+                    args={},
+                    payload={},
+                    metadata={"type": "tickets", "source": "subgraph"},
+                    logs=logs,
+                )
+            return skipped()
 
         args = {"date": date, "fromStation": from_code, "toStation": to_code}
 
         async def task() -> DomainTaskResult:
             tool_name = "12306__get-tickets"
-            logs: List[str] = ["--- 🚄 [子图] 车票信息 ---", f"  -> 查询: {from_code} -> {to_code} 于 {date}"]
+            logs.append(f"  -> 查询: {from_code} -> {to_code} 于 {date}")
             try:
                 raw = await self._mcp_manager.call_tool("12306", "get-tickets", args)
                 merged = await self._tool_runtime.post_process(
@@ -234,10 +289,42 @@ class ParallelDomainOrchestrator:
 
         return task()
 
+
     # ------------------------------------------------------------------
     # Helpers
+    def _norm_city(self, val: Optional[str]) -> Optional[str]:
+        if not val:
+            return None
+        txt = str(val).strip()
+        if txt.endswith('市') and len(txt) > 1:
+            return txt[:-1]
+        return txt or None
+
+    def _resolve_station_code(self, lookup: Dict[str, str], candidates: List[Any]) -> Optional[str]:
+        for cand in candidates or []:
+            if not cand:
+                continue
+            key = str(cand)
+            code = lookup.get(key)
+            if code:
+                return code
+            norm_key = self._norm_city(key)
+            if norm_key and norm_key in lookup:
+                return lookup[norm_key]
+            for target, value in lookup.items():
+                if not isinstance(target, str):
+                    continue
+                if target and target in key:
+                    return value
+                norm_target = self._norm_city(target)
+                if norm_target and norm_target in key:
+                    return value
+        return None
+
     # ------------------------------------------------------------------
     def _integrate_tool_result(self, plan: List[Dict[str, Any]], result: DomainTaskResult) -> None:
+        if result.status == self.STATUS_SKIPPED:
+            return
         tool_name = result.tool
         if not tool_name:
             return
