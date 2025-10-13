@@ -103,6 +103,42 @@ class ParallelDomainOrchestrator:
     # ------------------------------------------------------------------
     # Configuration helpers
     # ------------------------------------------------------------------
+    def _get_task_spec(self, name: str) -> Optional[TaskDefinition]:
+        for spec in self._task_definitions:
+            if spec.name == name:
+                return spec
+        return None
+
+    def _build_task_with_runtime(
+        self,
+        spec: Optional[TaskDefinition],
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        runtime_cfg: Optional[Dict[str, Any]] = None,
+    ):
+        if spec is None or not spec.enabled:
+            return None
+        runtime_config = runtime_cfg if isinstance(runtime_cfg, dict) else {}
+        context = TaskBuildContext(
+            name=spec.name,
+            analysis=analysis,
+            session_ctx=session_ctx,
+            static_config=spec.config,
+            runtime_config=runtime_config,
+            mcp_manager=self._mcp_manager,
+            tool_runtime=self._tool_runtime,
+            plan_manager=self._plan_manager,
+        )
+        return spec.builder(context)
+
+    def _build_transit_task(self, analysis: Dict[str, Any], session_ctx: Dict[str, Any]):
+        spec = self._get_task_spec("transit")
+        return self._build_task_with_runtime(spec, analysis, session_ctx)
+
+    def _build_tickets_task(self, analysis: Dict[str, Any], session_ctx: Dict[str, Any]):
+        spec = self._get_task_spec("tickets")
+        return self._build_task_with_runtime(spec, analysis, session_ctx)
+
     def _load_task_definitions(self) -> List[TaskDefinition]:
         payload = self._safe_load_config()
         entries = payload.get("parallel_tasks") if isinstance(payload, dict) else None
