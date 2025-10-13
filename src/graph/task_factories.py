@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Set
+
+from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskCoroutine
+
+
+# ---------------------------------------------------------------------------
+# Common helpers
+# ---------------------------------------------------------------------------
+
+def _split_tool_name(tool_full_name: str) -> tuple[str, str]:
+    if "__" in tool_full_name:
+        server, tool = tool_full_name.split("__", 1)
+        return server, tool
+    return tool_full_name, tool_full_name
+
+
+def _normalize_city(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    txt = str(value).strip()
+    if txt.endswith("市") and len(txt) > 1:
+        return txt[:-1]
+    return txt or None
+
+
+def _norm_city(value: Optional[str]) -> Optional[str]:
+    return _normalize_city(value)
+
+
+# ---------------------------------------------------------------------------
+# Transit task
+# ---------------------------------------------------------------------------
+
+def build_transit_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
+    analysis = ctx.analysis or {}
+    session_ctx = ctx.session_ctx or {}
+    static_cfg = ctx.static_config or {}
+    runtime_cfg = ctx.runtime_config or {}
+
+    features = analysis.get("features") or []
+    category = analysis.get("category")
+    query = analysis.get("original_query", "")
+
+    feature_keywords: Sequence[str] = static_cfg.get("feature_keywords") or ["公交", "地铁", "公共交通"]
+    category_hints: Sequence[str] = static_cfg.get("category_hints") or ["route", "travel_itinerary", "transit"]
+
+    signal = False
+    try:
+        signal = any(isinstance(f, str) and any(k in f for k in feature_keywords) for f in features)
+    except Exception:
+        signal = False
+    if not signal and isinstance(query, str):
+        signal = any(k in query for k in feature_keywords)
+    if not signal and isinstance(category, str):
+        signal = category in category_hints
+
+    geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
+    origin_loc = (geo_cache.get("origin") or {}).get("location") if isinstance(geo_cache, dict) else None
+    dest_loc = (geo_cache.get("destination") or {}).get("location") if isinstance(geo_cache, dict) else None
+
+    if not (signal and origin_loc and dest_loc):
+        return None
+
+    slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
+    args: Dict[str, Any] = {
+        "origin": origin_loc,
+        "destination": dest_loc,
+    }
+    origin_city = slots.get("origin_city") or slots.get("city")
+    dest_city = slots.get("destination_city")
+    if origin_city:
+        args["city"] = _normalize_city(origin_city)
+    if dest_city:
+        args["cityd"] = _normalize_city(dest_city)
+
+    tool_name = static_cfg.get("tool") or "amap__maps_direction_transit_integrated"
+    server, tool = _split_tool_name(tool_name)
+    metadata_type = runtime_cfg.get("type") or static_cfg.get("result_type") or "transit"
+    metadata_source = runtime_cfg.get("source") or static_cfg.get("source") or "subgraph"
+
+    async def runner() -> DomainTaskResult:
+        logs: List[str] = ["--- 🚦 [子图] 公交路径 ---"]
+        try:
+            raw = await ctx.mcp_manager.call_tool(server, tool, args)
+            merged = await ctx.tool_runtime.post_process(
+                tool_name,
+                args,
+                raw,
+                session_ctx,
+                {"type": metadata_type, "source": metadata_source},
+            )
+        except Exception as exc:
+            logs.append(f"  -> 调用失败: {exc!r}")
+            return DomainTaskResult(
+                name=ctx.name,
+                status="failed",
+                tool=tool_name,
+                args=args,
+                payload={"success": False, "error": str(exc)},
+                metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+                logs=logs,
+            )
+
+        success = bool(isinstance(merged, dict) and merged.get("success"))
+        logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+        payload = merged if isinstance(merged, dict) else {}
+        return DomainTaskResult(
+            name=ctx.name,
+            status="succeeded" if success else "failed",
+            tool=tool_name,
+            args=args,
+            payload=payload,
+            metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+            logs=logs,
+        )
+
+    return runner()
+
+
+# ---------------------------------------------------------------------------
+# Ticket task
+# ---------------------------------------------------------------------------
+
+def build_tickets_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
+    analysis = ctx.analysis or {}
+    session_ctx = ctx.session_ctx or {}
+    static_cfg = ctx.static_config or {}
+    runtime_cfg = ctx.runtime_config or {}
+
+    slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
+    date = slots.get("target_date") or slots.get("date")
+    if not date:
+        return None
+
+    station_map_raw = session_ctx.get("station_codes", {}) if isinstance(session_ctx, dict) else {}
+    tickets_state = session_ctx.get("tickets_state", {}) if isinstance(session_ctx, dict) else {}
+    if not isinstance(station_map_raw, dict):
+        station_map_raw = {}
+    if not isinstance(tickets_state, dict):
+        tickets_state = {}
+
+    normalized_lookup: Dict[str, str] = {}
+    for key, value in station_map_raw.items():
+        if not isinstance(key, str) or not value:
+            continue
+        normalized_lookup.setdefault(key, value)
+        norm_key = _normalize_city(key)
+        if norm_key and norm_key not in normalized_lookup:
+            normalized_lookup[norm_key] = value
+
+    if not normalized_lookup:
+        return None
+
+    geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
+
+    def _extend_geo_candidates(slot_label: str, candidates: List[str]) -> None:
+        if not isinstance(geo_cache, dict):
+            return
+        slot_value = slots.get(slot_label)
+        slot_addr = slots.get(f"{slot_label}_address")
+        possible_keys: List[str] = []
+        for candidate in (slot_label, slot_value, slot_addr):
+            if isinstance(candidate, str) and candidate and candidate not in possible_keys:
+                possible_keys.append(candidate)
+        for key in possible_keys:
+            if not key:
+                continue
+            entry = geo_cache.get(key)
+            if isinstance(entry, dict):
+                for field in ("city", "cityname", "pname", "adname", "district", "name", "address"):
+                    value = entry.get(field)
+                    if isinstance(value, str):
+                        candidates.append(value)
+        if isinstance(slot_value, str):
+            for entry in geo_cache.values():
+                if not isinstance(entry, dict):
+                    continue
+                match_name = entry.get("name") or ""
+                match_addr = entry.get("address") or ""
+                if (
+                    (isinstance(match_name, str) and (slot_value in match_name or match_name in slot_value))
+                    or (isinstance(match_addr, str) and (slot_value in match_addr or match_addr in slot_value))
+                ):
+                    for field in ("city", "cityname", "pname", "adname", "district", "name", "address"):
+                        value = entry.get(field)
+                        if isinstance(value, str):
+                            candidates.append(value)
+
+    dest_candidates: List[str] = [
+        "destination",
+        slots.get("destination"),
+        slots.get("destination_city"),
+        slots.get("destination_address"),
+        slots.get("hotel_target"),
+    ]
+    _extend_geo_candidates("destination", dest_candidates)
+    dest_geo = geo_cache.get("destination") if isinstance(geo_cache, dict) else {}
+    if isinstance(dest_geo, dict):
+        dest_candidates.extend([dest_geo.get("city"), dest_geo.get("district"), dest_geo.get("name")])
+    dedup_dest: List[str] = []
+    seen_dest: Set[str] = set()
+    for cand in dest_candidates:
+        if not cand:
+            continue
+        key = str(cand)
+        if key in seen_dest:
+            continue
+        seen_dest.add(key)
+        dedup_dest.append(key)
+    dest_candidates = dedup_dest
+
+    origin_candidates: List[str] = [
+        "origin",
+        slots.get("origin"),
+        slots.get("origin_city"),
+        slots.get("origin_address"),
+    ]
+    _extend_geo_candidates("origin", origin_candidates)
+    origin_geo = geo_cache.get("origin") if isinstance(geo_cache, dict) else {}
+    if isinstance(origin_geo, dict):
+        origin_candidates.extend([origin_geo.get("city"), origin_geo.get("district"), origin_geo.get("name")])
+    dedup_origin: List[str] = []
+    seen_origin: Set[str] = set()
+    for cand in origin_candidates:
+        if not cand:
+            continue
+        key = str(cand)
+        if key in seen_origin:
+            continue
+        seen_origin.add(key)
+        dedup_origin.append(key)
+    origin_candidates = dedup_origin
+
+    to_code = _resolve_station_code(normalized_lookup, dest_candidates)
+    from_code = _resolve_station_code(normalized_lookup, origin_candidates)
+
+    dest_key_set = {(_norm_city(cand) or cand) for cand in dest_candidates if isinstance(cand, str)}
+    if not from_code:
+        for key, code in normalized_lookup.items():
+            norm_key = _norm_city(key) if isinstance(key, str) else key
+            if code == to_code:
+                continue
+            if norm_key in dest_key_set:
+                continue
+            from_code = code
+            break
+
+    if not (from_code and to_code):
+        return None
+
+    last_success = tickets_state.get("last_success") if isinstance(tickets_state, dict) else None
+    if isinstance(last_success, dict):
+        if (
+            last_success.get("date") == date
+            and last_success.get("fromStation") == from_code
+            and last_success.get("toStation") == to_code
+        ):
+            return None
+
+    args = {"date": date, "fromStation": from_code, "toStation": to_code}
+    existing_state = dict(tickets_state)
+
+    tool_name = static_cfg.get("tool") or "12306__get-tickets"
+    server, tool = _split_tool_name(tool_name)
+    metadata_type = runtime_cfg.get("type") or static_cfg.get("result_type") or "tickets"
+    metadata_source = runtime_cfg.get("source") or static_cfg.get("source") or "subgraph"
+
+    logs: List[str] = ["--- 🚄 [子图] 车票信息 ---"]
+
+    async def runner() -> DomainTaskResult:
+        logs.append(f"  -> 查询: {from_code} -> {to_code} 于 {date}")
+        try:
+            raw = await ctx.mcp_manager.call_tool(server, tool, args)
+            merged = await ctx.tool_runtime.post_process(
+                tool_name,
+                args,
+                raw,
+                session_ctx,
+                {"type": metadata_type, "source": metadata_source},
+            )
+        except Exception as exc:
+            logs.append(f"  -> 调用失败: {exc!r}")
+            return DomainTaskResult(
+                name=ctx.name,
+                status="failed",
+                tool=tool_name,
+                args=args,
+                payload={"success": False, "error": str(exc)},
+                metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+                logs=logs,
+                session_patch={
+                    "tickets_state": {
+                        **existing_state,
+                        "last_failure": {
+                            "date": date,
+                            "fromStation": from_code,
+                            "toStation": to_code,
+                            "error": str(exc),
+                        },
+                    }
+                },
+            )
+
+        success = bool(isinstance(merged, dict) and merged.get("success"))
+        logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+        payload = merged if isinstance(merged, dict) else {}
+
+        updated_state = dict(existing_state)
+        if success:
+            updated_state["last_success"] = {"date": date, "fromStation": from_code, "toStation": to_code}
+            updated_state.pop("last_failure", None)
+        else:
+            updated_state["last_failure"] = {
+                "date": date,
+                "fromStation": from_code,
+                "toStation": to_code,
+                "error": payload.get("error"),
+                "error_type": payload.get("error_type"),
+            }
+
+        return DomainTaskResult(
+            name=ctx.name,
+            status="succeeded" if success else "failed",
+            tool=tool_name,
+            args=args,
+            payload=payload,
+            metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+            logs=logs,
+            session_patch={"tickets_state": updated_state},
+        )
+
+    return runner()
+
+
+def _resolve_station_code(lookup: Dict[str, str], candidates: List[Any]) -> Optional[str]:
+    for cand in candidates or []:
+        if not cand:
+            continue
+        key = str(cand)
+        code = lookup.get(key)
+        if code:
+            return code
+        norm_key = _norm_city(key)
+        if norm_key and norm_key in lookup:
+            return lookup[norm_key]
+        for target, value in lookup.items():
+            if not isinstance(target, str):
+                continue
+            if target and target in key:
+                return value
+            norm_target = _norm_city(target)
+            if norm_target and norm_target in key:
+                return value
+    return None

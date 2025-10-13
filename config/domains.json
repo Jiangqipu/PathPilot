@@ -1,11 +1,75 @@
 {
   "min_score": 0.5,
   "domains": {
-    "geo": { "enabled": true, "priority": 100 },
-    "routing": { "enabled": true, "priority": 90 },
-    "transit": { "enabled": true, "priority": 90 },
-    "hotel": { "enabled": true, "priority": 80 },
-    "tickets": { "enabled": true, "priority": 70 },
-    "weather": { "enabled": true, "priority": 60 }
-  }
+    "location": {
+      "enabled": true,
+      "priority": 110,
+      "module": "src.domains.location.subgraph",
+      "provider": "LocationSubgraph"
+    },
+    "geo": {
+      "enabled": true,
+      "priority": 100,
+      "module": "src.domains.geo.subgraph",
+      "provider": "GeoSubgraph"
+    },
+    "routing": {
+      "enabled": true,
+      "priority": 90,
+      "module": "src.domains.routing.subgraph",
+      "provider": "RoutingSubgraph"
+    },
+    "transit": {
+      "enabled": true,
+      "priority": 90,
+      "module": "src.domains.transit.subgraph",
+      "provider": "TransitSubgraph"
+    },
+    "hotel": {
+      "enabled": true,
+      "priority": 80,
+      "module": "src.domains.hotel.subgraph",
+      "provider": "HotelSubgraph"
+    },
+    "tickets": {
+      "enabled": true,
+      "priority": 70,
+      "module": "src.domains.tickets.subgraph",
+      "provider": "TicketsSubgraph"
+    },
+    "weather": {
+      "enabled": true,
+      "priority": 60,
+      "module": "src.domains.weather.subgraph",
+      "provider": "WeatherSubgraph"
+    }
+  },
+  "parallel_tasks": [
+    {
+      "name": "transit",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_transit_task",
+      "config_key": "transit",
+      "config": {
+        "feature_keywords": [
+          "公交",
+          "地铁",
+          "公共交通"
+        ],
+        "category_hints": [
+          "route",
+          "travel_itinerary",
+          "transit"
+        ],
+        "tool": "amap__maps_direction_transit_integrated"
+      }
+    },
+    {
+      "name": "tickets",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_tickets_task",
+      "config_key": "tickets",
+      "config": {}
+    }
+  ]
 }

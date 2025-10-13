@@ -1,35 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Set
+import importlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.multi_mcp_manager import MultiMCPManager
+from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskBuilder
 
 
-class DomainTaskResult:
-    __slots__ = ("name", "status", "tool", "args", "payload", "metadata", "logs", "session_patch")
-
-    def __init__(
-        self,
-        name: str,
-        status: str,
-        tool: Optional[str],
-        args: Optional[Dict[str, Any]],
-        payload: Optional[Dict[str, Any]],
-        metadata: Optional[Dict[str, Any]],
-        logs: Optional[Sequence[str]] = None,
-        session_patch: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        self.name = name
-        self.status = status
-        self.tool = tool
-        self.args = args or {}
-        self.payload = payload or {}
-        self.metadata = metadata or {}
-        self.logs = list(logs or [])
-        self.session_patch = session_patch or {}
+@dataclass
+class TaskDefinition:
+    name: str
+    builder: TaskBuilder
+    config: Dict[str, Any]
+    cfg_key: str
+    enabled: bool = True
 
 
 class ParallelDomainOrchestrator:
@@ -38,6 +28,8 @@ class ParallelDomainOrchestrator:
     STATUS_SUCCEEDED = "succeeded"
     STATUS_FAILED = "failed"
     STATUS_SKIPPED = "skipped"
+
+    _CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "domains.json"
 
     def __init__(
         self,
@@ -48,6 +40,7 @@ class ParallelDomainOrchestrator:
         self._mcp_manager = mcp_manager
         self._tool_runtime = tool_runtime
         self._plan_manager = plan_manager
+        self._task_definitions = self._load_task_definitions()
 
     async def run(
         self,
@@ -63,20 +56,28 @@ class ParallelDomainOrchestrator:
         outputs: Dict[str, Any] = {}
         logs: List[str] = []
 
-        tasks: List[asyncio.Task[Optional[DomainTaskResult]]] = []
-
-        transit_enabled = bool((cfg.get("transit") or {}).get("enabled", True))
-        tickets_enabled = bool((cfg.get("tickets") or {}).get("enabled", True))
-
-        if transit_enabled:
-            maybe_task = self._build_transit_task(analysis, merged_session)
-            if maybe_task is not None:
-                tasks.append(asyncio.create_task(maybe_task))
-
-        if tickets_enabled:
-            maybe_task = self._build_tickets_task(analysis, merged_session)
-            if maybe_task is not None:
-                tasks.append(asyncio.create_task(maybe_task))
+        tasks: List[asyncio.Task[DomainTaskResult]] = []
+        for spec in self._task_definitions:
+            if not spec.enabled:
+                continue
+            runtime_entry = (cfg or {}).get(spec.cfg_key, {}) if isinstance(cfg, dict) else {}
+            if isinstance(runtime_entry, dict) and runtime_entry.get("enabled", True) is False:
+                continue
+            runtime_config = runtime_entry if isinstance(runtime_entry, dict) else {}
+            context = TaskBuildContext(
+                name=spec.name,
+                analysis=analysis,
+                session_ctx=merged_session,
+                static_config=spec.config,
+                runtime_config=runtime_config,
+                mcp_manager=self._mcp_manager,
+                tool_runtime=self._tool_runtime,
+                plan_manager=self._plan_manager,
+            )
+            coroutine = spec.builder(context)
+            if coroutine is None:
+                continue
+            tasks.append(asyncio.create_task(coroutine))
 
         if not tasks:
             return updated_plan, merged_session, outputs, logs
@@ -100,307 +101,87 @@ class ParallelDomainOrchestrator:
         return updated_plan, merged_session, outputs, logs
 
     # ------------------------------------------------------------------
-    # Transit
+    # Configuration helpers
     # ------------------------------------------------------------------
-    def _build_transit_task(
-        self,
-        analysis: Dict[str, Any],
-        session_ctx: Dict[str, Any],
-    ) -> Optional[asyncio.Future]:
-        features = (analysis or {}).get("features") or []
-        category = (analysis or {}).get("category")
+    def _load_task_definitions(self) -> List[TaskDefinition]:
+        payload = self._safe_load_config()
+        entries = payload.get("parallel_tasks") if isinstance(payload, dict) else None
+        definitions: List[TaskDefinition] = []
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                builder_path = entry.get("builder")
+                if not builder_path:
+                    continue
+                builder = self._import_builder(str(builder_path))
+                if builder is None:
+                    continue
+                name = str(entry.get("name") or builder_path)
+                config = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+                cfg_key = str(entry.get("config_key") or name)
+                enabled = bool(entry.get("enabled", True))
+                definitions.append(TaskDefinition(name=name, builder=builder, config=config, cfg_key=cfg_key, enabled=enabled))
+        if not definitions:
+            definitions = self._default_task_definitions()
+        return definitions
+
+    def _safe_load_config(self) -> Dict[str, Any]:
+        if not self._CONFIG_PATH.exists():
+            return {}
         try:
-            signal = any(
-                isinstance(f, str) and ("公交" in f or "地铁" in f or "公共交通" in f)
-                for f in features
-            ) or category in {"route", "travel_itinerary", "transit"}
+            return json.loads(self._CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
-            signal = False
-        geo_cache = (session_ctx or {}).get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
-        origin_loc = (geo_cache.get("origin") or {}).get("location") if isinstance(geo_cache, dict) else None
-        dest_loc = (geo_cache.get("destination") or {}).get("location") if isinstance(geo_cache, dict) else None
-        if not (signal and origin_loc and dest_loc):
+            return {}
+
+    def _import_builder(self, dotted_path: str) -> Optional[TaskBuilder]:
+        try:
+            module_path, attr = dotted_path.rsplit(".", 1)
+        except ValueError:
             return None
-
-        slots = (analysis or {}).get("slots", {}) if isinstance(analysis, dict) else {}
-        args: Dict[str, Any] = {
-            "origin": origin_loc,
-            "destination": dest_loc,
-        }
-        origin_city = slots.get("origin_city") or slots.get("city")
-        dest_city = slots.get("destination_city")
-        if origin_city:
-            args["city"] = self._normalize_city(origin_city)
-        if dest_city:
-            args["cityd"] = self._normalize_city(dest_city)
-
-        async def task() -> DomainTaskResult:
-            tool_name = "amap__maps_direction_transit_integrated"
-            logs: List[str] = ["--- 🚦 [子图] 公交路径 ---"]
-            try:
-                raw = await self._mcp_manager.call_tool("amap", "maps_direction_transit_integrated", args)
-                merged = await self._tool_runtime.post_process(
-                    tool_name,
-                    args,
-                    raw,
-                    session_ctx,
-                    {"type": "transit", "source": "subgraph"},
-                )
-            except Exception as exc:
-                logs.append(f"  -> 调用失败: {exc!r}")
-                return DomainTaskResult(
-                    name="transit",
-                    status=self.STATUS_FAILED,
-                    tool=tool_name,
-                    args=args,
-                    payload={"success": False, "error": str(exc)},
-                    metadata={"type": "transit", "source": "subgraph"},
-                    logs=logs,
-                )
-
-            success = bool(isinstance(merged, dict) and merged.get("success"))
-            if success:
-                logs.append("  -> 状态: 成功")
-            else:
-                logs.append("  -> 状态: 失败")
-            return DomainTaskResult(
-                name="transit",
-                status=self.STATUS_SUCCEEDED if success else self.STATUS_FAILED,
-                tool=tool_name,
-                args=args,
-                payload=merged if isinstance(merged, dict) else {},
-                metadata={"type": "transit", "source": "subgraph"},
-                logs=logs,
-            )
-
-        return task()
-
-    # ------------------------------------------------------------------
-    # Tickets
-    # ------------------------------------------------------------------
-    def _build_tickets_task(
-        self,
-        analysis: Dict[str, Any],
-        session_ctx: Dict[str, Any],
-    ) -> Optional[asyncio.Future]:
-        station_map_raw = (session_ctx or {}).get('station_codes', {}) if isinstance(session_ctx, dict) else {}
-        tickets_state = (session_ctx or {}).get('tickets_state', {}) if isinstance(session_ctx, dict) else {}
-        if not isinstance(tickets_state, dict):
-            tickets_state = {}
-        slots = (analysis or {}).get('slots', {}) if isinstance(analysis, dict) else {}
-        date = slots.get('target_date') or slots.get('date')
-        geo_cache = (session_ctx or {}).get('geo_cache', {}) if isinstance(session_ctx, dict) else {}
-
-        if not isinstance(station_map_raw, dict):
-            station_map_raw = {}
-        normalized_lookup: Dict[str, str] = {}
-        for key, value in station_map_raw.items():
-            if not isinstance(key, str) or not value:
-                continue
-            normalized_lookup.setdefault(key, value)
-            norm_key = self._normalize_city(key)
-            if norm_key and norm_key not in normalized_lookup:
-                normalized_lookup[norm_key] = value
-
-        if not date:
+        try:
+            module = importlib.import_module(module_path)
+        except Exception:
             return None
-
-        def _extend_geo_candidates(slot_label: str, candidates: List[str]) -> None:
-            if not isinstance(geo_cache, dict):
-                return
-            slot_value = slots.get(slot_label)
-            slot_addr = slots.get(f'{slot_label}_address')
-            possible_keys: List[str] = []
-            for candidate in (slot_label, slot_value, slot_addr):
-                if isinstance(candidate, str) and candidate and candidate not in possible_keys:
-                    possible_keys.append(candidate)
-            for key in possible_keys:
-                if not key:
-                    continue
-                entry = geo_cache.get(key)
-                if isinstance(entry, dict):
-                    for field in ('city', 'cityname', 'pname', 'adname', 'district', 'name', 'address'):
-                        value = entry.get(field)
-                        if isinstance(value, str):
-                            candidates.append(value)
-            if isinstance(slot_value, str):
-                for entry in geo_cache.values():
-                    if not isinstance(entry, dict):
-                        continue
-                    match_name = entry.get('name') or ""
-                    match_addr = entry.get('address') or ""
-                    if (
-                        (isinstance(match_name, str) and (slot_value in match_name or match_name in slot_value))
-                        or (isinstance(match_addr, str) and (slot_value in match_addr or match_addr in slot_value))
-                    ):
-                        for field in ('city', 'cityname', 'pname', 'adname', 'district', 'name', 'address'):
-                            value = entry.get(field)
-                            if isinstance(value, str):
-                                candidates.append(value)
-
-        dest_candidates: List[str] = [
-            'destination',
-            slots.get('destination'),
-            slots.get('destination_city'),
-            slots.get('destination_address'),
-            slots.get('hotel_target'),
-        ]
-        _extend_geo_candidates('destination', dest_candidates)
-        dest_geo = geo_cache.get('destination') if isinstance(geo_cache, dict) else {}
-        if isinstance(dest_geo, dict):
-            dest_candidates.extend([dest_geo.get('city'), dest_geo.get('district'), dest_geo.get('name')])
-        # Remove falsy and deduplicate while preserving order
-        dedup_dest: List[str] = []
-        seen_dest: Set[str] = set()
-        for cand in dest_candidates:
-            if not cand:
-                continue
-            key = str(cand)
-            if key in seen_dest:
-                continue
-            seen_dest.add(key)
-            dedup_dest.append(key)
-        dest_candidates = dedup_dest
-
-        origin_candidates: List[str] = [
-            'origin',
-            slots.get('origin'),
-            slots.get('origin_city'),
-            slots.get('origin_address'),
-        ]
-        _extend_geo_candidates('origin', origin_candidates)
-        origin_geo = geo_cache.get('origin') if isinstance(geo_cache, dict) else {}
-        if isinstance(origin_geo, dict):
-            origin_candidates.extend([origin_geo.get('city'), origin_geo.get('district'), origin_geo.get('name')])
-        dedup_origin: List[str] = []
-        seen_origin: Set[str] = set()
-        for cand in origin_candidates:
-            if not cand:
-                continue
-            key = str(cand)
-            if key in seen_origin:
-                continue
-            seen_origin.add(key)
-            dedup_origin.append(key)
-        origin_candidates = dedup_origin
-
-        to_code = self._resolve_station_code(normalized_lookup, dest_candidates)
-        from_code = self._resolve_station_code(normalized_lookup, origin_candidates)
-
-        dest_key_set = {self._norm_city(cand) for cand in dest_candidates if isinstance(cand, str)}
-        if not from_code:
-            for key, code in normalized_lookup.items():
-                norm_key = self._norm_city(key) if isinstance(key, str) else key
-                if code == to_code:
-                    continue
-                if norm_key in dest_key_set:
-                    continue
-                from_code = code
-                break
-
-        if not normalized_lookup:
-            return None
-
-        if not (from_code and to_code):
-            return None
-
-        last_success = tickets_state.get('last_success') if isinstance(tickets_state, dict) else None
-        if isinstance(last_success, dict):
-            if (
-                last_success.get('date') == date
-                and last_success.get('fromStation') == from_code
-                and last_success.get('toStation') == to_code
-            ):
-                return None
-
-        logs: List[str] = ["--- 🚄 [子图] 车票信息 ---"]
-
-        args = {"date": date, "fromStation": from_code, "toStation": to_code}
-        existing_state = dict(tickets_state)
-
-        async def task() -> DomainTaskResult:
-            tool_name = "12306__get-tickets"
-            logs.append(f"  -> 查询: {from_code} -> {to_code} 于 {date}")
-            try:
-                raw = await self._mcp_manager.call_tool("12306", "get-tickets", args)
-                merged = await self._tool_runtime.post_process(
-                    tool_name,
-                    args,
-                    raw,
-                    session_ctx,
-                    {"type": "tickets", "source": "subgraph"},
-                )
-            except Exception as exc:
-                logs.append(f"  -> 调用失败: {exc!r}")
-                return DomainTaskResult(
-                    name="tickets",
-                    status=self.STATUS_FAILED,
-                    tool=tool_name,
-                    args=args,
-                    payload={"success": False, "error": str(exc)},
-                    metadata={"type": "tickets", "source": "subgraph"},
-                    logs=logs,
-                    session_patch={"tickets_state": {**existing_state, "last_failure": {"date": date, "fromStation": from_code, "toStation": to_code, "error": str(exc)}}},
-                )
-
-            success = bool(isinstance(merged, dict) and merged.get("success"))
-            logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
-            updated_state = dict(existing_state)
-            if success:
-                updated_state["last_success"] = {"date": date, "fromStation": from_code, "toStation": to_code}
-                updated_state.pop("last_failure", None)
-            else:
-                updated_state["last_failure"] = {
-                    "date": date,
-                    "fromStation": from_code,
-                    "toStation": to_code,
-                    "error": merged.get("error"),
-                    "error_type": merged.get("error_type"),
-                }
-            return DomainTaskResult(
-                name="tickets",
-                status=self.STATUS_SUCCEEDED if success else self.STATUS_FAILED,
-                tool=tool_name,
-                args=args,
-                payload=merged if isinstance(merged, dict) else {},
-                metadata={"type": "tickets", "source": "subgraph"},
-                logs=logs,
-                session_patch={"tickets_state": updated_state},
-            )
-
-        return task()
-
-
-    # ------------------------------------------------------------------
-    # Helpers
-    def _norm_city(self, val: Optional[str]) -> Optional[str]:
-        if not val:
-            return None
-        txt = str(val).strip()
-        if txt.endswith('市') and len(txt) > 1:
-            return txt[:-1]
-        return txt or None
-
-    def _resolve_station_code(self, lookup: Dict[str, str], candidates: List[Any]) -> Optional[str]:
-        for cand in candidates or []:
-            if not cand:
-                continue
-            key = str(cand)
-            code = lookup.get(key)
-            if code:
-                return code
-            norm_key = self._norm_city(key)
-            if norm_key and norm_key in lookup:
-                return lookup[norm_key]
-            for target, value in lookup.items():
-                if not isinstance(target, str):
-                    continue
-                if target and target in key:
-                    return value
-                norm_target = self._norm_city(target)
-                if norm_target and norm_target in key:
-                    return value
+        candidate = getattr(module, attr, None)
+        if callable(candidate):
+            return candidate
         return None
+
+    def _default_task_definitions(self) -> List[TaskDefinition]:
+        fallback_paths = [
+            {
+                "name": "transit",
+                "builder": "src.graph.task_factories.build_transit_task",
+                "cfg_key": "transit",
+                "config": {
+                    "feature_keywords": ["公交", "地铁", "公共交通"],
+                    "category_hints": ["route", "travel_itinerary", "transit"],
+                    "tool": "amap__maps_direction_transit_integrated",
+                },
+            },
+            {
+                "name": "tickets",
+                "builder": "src.graph.task_factories.build_tickets_task",
+                "cfg_key": "tickets",
+                "config": {},
+            },
+        ]
+        definitions: List[TaskDefinition] = []
+        for item in fallback_paths:
+            builder = self._import_builder(item["builder"])
+            if not builder:
+                continue
+            definitions.append(
+                TaskDefinition(
+                    name=item["name"],
+                    builder=builder,
+                    config=item.get("config", {}),
+                    cfg_key=item.get("cfg_key", item["name"]),
+                    enabled=True,
+                )
+            )
+        return definitions
 
     # ------------------------------------------------------------------
     def _integrate_tool_result(self, plan: List[Dict[str, Any]], result: DomainTaskResult) -> None:
@@ -445,14 +226,6 @@ class ParallelDomainOrchestrator:
 
     def _plan_summary(self, payload: Dict[str, Any]) -> str:
         return self._plan_manager._summarize(payload.get("result") if isinstance(payload, dict) else None)
-
-    def _normalize_city(self, value: Optional[str]) -> Optional[str]:
-        if not value:
-            return None
-        txt = str(value).strip()
-        if txt.endswith("市") and len(txt) > 1:
-            return txt[:-1]
-        return txt or None
 
     def _args_subset(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
         if not isinstance(expected, dict) or not isinstance(actual, dict):
