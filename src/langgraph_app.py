@@ -29,6 +29,7 @@ from src.tool_argument_binder import ToolArgumentBinder
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.domain_planner import DomainPlanner
 from src.domain_template_registry import get_domain_template_registry
+from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 
@@ -64,21 +65,6 @@ class LangGraphApp:
         "weather": "天气信息",
     }
 
-    PLAN_TYPE_OVERRIDES = {
-        "amap__maps_geo": "geo",
-        "amap__maps_text_search": "hotel_search",
-        "amap__maps_around_search": "hotel_search",
-        "amap__maps_search_detail": "hotel_search",
-        "amap__maps_direction_driving": "route",
-        "amap__maps_direction_walking": "route",
-        "amap__maps_direction_transit_integrated": "transit",
-        "12306__get-stations-code-in-city": "station_code",
-        "12306__get-station-code-of-citys": "station_code",
-        "12306__get-station-code-by-names": "station_code",
-        "12306__get-tickets": "tickets",
-        "amap__maps_weather": "weather",
-    }
-
     def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
         self.llm_manager = llm_manager
         self.mcp_manager = mcp_manager
@@ -97,14 +83,14 @@ class LangGraphApp:
         self.context_resolver = ContextResolver()
         self.argument_binder = ToolArgumentBinder()
         # Load plan type config (labels & overrides)
-        _labels, _overrides = self._load_plan_type_config()
-        self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
+        self.tool_strategy = get_tool_strategy_registry()
+        labels_cfg = self.tool_strategy.plan_type_labels()
+        self.plan_type_labels = {**type(self).PLAN_PROGRESS_LABELS, **labels_cfg}
         template_registry = get_domain_template_registry()
         template_overrides = template_registry.tool_type_mapping()
-        base_overrides = dict(type(self).PLAN_TYPE_OVERRIDES)
-        merged_overrides = {**template_overrides, **base_overrides}
-        if isinstance(_overrides, dict):
-            merged_overrides.update(_overrides)
+        strategy_overrides = self.tool_strategy.plan_type_overrides()
+        merged_overrides = dict(template_overrides)
+        merged_overrides.update(strategy_overrides)
         self.plan_type_overrides = merged_overrides
         self.template_registry = template_registry
 
@@ -152,21 +138,6 @@ class LangGraphApp:
         await self._log_update('log', message, queue)
 
     
-    def _load_plan_type_config(self):
-        try:
-            import os, json
-            cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'plan_types.json')
-            cfg = os.path.abspath(cfg)
-            if os.path.exists(cfg):
-                with open(cfg, 'r', encoding='utf-8') as f:
-                    payload = json.load(f)
-                labels = payload.get('labels') if isinstance(payload, dict) else None
-                overrides = payload.get('overrides') if isinstance(payload, dict) else None
-                return (labels if isinstance(labels, dict) else None, overrides if isinstance(overrides, dict) else None)
-        except Exception:
-            return (None, None)
-        return (None, None)
-
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("intent_analysis", self.intent_analysis_node)
