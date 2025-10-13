@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple, Set, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..base.subgraph import PlanProvider
 from src.rules_registry import get_rules_registry
@@ -43,19 +43,5 @@ class TransitSubgraph(PlanProvider):
         return {"geo"}
 
     def produce_plan(self, analysis: Dict[str, Any], state: Dict[str, Any]) -> List[Dict[str, Any]]:
-        items: List[Dict[str, Any]] = []
-        sess = (state or {}).get("session_context", {}) if isinstance(state, dict) else {}
-        geo_cache = sess.get("geo_cache", {}) if isinstance(sess, dict) else {}
-        if isinstance(geo_cache, dict) and "origin" in geo_cache and "destination" in geo_cache:
-            origin_loc = (geo_cache.get("origin") or {}).get("location")
-            dest_loc = (geo_cache.get("destination") or {}).get("location")
-            slots = (analysis or {}).get("slots", {}) if isinstance(analysis, dict) else {}
-            city = _norm_city(slots.get("origin_city") or slots.get("city"))
-            cityd = _norm_city(slots.get("destination_city"))
-            items.append({
-                "tool": "amap__maps_direction_transit_integrated",
-                "args": {"origin": origin_loc, "destination": dest_loc, "city": city or None, "cityd": cityd or None},
-                "priority": 3.2,
-                "metadata": {"type": "transit", "source": "subgraph:transit"}
-            })
-        return items
+        """计划项由模板驱动生成，此处保留兼容性入口。"""
+        return []

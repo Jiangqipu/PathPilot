@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from src.domains.base.subgraph import PlanProvider
+from src.domain_template_registry import DomainTemplateRegistry, RenderedPlan, get_domain_template_registry
 
 DEFAULT_CONFIG_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "config", "domains.json")
@@ -27,6 +28,7 @@ class DomainPlanner:
         self._registry: Dict[str, PlanProvider] = {}
         self._cfg: Dict[str, Any] = {}
         self._domain_specs: Dict[str, _DomainSpec] = {}
+        self._template_registry: DomainTemplateRegistry = get_domain_template_registry()
         self._load_config()
 
     # ------------------------------------------------------------------
@@ -180,4 +182,33 @@ class DomainPlanner:
                 md = it.setdefault("metadata", {})
                 md.setdefault("source", f"subgraph:{name}")
             plan.extend(items)
+            plan.extend(self._render_template_plan(name, analysis, state))
         return plan, matches
+
+    # ------------------------------------------------------------------
+    def _render_template_plan(self, domain: str, analysis: Dict[str, Any], state: Dict[str, Any]) -> List[Dict[str, Any]]:
+        session_ctx: Dict[str, Any] = {}
+        if isinstance(state, dict):
+            raw_session = state.get("session_context")
+            if isinstance(raw_session, dict):
+                session_ctx = raw_session
+        try:
+            rendered: List[RenderedPlan] = self._template_registry.render(domain, analysis or {}, session_ctx or {})
+        except Exception:
+            return []
+
+        plan_items: List[Dict[str, Any]] = []
+        for block in rendered:
+            for item in block.items:
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                metadata = entry.get("metadata")
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata.setdefault("source", f"template:{domain}")
+                metadata.setdefault("template_id", block.template_id)
+                entry["metadata"] = metadata
+                plan_items.append(entry)
+        return plan_items
+

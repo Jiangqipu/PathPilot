@@ -28,6 +28,7 @@ from src.plan_manager import PlanManager
 from src.tool_argument_binder import ToolArgumentBinder
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.domain_planner import DomainPlanner
+from src.domain_template_registry import get_domain_template_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 
@@ -98,7 +99,14 @@ class LangGraphApp:
         # Load plan type config (labels & overrides)
         _labels, _overrides = self._load_plan_type_config()
         self.plan_type_labels = _labels or type(self).PLAN_PROGRESS_LABELS
-        self.plan_type_overrides = _overrides or type(self).PLAN_TYPE_OVERRIDES
+        template_registry = get_domain_template_registry()
+        template_overrides = template_registry.tool_type_mapping()
+        base_overrides = dict(type(self).PLAN_TYPE_OVERRIDES)
+        merged_overrides = {**template_overrides, **base_overrides}
+        if isinstance(_overrides, dict):
+            merged_overrides.update(_overrides)
+        self.plan_type_overrides = merged_overrides
+        self.template_registry = template_registry
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}

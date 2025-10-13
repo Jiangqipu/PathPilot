@@ -1,0 +1,289 @@
+{
+  "geo": {
+    "templates": [
+      {
+        "id": "origin_text_search",
+        "conditions": {
+          "all_slots": [
+            "origin_address"
+          ],
+          "session_missing": [
+            "geo_cache.origin.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_text_search",
+            "priority": 6.2,
+            "args": {
+              "keywords": "{{ slots.origin_address }}",
+              "city": "{{ slots.origin_city|city }}",
+              "citylimit": "{{ slots.origin_city|has_city }}"
+            },
+            "metadata": {
+              "slot_key": "origin",
+              "type": "poi_text"
+            }
+          }
+        ]
+      },
+      {
+        "id": "origin_geo",
+        "conditions": {
+          "all_slots": [
+            "origin_address"
+          ],
+          "session_missing": [
+            "geo_cache.origin.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_geo",
+            "priority": 6.0,
+            "args": {
+              "address": "{{ slots.origin_address }}",
+              "city": "{{ slots.origin_city|city }}"
+            },
+            "metadata": {
+              "slot_key": "origin",
+              "type": "geo"
+            }
+          }
+        ]
+      },
+      {
+        "id": "destination_text_search",
+        "conditions": {
+          "all_slots": [
+            "destination_address"
+          ],
+          "session_missing": [
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_text_search",
+            "priority": 6.2,
+            "args": {
+              "keywords": "{{ slots.destination_address }}",
+              "city": "{{ slots.destination_city|city }}",
+              "citylimit": "{{ slots.destination_city|has_city }}"
+            },
+            "metadata": {
+              "slot_key": "destination",
+              "type": "poi_text"
+            }
+          }
+        ]
+      },
+      {
+        "id": "destination_geo",
+        "conditions": {
+          "all_slots": [
+            "destination_address"
+          ],
+          "session_missing": [
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_geo",
+            "priority": 6.0,
+            "args": {
+              "address": "{{ slots.destination_address }}",
+              "city": "{{ slots.destination_city|city }}"
+            },
+            "metadata": {
+              "slot_key": "destination",
+              "type": "geo"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "weather": {
+    "templates": [
+      {
+        "id": "weather_city",
+        "conditions": {
+          "any_slots": [
+            "city",
+            "location",
+            "destination_city"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_weather",
+            "priority": 5.0,
+            "args": {
+              "city": "{{ slots.city|fallback:slots.location|fallback:slots.destination_city }}"
+            },
+            "metadata": {
+              "type": "weather"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "transit": {
+    "templates": [
+      {
+        "id": "transit_category",
+        "conditions": {
+          "category_in": [
+            "route",
+            "travel_itinerary",
+            "transit"
+          ],
+          "session_present": [
+            "geo_cache.origin.location",
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_direction_transit_integrated",
+            "priority": 3.2,
+            "args": {
+              "origin": "{{ session.geo_cache.origin.location }}",
+              "destination": "{{ session.geo_cache.destination.location }}",
+              "city": "{{ slots.origin_city|city|fallback:slots.city }}",
+              "cityd": "{{ slots.destination_city|city }}"
+            },
+            "metadata": {
+              "type": "transit"
+            }
+          }
+        ]
+      },
+      {
+        "id": "transit_features",
+        "conditions": {
+          "feature_keywords": [
+            "公交",
+            "地铁",
+            "公共交通",
+            "换乘"
+          ],
+          "session_present": [
+            "geo_cache.origin.location",
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_direction_transit_integrated",
+            "priority": 3.2,
+            "args": {
+              "origin": "{{ session.geo_cache.origin.location }}",
+              "destination": "{{ session.geo_cache.destination.location }}",
+              "city": "{{ slots.origin_city|city|fallback:slots.city }}",
+              "cityd": "{{ slots.destination_city|city }}"
+            },
+            "metadata": {
+              "type": "transit"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "routing": {
+    "templates": [
+      {
+        "id": "driving_core",
+        "conditions": {
+          "category_in": [
+            "route",
+            "travel_itinerary"
+          ],
+          "session_present": [
+            "geo_cache.origin.location",
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_direction_driving",
+            "priority": 3.0,
+            "args": {
+              "origin": "{{ session.geo_cache.origin.location }}",
+              "destination": "{{ session.geo_cache.destination.location }}"
+            },
+            "metadata": {
+              "type": "route"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "tickets": {
+    "templates": [
+      {
+        "id": "tickets_core",
+        "conditions": {
+          "any_slots": [
+            "target_date",
+            "date"
+          ],
+          "session_present": [
+            "station_codes.origin",
+            "station_codes.destination"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "12306__get-tickets",
+            "priority": 2.5,
+            "args": {
+              "date": "{{ slots.target_date|fallback:slots.date }}",
+              "fromStation": "{{ session.station_codes.origin }}",
+              "toStation": "{{ session.station_codes.destination }}"
+            },
+            "metadata": {
+              "type": "tickets"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "hotel": {
+    "templates": [
+      {
+        "id": "hotel_search_basic",
+        "conditions": {
+          "category_in": [
+            "hotel_search",
+            "travel_itinerary"
+          ],
+          "any_slots": [
+            "hotel_target",
+            "destination_address"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_text_search",
+            "priority": 4.0,
+            "args": {
+              "keywords": "{{ slots.hotel_target|fallback:slots.destination_address|fallback:analysis.original_query }} {{ slots.amenities|join }}",
+              "city": "{{ slots.destination_city|city|fallback:slots.city }}",
+              "citylimit": "{{ slots.destination_city|has_city }}"
+            },
+            "metadata": {
+              "type": "hotel_search"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
