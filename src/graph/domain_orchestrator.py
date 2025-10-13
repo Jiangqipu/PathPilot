@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Set
 
 from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
@@ -184,6 +184,9 @@ class ParallelDomainOrchestrator:
         session_ctx: Dict[str, Any],
     ) -> Optional[asyncio.Future]:
         station_map_raw = (session_ctx or {}).get('station_codes', {}) if isinstance(session_ctx, dict) else {}
+        tickets_state = (session_ctx or {}).get('tickets_state', {}) if isinstance(session_ctx, dict) else {}
+        if not isinstance(tickets_state, dict):
+            tickets_state = {}
         slots = (analysis or {}).get('slots', {}) if isinstance(analysis, dict) else {}
         date = slots.get('target_date') or slots.get('date')
         geo_cache = (session_ctx or {}).get('geo_cache', {}) if isinstance(session_ctx, dict) else {}
@@ -199,6 +202,42 @@ class ParallelDomainOrchestrator:
             if norm_key and norm_key not in normalized_lookup:
                 normalized_lookup[norm_key] = value
 
+        if not date:
+            return None
+
+        def _extend_geo_candidates(slot_label: str, candidates: List[str]) -> None:
+            if not isinstance(geo_cache, dict):
+                return
+            slot_value = slots.get(slot_label)
+            slot_addr = slots.get(f'{slot_label}_address')
+            possible_keys: List[str] = []
+            for candidate in (slot_label, slot_value, slot_addr):
+                if isinstance(candidate, str) and candidate and candidate not in possible_keys:
+                    possible_keys.append(candidate)
+            for key in possible_keys:
+                if not key:
+                    continue
+                entry = geo_cache.get(key)
+                if isinstance(entry, dict):
+                    for field in ('city', 'cityname', 'pname', 'adname', 'district', 'name', 'address'):
+                        value = entry.get(field)
+                        if isinstance(value, str):
+                            candidates.append(value)
+            if isinstance(slot_value, str):
+                for entry in geo_cache.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    match_name = entry.get('name') or ""
+                    match_addr = entry.get('address') or ""
+                    if (
+                        (isinstance(match_name, str) and (slot_value in match_name or match_name in slot_value))
+                        or (isinstance(match_addr, str) and (slot_value in match_addr or match_addr in slot_value))
+                    ):
+                        for field in ('city', 'cityname', 'pname', 'adname', 'district', 'name', 'address'):
+                            value = entry.get(field)
+                            if isinstance(value, str):
+                                candidates.append(value)
+
         dest_candidates: List[str] = [
             'destination',
             slots.get('destination'),
@@ -206,9 +245,22 @@ class ParallelDomainOrchestrator:
             slots.get('destination_address'),
             slots.get('hotel_target'),
         ]
+        _extend_geo_candidates('destination', dest_candidates)
         dest_geo = geo_cache.get('destination') if isinstance(geo_cache, dict) else {}
         if isinstance(dest_geo, dict):
             dest_candidates.extend([dest_geo.get('city'), dest_geo.get('district'), dest_geo.get('name')])
+        # Remove falsy and deduplicate while preserving order
+        dedup_dest: List[str] = []
+        seen_dest: Set[str] = set()
+        for cand in dest_candidates:
+            if not cand:
+                continue
+            key = str(cand)
+            if key in seen_dest:
+                continue
+            seen_dest.add(key)
+            dedup_dest.append(key)
+        dest_candidates = dedup_dest
 
         origin_candidates: List[str] = [
             'origin',
@@ -216,9 +268,21 @@ class ParallelDomainOrchestrator:
             slots.get('origin_city'),
             slots.get('origin_address'),
         ]
+        _extend_geo_candidates('origin', origin_candidates)
         origin_geo = geo_cache.get('origin') if isinstance(geo_cache, dict) else {}
         if isinstance(origin_geo, dict):
             origin_candidates.extend([origin_geo.get('city'), origin_geo.get('district'), origin_geo.get('name')])
+        dedup_origin: List[str] = []
+        seen_origin: Set[str] = set()
+        for cand in origin_candidates:
+            if not cand:
+                continue
+            key = str(cand)
+            if key in seen_origin:
+                continue
+            seen_origin.add(key)
+            dedup_origin.append(key)
+        origin_candidates = dedup_origin
 
         to_code = self._resolve_station_code(normalized_lookup, dest_candidates)
         from_code = self._resolve_station_code(normalized_lookup, origin_candidates)
@@ -234,22 +298,25 @@ class ParallelDomainOrchestrator:
                 from_code = code
                 break
 
+        if not normalized_lookup:
+            return None
+
+        if not (from_code and to_code):
+            return None
+
+        last_success = tickets_state.get('last_success') if isinstance(tickets_state, dict) else None
+        if isinstance(last_success, dict):
+            if (
+                last_success.get('date') == date
+                and last_success.get('fromStation') == from_code
+                and last_success.get('toStation') == to_code
+            ):
+                return None
+
         logs: List[str] = ["--- 🚄 [子图] 车票信息 ---"]
-        if not (date and from_code and to_code):
-            logs.append(f"  -> 条件不足: date={date} from={from_code} to={to_code}")
-            async def skipped() -> DomainTaskResult:
-                return DomainTaskResult(
-                    name="tickets",
-                    status=self.STATUS_SKIPPED,
-                    tool=None,
-                    args={},
-                    payload={},
-                    metadata={"type": "tickets", "source": "subgraph"},
-                    logs=logs,
-                )
-            return skipped()
 
         args = {"date": date, "fromStation": from_code, "toStation": to_code}
+        existing_state = dict(tickets_state)
 
         async def task() -> DomainTaskResult:
             tool_name = "12306__get-tickets"
@@ -273,10 +340,23 @@ class ParallelDomainOrchestrator:
                     payload={"success": False, "error": str(exc)},
                     metadata={"type": "tickets", "source": "subgraph"},
                     logs=logs,
+                    session_patch={"tickets_state": {**existing_state, "last_failure": {"date": date, "fromStation": from_code, "toStation": to_code, "error": str(exc)}}},
                 )
 
             success = bool(isinstance(merged, dict) and merged.get("success"))
             logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+            updated_state = dict(existing_state)
+            if success:
+                updated_state["last_success"] = {"date": date, "fromStation": from_code, "toStation": to_code}
+                updated_state.pop("last_failure", None)
+            else:
+                updated_state["last_failure"] = {
+                    "date": date,
+                    "fromStation": from_code,
+                    "toStation": to_code,
+                    "error": merged.get("error"),
+                    "error_type": merged.get("error_type"),
+                }
             return DomainTaskResult(
                 name="tickets",
                 status=self.STATUS_SUCCEEDED if success else self.STATUS_FAILED,
@@ -285,6 +365,7 @@ class ParallelDomainOrchestrator:
                 payload=merged if isinstance(merged, dict) else {},
                 metadata={"type": "tickets", "source": "subgraph"},
                 logs=logs,
+                session_patch={"tickets_state": updated_state},
             )
 
         return task()
