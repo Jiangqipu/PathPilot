@@ -29,6 +29,7 @@ from src.tool_argument_binder import ToolArgumentBinder
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.domain_planner import DomainPlanner
 from src.context_resolver import ContextResolver
+from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -49,6 +50,7 @@ class AgentState(TypedDict):
     validation_feedback: List[Dict[str, Any]]
     last_cycle_had_tools: bool
     session_ctx: Dict[str, Any]
+    subgraph_outputs: Dict[str, Any]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -90,6 +92,7 @@ class LangGraphApp:
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
         self.domain_planner = DomainPlanner()
+        self.domain_runner = ParallelDomainOrchestrator(self.mcp_manager, self.tool_runtime, self.plan_manager)
         self.context_resolver = ContextResolver()
         self.argument_binder = ToolArgumentBinder()
         # Load plan type config (labels & overrides)
@@ -174,7 +177,7 @@ class LangGraphApp:
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
         workflow.add_edge("executor", "validator")
         workflow.add_edge("validator", "stagnation_check")
-        workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "router", "stagnate": END})
+        workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "subgraph_orchestrator", "stagnate": END})
         return workflow.compile()
 
     
@@ -431,97 +434,20 @@ class LangGraphApp:
         analysis = state.get("analysis") or {}
         if not isinstance(analysis, dict):
             return {}
-        features = analysis.get("features") or []
-        category = analysis.get("category")
-        should_transit = False
-        try:
-            if any(k in features for k in ("公交", "地铁", "公共交通")) or category in {"route", "travel_itinerary", "transit"}:
-                should_transit = True
-        except Exception:
-            should_transit = False
         session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
-        gc = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
-        origin_loc = (gc.get("origin") or {}).get("location") if isinstance(gc, dict) else None
-        dest_loc = (gc.get("destination") or {}).get("location") if isinstance(gc, dict) else None
-        if not (should_transit and origin_loc and dest_loc):
-            return {}
-        slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
-        city = slots.get("origin_city") or slots.get("city")
-        cityd = slots.get("destination_city")
-        args = {"origin": origin_loc, "destination": dest_loc}
-        if city:
-            args["city"] = self._normalize_city_value(city)
-        if cityd:
-            args["cityd"] = self._normalize_city_value(cityd)
-        cfg = getattr(self, 'prefetch_cfg', {}) or {}
-        merged: Dict[str, Any] = {}
-        if (cfg.get('transit') or {}).get('enabled', True):
-            try:
-                await self._log_update("log", "\n--- 🚦 [子图编排] 触发公交路径预取 ---", queue)
-                raw = await self.mcp_manager.call_tool("amap", "maps_direction_transit_integrated", args)
-                merged = await self.tool_runtime.post_process("amap__maps_direction_transit_integrated", args, raw, session_ctx, {"type": "transit", "source": "orchestrator"})
-            except Exception:
-                merged = {}
-        updated_plan = list(state.get("plan", []))
-        if isinstance(merged, dict) and merged.get("success"):
-            matched = False
-            for it in updated_plan:
-                if it.get("tool") == "amap__maps_direction_transit_integrated":
-                    it["status"] = self.plan_manager.STATUS_SUCCEEDED
-                    try:
-                        it["last_result_excerpt"] = self._summarize(merged.get("result"))
-                    except Exception:
-                        pass
-                    matched = True
-                    break
-            if not matched:
-                updated_plan.append({
-                    "tool": "amap__maps_direction_transit_integrated",
-                    "args": args,
-                    "priority": 3.2,
-                    "status": self.plan_manager.STATUS_SUCCEEDED,
-                    "last_result_excerpt": self._summarize(merged.get("result")),
-                    "metadata": {"type": "transit", "source": "orchestrator"}
-                })
-        # Tickets prefetch: require station codes and date (config-gated)
-        try:
-            if (cfg.get('tickets') or {}).get('enabled', True):
-                station_map = session_ctx.get("station_codes", {}) if isinstance(session_ctx, dict) else {}
-                slots = analysis.get("slots", {}) if isinstance(analysis.get("slots"), dict) else {}
-                date = slots.get("target_date") or slots.get("date")
-                from_code = None
-                to_code = None
-                if isinstance(station_map, dict):
-                    from_code = station_map.get("origin") or station_map.get((slots.get("origin_city") or "").rstrip("市"))
-                    to_code = station_map.get("destination") or station_map.get((slots.get("destination_city") or "").rstrip("市"))
-                if date and from_code and to_code:
-                    t_args = {"date": date, "fromStation": from_code, "toStation": to_code}
-                    await self._log_update("log", f"  -> 预取车票: {from_code} -> {to_code} 于 {date}", queue)
-                    t_raw = await self.mcp_manager.call_tool("12306", "get-tickets", t_args)
-                    t_merged = await self.tool_runtime.post_process("12306__get-tickets", t_args, t_raw, session_ctx, {"type": "tickets", "source": "orchestrator"})
-                    if isinstance(t_merged, dict) and t_merged.get("success"):
-                        matched = False
-                        for it in updated_plan:
-                            if it.get("tool") == "12306__get-tickets":
-                                it["status"] = self.plan_manager.STATUS_SUCCEEDED
-                                try:
-                                    it["last_result_excerpt"] = self._summarize(t_merged.get("result"))
-                                except Exception:
-                                    pass
-                                matched = True
-                                break
-                        if not matched:
-                            updated_plan.append({
-                                "tool": "12306__get-tickets",
-                                "args": t_args,
-                                "priority": 2.8,
-                                "status": self.plan_manager.STATUS_SUCCEEDED,
-                                "last_result_excerpt": self._summarize(t_merged.get("result")),
-                                "metadata": {"type": "tickets", "source": "orchestrator"}
-                            })
-        except Exception:
-            pass
-        return {"plan": updated_plan, "session_ctx": session_ctx}
+        plan_snapshot = list(state.get("plan", []))
+        cfg = getattr(self, "prefetch_cfg", {}) or {}
+        updated_plan, merged_session, outputs, logs = await self.domain_runner.run(analysis, plan_snapshot, session_ctx, cfg)
+        for line in logs:
+            if line:
+                await self._log_update("log", line, queue)
+        subgraph_outputs = dict(state.get("subgraph_outputs") or {})
+        for key, value in outputs.items():
+            if value is not None:
+                subgraph_outputs[key] = value
+        if session_ctx is self.session_context:
+            self.session_context = merged_session
+        return {"plan": updated_plan, "session_ctx": merged_session, "subgraph_outputs": subgraph_outputs}
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get("analysis") or {}
@@ -1118,6 +1044,36 @@ class LangGraphApp:
             }
         }
 
+    def _group_tool_calls_by_server(self, tool_calls: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for call in tool_calls or []:
+            if isinstance(call, dict):
+                name = call.get('name')
+            else:
+                name = getattr(call, 'name', None)
+            if isinstance(name, str) and '__' in name:
+                server = name.split('__', 1)[0]
+            else:
+                server = 'unknown'
+            groups.setdefault(server, []).append(call)
+        return groups
+
+    async def _execute_tool_group(self, calls: List[Dict[str, Any]], plan_snapshot: List[Dict[str, Any]], max_parallel: Optional[int]) -> List[tuple[Dict, ToolMessage]]:
+        results: List[tuple[Dict, ToolMessage]] = []
+        if not calls:
+            return results
+        if isinstance(max_parallel, int) and max_parallel > 0:
+            for i in range(0, len(calls), max_parallel):
+                chunk = calls[i:i + max_parallel]
+                tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
+                part = await asyncio.gather(*tasks)
+                results.extend(part)
+        else:
+            tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in calls]
+            if tasks:
+                results = await asyncio.gather(*tasks)
+        return results
+
     async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
         # Normalize OpenAI function-style tool calls to name/args
         if isinstance(tool_call, dict) and 'function' in tool_call and isinstance(tool_call.get('function'), dict):
@@ -1605,17 +1561,21 @@ class LangGraphApp:
                         slots_ctx = analysis_snapshot.get('slots', {}) if isinstance(analysis_snapshot.get('slots'), dict) else {}
                         if slot_key:
                             desired_city = slots_ctx.get(f'{slot_key}_city')
-                        if not desired_city:
-                            desired_city = slots_ctx.get('city')
-                        if not desired_city and isinstance(slots_ctx, dict):
-                            addr = args.get('address')
-                            if addr and slots_ctx.get('origin_address') == addr:
-                                desired_city = slots_ctx.get('origin_city')
-                            elif addr and slots_ctx.get('destination_address') == addr:
-                                desired_city = slots_ctx.get('destination_city')
+                            if not desired_city:
+                                desired_city = slots_ctx.get(f'{slot_key}_province')
+                        if not desired_city and slot_key:
+                            geo_cache = {}
+                            if isinstance(state_session_ctx, dict):
+                                geo_cache = state_session_ctx.get('geo_cache') or {}
+                            if isinstance(geo_cache, dict):
+                                slot_geo = geo_cache.get(slot_key)
+                                if isinstance(slot_geo, dict):
+                                    desired_city = slot_geo.get('city')
+                        if not desired_city and slot_key in ('origin', 'destination'):
+                            desired_city = slots_ctx.get(f'{slot_key}_city')
                     desired_city_norm = self._normalize_city_value(desired_city)
                     current_city_norm = self._normalize_city_value(args.get('city'))
-                    if desired_city_norm and desired_city_norm != current_city_norm:
+                    if desired_city_norm and not current_city_norm:
                         args['city'] = desired_city_norm
                         binder_logs.append(f"  -> 参数校正: {name.replace('__', '.')} => city={desired_city_norm}")
                 changed = self.argument_binder.bind(
@@ -1639,31 +1599,29 @@ class LangGraphApp:
             if signature:
                 seen_signatures.add(signature)
             deduped_calls.append(tc)
-        # 控制并发上限，避免过载
+        # 控制并发上限，按服务分组并行执行
         max_n = getattr(self, "max_parallel_tools", None)
-        if isinstance(max_n, int) and max_n and max_n > 0:
-            results = []
-            for i in range(0, len(deduped_calls), max_n):
-                chunk = deduped_calls[i:i+max_n]
-                tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
-                try:
-                    part = await asyncio.gather(*tasks)
-                except BaseException as exc:
-                    await self._log_update('log', f"  -> 异常调用详情: {chunk}", queue)
-                    await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(chunk)}", queue)
-                    await self._log_update('log', traceback.format_exc(), queue)
-                    raise
-                results.extend(part)
-        else:
-            tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in deduped_calls]
+        grouped_calls = self._group_tool_calls_by_server(deduped_calls)
+        group_specs = []
+        for server_name, calls in grouped_calls.items():
+            group_specs.append((server_name, calls, self._execute_tool_group(calls, plan_snapshot, max_n)))
+        results: List[tuple[Dict, ToolMessage]] = []
+        if group_specs:
             try:
-                results = await asyncio.gather(*tasks)
+                group_results = await asyncio.gather(*(spec[2] for spec in group_specs))
             except BaseException as exc:
-                await self._log_update('log', f"  -> 异常调用详情: {deduped_calls}", queue)
-                await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 调用数: {len(deduped_calls)}", queue)
+                for server_name, calls, _ in group_specs:
+                    preview = calls[:3]
+                    await self._log_update('log', f"  -> 异常调用详情[{server_name}]: {preview}", queue)
+                    await self._log_update('log', f"  -> 并行执行异常: {exc!r} | 服务: {server_name} | 调用数: {len(calls)}", queue)
                 await self._log_update('log', traceback.format_exc(), queue)
                 raise
-        
+            for outcome in group_results:
+                if outcome:
+                    results.extend(outcome)
+        else:
+            results = []
+
         log_lines = ['\n--- 🛠️  [并行执行节点] ---']
         log_lines.extend(binder_logs)
         # 执行结果：构建签名->payload/metrics映射，保证每个tool_call_id都有对应的ToolMessage
@@ -2239,6 +2197,7 @@ class LangGraphApp:
             'pending_tool_hints': [],
             'validation_feedback': [],
             'session_ctx': self.session_context,
+            'subgraph_outputs': {},
             'last_cycle_had_tools': False,
         }
         config = {"recursion_limit": 80}
