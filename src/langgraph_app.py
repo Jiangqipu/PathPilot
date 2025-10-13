@@ -1893,6 +1893,29 @@ class LangGraphApp:
         except Exception:
             pass
         merged_plan = self._prune_plan_with_context(merged_plan)
+
+        subgraph_outputs = dict(state.get('subgraph_outputs') or {})
+        cfg = getattr(self, 'prefetch_cfg', {}) or {}
+        try:
+            domain_plan, domain_session, domain_outputs, domain_logs = await self.domain_runner.run(
+                analysis if isinstance(analysis, dict) else {},
+                merged_plan,
+                state_session_ctx,
+                cfg,
+            )
+        except Exception:
+            domain_plan, domain_session, domain_outputs, domain_logs = merged_plan, state_session_ctx, {}, []
+        else:
+            for line in domain_logs:
+                if line:
+                    await self._log_update('log', line, queue)
+        merged_plan = domain_plan
+        state_session_ctx = domain_session
+        if isinstance(domain_outputs, dict):
+            for key, value in domain_outputs.items():
+                if value is not None:
+                    subgraph_outputs[key] = value
+        merged_plan = self._prune_plan_with_context(merged_plan)
         plan_hints = self.plan_manager.collect_hints(merged_plan)
 
         pending_hints = []
@@ -1908,12 +1931,17 @@ class LangGraphApp:
             'executor',
             self.plan_manager.telemetry_payload(merged_plan),
         )
+        if isinstance(state_session_ctx, dict):
+            self.session_context = state_session_ctx
+
         return {
             'messages': tool_messages,
             'telemetry': telemetry_state,
             'plan': merged_plan,
             'pending_tool_hints': pending_hints,
             'last_cycle_had_tools': True,
+            'session_ctx': state_session_ctx,
+            'subgraph_outputs': subgraph_outputs,
         }
 
 
