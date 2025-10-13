@@ -3,7 +3,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.rules_registry import get_rules_registry
 
 WEEKDAY_MAP = {
     "周一": 0,
@@ -30,19 +32,6 @@ RELATIVE_DAY = {
     "后天": 2,
 }
 
-HOTEL_FEATURES = [
-    "游泳池",
-    "泳池",
-    "温泉",
-    "亲子",
-    "豪华",
-    "早餐",
-    "健身房",
-    "spa",
-]
-
-CITY_SUFFIXES = ["市", "县", "区", "州", "盟", "旗"]
-
 STATION_CITY_CACHE_KEY = "_city_cache"
 
 
@@ -57,11 +46,24 @@ class SlotAnalysis:
 class SlotFiller:
     """Rule-based intent and slot extraction to aid LangGraph planning."""
 
+    def __init__(self) -> None:
+        self._rules = get_rules_registry()
+
+    def _hotel_feature_list(self) -> Tuple[str, ...]:
+        features = self._rules.hotel_features()
+        if features:
+            return features
+        return ("游泳池", "泳池", "温泉", "亲子", "豪华", "早餐", "健身房", "spa")
+
+    def _city_suffixes(self) -> Tuple[str, ...]:
+        suffixes = self._rules.city_suffixes()
+        return suffixes if suffixes else ("市", "县", "区", "州", "盟", "旗")
+
     def _looks_like_poi_name(self, text: Optional[str]) -> bool:
         if not text:
             return False
         t = str(text)
-        suffixes = (
+        suffixes = self._rules.poi_suffixes() or (
             '站','大厦','集团','酒店','中心','广场','大学','医院','景区','公园','机场','车站','宾馆','公司','科技园',
         )
         return any(t.endswith(s) for s in suffixes) or len(t) <= 10
@@ -82,7 +84,7 @@ class SlotFiller:
         slots: Dict[str, Any] = {"query": query}
         features: List[str] = []
 
-        for feature in HOTEL_FEATURES:
+        for feature in self._hotel_feature_list():
             if feature in query:
                 features.append(feature)
         if features:
@@ -174,7 +176,7 @@ class SlotFiller:
         return None
 
     def _extract_city(self, text: str) -> Optional[str]:
-        for suffix in CITY_SUFFIXES:
+        for suffix in self._city_suffixes():
             match = re.search(rf"([\u4e00-\u9fa5]{{2,6}}{suffix})", text)
             if match:
                 return match.group(1)
@@ -500,7 +502,7 @@ class SlotFiller:
         sanitized = self._sanitize_city_field(cleaned)
         if sanitized:
             cleaned = sanitized
-        suffixes = ('风景区', '景区', '园区', '新区', '开发区', '工业区', '旅游区', '自治州', '特区', '县', '区', '市', '站')
+        suffixes = ('风景区', '景区', '园区', '新区', '开发区', '工业区', '旅游区', *self._city_suffixes(), '站')
         for suffix in suffixes:
             if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
                 cleaned = cleaned[:-len(suffix)]

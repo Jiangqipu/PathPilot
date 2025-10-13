@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | Phase 0 | 基线确认 | 提交现有代码基线，建立规划文件 | - | - | 基线 commit 完成 | ✅ |
 | Phase 1 | 动态领域注册与调度 | 1. 扩充 `config/domains.json`，声明子图模块、任务工厂与并发策略<br>2. 重构 `DomainPlanner` 与 `ParallelDomainOrchestrator`，从配置加载领域并生成任务<br>3. 定义子图接口契约，输出统一 `task_spec` | 将子图名单、任务参数、触发条件移出代码，全部位于配置 | 支持按配置生成并行任务，提升可控并发 | 单元测试覆盖新调度逻辑；运行关键集成脚本通过 | ✅ |
-| Phase 2 | 词典/规则集中治理 | 1. 构建 `RulesRegistry`，加载 `intent_rules.json` 等词典<br>2. SlotFiller 与子图引用规则接口，移除重复常量<br>3. 支持热加载或缓存刷新 | 所有触发词、POI 后缀、特征列表来源统一配置 | 统一规则后可更准确触发子图，提高计划质量，间接提升并行效率 | 新增/修改配置后行为符合预期；补充单测 | ⬜️ |
+| Phase 2 | 词典/规则集中治理 | 1. 构建 `RulesRegistry`，加载 `intent_rules.json` 等词典<br>2. SlotFiller 与子图引用规则接口，移除重复常量<br>3. 支持热加载或缓存刷新 | 所有触发词、POI 后缀、特征列表来源统一配置 | 统一规则后可更准确触发子图，提高计划质量，间接提升并行效率 | 新增/修改配置后行为符合预期；补充单测 | ✅ |
 | Phase 3 | LLM 与工具策略外置 | 1. 重构 `UnifiedLLMManager` 以配置驱动模型清单和优先级<br>2. 扩展 `tool_runtime_policy.json`，支持新子图策略与冷却/并行设置<br>3. 引入策略缓存与失效控制 | 模型列表、策略、阈值全部配置化 | 能按任务动态选择模型及并发策略 | 手动/自动测试验证模型切换与工具策略 | ⬜️ |
 | Phase 4 | 状态 Schema 与校验 | 1. 为 `session_ctx` 与 `analysis.slots` 定义 JSON Schema<br>2. 在 `ContextResolver`、`ToolRuntimeCoordinator` 操作前校验并规范化<br>3. 提供 schema 驱动的工具参数绑定验证 | 状态键值、字段名均通过 schema 约束生成 | 更稳健的状态为并发执行提供保障 | Schema 校验单测及主要流程回归 | ⬜️ |
 | Phase 5 | 回归与文档 | 1. 执行回归测试（包含公交+酒店+车票复合场景）<br>2. 更新开发文档、录入经验总结<br>3. 清理规划文件状态 | - | - | 测试通过、文档更新完毕 | ⬜️ |
@@ -29,6 +29,7 @@
 
 
 ### 阶段进度记录
+- Phase 2 完成 `RulesRegistry` 集中加载，核心模块与子图改用统一词典；`PYTHONPATH=. pytest` 全量通过。
 - Phase 1 已完成配置驱动的子图调度；在 venv 中执行 `PYTHONPATH=. pytest` 全部通过。
 
 ## 下一步

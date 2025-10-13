@@ -1,53 +1,41 @@
 from __future__ import annotations
 
-import json
-import os
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..base.subgraph import PlanProvider
+from src.rules_registry import get_rules_registry
 
 
-def _load_poi_suffixes() -> Tuple[str, ...]:
-    """Load POI suffixes from config/intent_rules.json; fallback to defaults."""
-    try:
-        cfg = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "config", "intent_rules.json")
-        )
-        if os.path.exists(cfg):
-            with open(cfg, "r", encoding="utf-8") as f:
-                payload = json.load(f) or {}
-            arr = payload.get("poi_suffixes")
-            if isinstance(arr, list) and arr:
-                return tuple(str(x) for x in arr)
-    except Exception:
-        pass
-    return (
-        "站",
-        "大厦",
-        "集团",
-        "酒店",
-        "中心",
-        "广场",
-        "大学",
-        "医院",
-        "景区",
-        "公园",
-        "机场",
-        "车站",
-        "宾馆",
-        "公司",
-        "科技园",
-    )
+_DEFAULT_POI_SUFFIXES: Tuple[str, ...] = (
+    "站",
+    "大厦",
+    "集团",
+    "酒店",
+    "中心",
+    "广场",
+    "大学",
+    "医院",
+    "景区",
+    "公园",
+    "机场",
+    "车站",
+    "宾馆",
+    "公司",
+    "科技园",
+)
 
 
-POI_SUFFIXES = _load_poi_suffixes()
+def _poi_suffixes() -> Tuple[str, ...]:
+    registry = get_rules_registry()
+    suffixes = registry.poi_suffixes()
+    return suffixes if suffixes else _DEFAULT_POI_SUFFIXES
 
 
 def _looks_like_poi_name(text: Optional[str]) -> bool:
     if not text:
         return False
     t = str(text)
-    return any(t.endswith(s) for s in POI_SUFFIXES) or len(t) <= 10
+    return any(t.endswith(s) for s in _poi_suffixes()) or len(t) <= 10
 
 
 def _sanitize_city_field(city: Optional[str]) -> Optional[str]:

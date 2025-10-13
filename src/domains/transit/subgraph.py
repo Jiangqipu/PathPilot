@@ -1,28 +1,15 @@
 from __future__ import annotations
+
 from typing import Any, Dict, List, Tuple, Set, Optional
+
 from ..base.subgraph import PlanProvider
-import os
-import json
+from src.rules_registry import get_rules_registry
 
 
-def _load_transit_triggers() -> List[str]:
-    """Load transit triggers from config/intent_rules.json if present."""
-    try:
-        cfg = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "..", "config", "intent_rules.json")
-        )
-        if os.path.exists(cfg):
-            with open(cfg, "r", encoding="utf-8") as f:
-                payload = json.load(f) or {}
-            arr = payload.get("transit_triggers")
-            if isinstance(arr, list) and arr:
-                return [str(x) for x in arr]
-    except Exception:
-        pass
-    return ["公交", "地铁", "公共交通", "换乘"]
-
-
-TRANSIT_TRIGGERS = _load_transit_triggers()
+def _transit_triggers() -> Tuple[str, ...]:
+    rules = get_rules_registry()
+    triggers = rules.transit_triggers()
+    return triggers if triggers else ("公交", "地铁", "公共交通", "换乘")
 
 
 def _norm_city(val: Optional[str]) -> Optional[str]:
@@ -42,11 +29,13 @@ class TransitSubgraph(PlanProvider):
         cat = (analysis or {}).get("category") if isinstance(analysis, dict) else None
         features = (analysis or {}).get("features", []) if isinstance(analysis, dict) else []
 
+        triggers = _transit_triggers()
+        has_direct_keyword = isinstance(q, str) and any(token in q for token in triggers)
         has_transit_feature = any(
-            isinstance(f, str) and ("公交" in f or "地铁" in f or "公共交通" in f)
+            isinstance(f, str) and any(token in f for token in triggers)
             for f in (features or [])
         )
-        if any(k in q for k in TRANSIT_TRIGGERS) or (cat in {"route", "travel_itinerary", "transit"}) or has_transit_feature:
+        if has_direct_keyword or (cat in {"route", "travel_itinerary", "transit"}) or has_transit_feature:
             return 0.8, "transit-candidate"
         return 0.0, "no-transit-signal"
 

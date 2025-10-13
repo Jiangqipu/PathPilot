@@ -3,6 +3,14 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 from ..base.subgraph import PlanProvider
+from src.rules_registry import get_rules_registry
+
+_DEFAULT_POI_SUFFIXES = ("站", "大厦", "集团", "酒店", "中心", "广场", "大学", "医院", "景区", "公园", "公司", "宾馆")
+
+
+def _poi_suffixes() -> Tuple[str, ...]:
+    suffixes = get_rules_registry().poi_suffixes()
+    return suffixes if suffixes else _DEFAULT_POI_SUFFIXES
 
 
 def _entry_ready(payload: Any) -> bool:
@@ -75,7 +83,7 @@ class LocationSubgraph(PlanProvider):
         if not text:
             return False
         sample = str(text)
-        suffixes = ("站", "大厦", "集团", "酒店", "中心", "广场", "大学", "医院", "景区", "公园", "公司", "宾馆")
+        suffixes = _poi_suffixes()
         return any(sample.endswith(suf) for suf in suffixes) or len(sample) <= 10
 
     @staticmethod
