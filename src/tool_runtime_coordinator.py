@@ -613,6 +613,48 @@ class ToolRuntimeCoordinator:
             "city_match": city_match,
         }
 
+    def _city_relaxed_match(
+        self,
+        expected_city: str,
+        primary: Dict[str, Any],
+        payload: Dict[str, Any],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        if not expected_city or not isinstance(primary, dict):
+            return False, {}
+
+        fields: List[Tuple[str, str]] = []
+
+        def _collect(source: Optional[Dict[str, Any]], prefix: str) -> None:
+            if not isinstance(source, dict):
+                return
+            for key in ("name", "formatted_address", "address", "district", "adname", "pname", "city", "cityname"):
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    fields.append((f"{prefix}.{key}", value.strip()))
+
+        _collect(primary, "primary")
+        _collect(payload, "payload")
+
+        raw_detail = primary.get("raw_detail") if isinstance(primary, dict) else None
+        if isinstance(raw_detail, dict):
+            _collect(raw_detail, "raw_detail")
+        raw_text = primary.get("raw_text") if isinstance(primary, dict) else None
+        if isinstance(raw_text, dict):
+            _collect(raw_text, "raw_text")
+
+        for field_name, text_value in fields:
+            if expected_city in text_value:
+                return True, {"matched_field": field_name}
+
+        expected_tokens = self._extract_geo_tokens(expected_city)
+        for field_name, text_value in fields:
+            for token in expected_tokens or []:
+                if token and token in text_value:
+                    return True, {"matched_field": field_name, "matched_token": token}
+
+        return False, {}
+
+
     def _extract_geo_tokens(self, text: Optional[str]) -> List[str]:
         if not text:
             return []
@@ -812,34 +854,89 @@ class ToolRuntimeCoordinator:
         geo_cache = session_context.setdefault("geo_cache", {})
         slot_key = (plan_metadata or {}).get("slot_key")
         payload = result.get("result") or {}
+
+        primary: Optional[Dict[str, Any]] = None
         entry: Optional[Dict[str, Any]] = None
         if isinstance(payload, dict):
-            if isinstance(payload.get("results"), list) and payload["results"]:
-                primary = payload["results"][0]
-                location = primary.get("location")
-                if location:
-                    city = primary.get("city") or primary.get("district") or tool_args.get("city")
+            results_list = payload.get("results")
+            if isinstance(results_list, list) and results_list:
+                candidate = results_list[0]
+                if isinstance(candidate, dict) and candidate.get("location"):
+                    primary = candidate
+                    city = candidate.get("city") or candidate.get("district") or tool_args.get("city")
                     entry = {
-                        "location": location,
-                        "name": primary.get("name"),
-                        "address": primary.get("formatted_address") or primary.get("address") or tool_args.get("address"),
+                        "location": candidate.get("location"),
+                        "name": candidate.get("name"),
+                        "address": candidate.get("formatted_address") or candidate.get("address") or tool_args.get("address"),
                         "city": self._sanitize_city(city),
-                        "source": "maps_geo",
+                        "source": candidate.get("source") or "maps_geo",
                         "quality": "high",
-                        "confidence": 0.9,
-                        "raw": primary,
+                        "raw": candidate,
                     }
             elif payload.get("location"):
+                primary = payload if isinstance(payload, dict) else None
                 entry = {
                     "location": payload.get("location"),
+                    "name": payload.get("name"),
+                    "address": payload.get("formatted_address") or payload.get("address") or tool_args.get("address"),
                     "city": self._sanitize_city(tool_args.get("city")),
-                    "source": "maps_geo",
+                    "source": payload.get("source") or "maps_geo",
                     "quality": "high",
-                    "confidence": 0.9,
                     "raw": payload,
                 }
         if not entry or not entry.get("location"):
             return
+
+        validation_meta: Dict[str, Any] = {}
+        attachments = result.get("attachments")
+        if isinstance(attachments, dict):
+            meta_candidate = attachments.get("geo_validation")
+            if isinstance(meta_candidate, dict):
+                validation_meta = meta_candidate
+
+        fallback_source = result.get("fallback_source")
+        if fallback_source:
+            entry["source"] = fallback_source
+
+        source = entry.get("source")
+        if not source and isinstance(primary, dict):
+            entry["source"] = primary.get("source") or "maps_geo"
+
+        confidence_val: Optional[float] = None
+        if isinstance(primary, dict):
+            conf = primary.get("confidence")
+            if isinstance(conf, (int, float)):
+                confidence_val = float(conf)
+        if confidence_val is None:
+            conf = entry.get("confidence")
+            if isinstance(conf, (int, float)):
+                confidence_val = float(conf)
+        if confidence_val is None:
+            confidence_val = 0.9
+        entry["confidence"] = confidence_val
+
+        match_type = validation_meta.get("city_match")
+        quality = entry.get("quality") or "high"
+        if match_type == "soft":
+            quality = "medium"
+            cap = validation_meta.get("confidence_cap")
+            try:
+                cap_value = float(cap)
+            except (TypeError, ValueError):
+                cap_value = 0.6
+            entry["confidence"] = min(entry["confidence"], cap_value)
+        entry["quality"] = quality
+        if validation_meta:
+            entry.setdefault("validation", dict(validation_meta))
+
+        min_conf = validation_meta.get("confidence_min")
+        try:
+            min_conf_value = float(min_conf)
+        except (TypeError, ValueError):
+            min_conf_value = 0.4
+        if entry["confidence"] < min_conf_value:
+            return
+
         existing = None
         if slot_key:
             existing = geo_cache.get(slot_key)
@@ -1300,20 +1397,53 @@ class ToolRuntimeCoordinator:
         if not candidate_city:
             candidate_city = self._sanitize_city(payload.get("city"))
 
+        attachments = geo_result.setdefault("attachments", {})
+        validation_meta = attachments.setdefault("geo_validation", {})
+        if expected_city:
+            validation_meta["expected_city"] = expected_city
+        if candidate_city:
+            validation_meta["candidate_city"] = candidate_city
+
+        match_type = "unknown"
         if expected_city and candidate_city:
-            if not (
+            if (
                 candidate_city == expected_city
                 or expected_city in candidate_city
                 or candidate_city in expected_city
             ):
-                failure = dict(geo_result)
-                failure.update({
-                    "success": False,
-                    "error_type": "GEO_COMMON_SENSE_FAILURE",
-                    "error": f"定位结果城市({candidate_city}) 与期望城市({expected_city}) 不匹配",
-                    "original_result": geo_result,
-                })
-                return failure
+                match_type = "exact"
+            else:
+                relaxed, relaxed_meta = self._city_relaxed_match(expected_city, primary, payload)
+                if relaxed:
+                    match_type = "soft"
+                    if relaxed_meta:
+                        validation_meta.setdefault("notes", {}).setdefault("city_soft_match", relaxed_meta)
+                else:
+                    validation_meta["city_match"] = "mismatch"
+                    failure = dict(geo_result)
+                    failure.update({
+                        "success": False,
+                        "error_type": "GEO_COMMON_SENSE_FAILURE",
+                        "error": f"定位结果城市({candidate_city}) 与期望城市({expected_city}) 不匹配",
+                        "original_result": geo_result,
+                    })
+                    return failure
+        elif expected_city:
+            relaxed, relaxed_meta = self._city_relaxed_match(expected_city, primary, payload)
+            if relaxed:
+                match_type = "soft"
+                if relaxed_meta:
+                    validation_meta.setdefault("notes", {}).setdefault("city_soft_match", relaxed_meta)
+        else:
+            match_type = "exact"
+
+        validation_meta["city_match"] = match_type
+        if match_type == "soft":
+            validation_meta["status"] = "relaxed"
+        elif match_type == "exact":
+            validation_meta["status"] = "exact"
+        else:
+            validation_meta["status"] = "unknown"
 
         return geo_result
 
