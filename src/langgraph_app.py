@@ -736,6 +736,26 @@ class LangGraphApp:
                 more = len(pending_hints) - 3
                 suffix = f" (+{more} 项)" if more > 0 else ''
                 log_lines.append(f"  -> 计划提示: {show}{suffix}")
+        
+        # 收集必要项（metadata.required=True 且未完成），作为强提示并在必要时自动触发
+        required_pending = []
+        for it in state.get('plan', []) or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get('status') == self.plan_manager.STATUS_SUCCEEDED:
+                continue
+            md = it.get('metadata') or {}
+            if md.get('required') is True:
+                required_pending.append(it)
+        if required_pending:
+            for it in required_pending[:3]:
+                try:
+                    _args = it.get('args', {}) if isinstance(it.get('args'), dict) else {}
+                    _tool = (it.get('tool') or '').replace('__','.')
+                    pending_hints.append(f"必要任务：调用 {_tool}，参数 {json.dumps(_args, ensure_ascii=False)}")
+                except Exception:
+                    pass
+
         tools_for_llm = self._sorted_tools_for_llm(category)
         response = await self.llm_manager.tool_router_completion(
             messages=state['messages'] + hint_messages,
