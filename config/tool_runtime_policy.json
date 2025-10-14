@@ -25,7 +25,13 @@
           "target": "amap__maps_text_search",
           "arg_mapper": "geo_to_text"
         }
-      ]
+      ],
+      "llm_disambiguation": {
+        "enabled": true,
+        "confidence_threshold": 0.6,
+        "max_candidates": 5,
+        "temperature": 0.0
+      }
     },
     "amap__maps_text_search": {
       "context_handlers": [

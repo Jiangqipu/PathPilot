@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Set, TYPE_CHECKING
 import re
 
 from src.multi_mcp_manager import MultiMCPManager
+
+if TYPE_CHECKING:
+    from src.unified_llm_manager import UnifiedLLMManager
 
 
 @dataclass(frozen=True)
@@ -30,8 +34,9 @@ class ToolRuntimeCoordinator:
 
     DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "tool_runtime_policy.json"
 
-    def __init__(self, mcp_manager: MultiMCPManager, config_path: Optional[Path] = None) -> None:
+    def __init__(self, mcp_manager: MultiMCPManager, config_path: Optional[Path] = None, llm_manager: Optional["UnifiedLLMManager"] = None) -> None:
         self.mcp_manager = mcp_manager
+        self._llm_manager = llm_manager
         self._config = self._load_config(config_path)
         self._tool_profiles: Dict[str, Dict[str, Any]] = self._config.get("tools", {})
         self._disabled_tools = set(self._config.get("general", {}).get("disabled_tools", []))
@@ -325,27 +330,471 @@ class ToolRuntimeCoordinator:
         result: Dict[str, Any],
         plan_metadata: Dict[str, Any],
     ) -> Dict[str, Any]:
-        original_query = tool_args.get("address") or tool_args.get("keywords") or ""
-        validated = self._validate_geo_result_with_common_sense(original_query, result)
+        profile = self._tool_profiles.get(tool_full_name) or {}
+        original_query = str(tool_args.get("address") or tool_args.get("keywords") or "").strip()
+        validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
         if validated.get("success"):
             return validated
         if validated.get("error_type") != "GEO_COMMON_SENSE_FAILURE":
             return validated
 
-        fallback_args = {"keywords": original_query, "citylimit": False}
-        if "city" in tool_args:
-            fallback_args["city"] = tool_args["city"]
-            if plan_metadata.get("force_citylimit"):
-                fallback_args["citylimit"] = True
-        fallback_result = await self.mcp_manager.call_tool("amap", "maps_text_search", fallback_args)
-        if fallback_result.get("success"):
-            fallback_result["intelligent_fallback"] = True
-            fallback_result["fallback_reason"] = validated.get("error")
-            fallback_result["original_geo_result"] = validated.get("original_result")
-            fallback_signature = self._make_signature("amap__maps_text_search", fallback_args)
-            self._completed_signatures.add(fallback_signature)
-            return fallback_result
-        return validated
+        fallback_args = self._make_geo_text_search_args(original_query, tool_args, plan_metadata)
+        if not fallback_args:
+            return validated
+
+        expectation = self._collect_geo_expectation(tool_args, plan_metadata, original_query)
+        structured = await self._structured_geo_filter(fallback_args, expectation, profile)
+
+        attachments: Dict[str, Any] = {
+            "text_search_args": fallback_args,
+            "structured_status": structured.get("status"),
+        }
+        if structured.get("text_result"):
+            attachments["text_search_result"] = structured["text_result"].get("result")
+        if structured.get("error"):
+            attachments["structured_error"] = structured.get("error")
+
+        status = structured.get("status")
+        if status == "matched":
+            candidate = structured.get("candidate") or {}
+            metadata = structured.get("metadata") or {}
+            if metadata:
+                attachments["structured_decision"] = metadata
+            reason = validated.get("error") or structured.get("reason") or "STRUCTURED_FILTER_MATCH"
+            strategy = structured.get("strategy") or "structured_filter"
+            return self._build_geo_result_from_detail(result, candidate, strategy, reason, attachments)
+
+        candidates = structured.get("candidates") if status == "candidates" else []
+        if candidates:
+            attachments["structured_candidates"] = [self._compress_geo_candidate(c) for c in candidates]
+
+        geo_policy = profile.get("llm_disambiguation") or {}
+        if status == "candidates" and candidates and self._llm_manager and geo_policy.get("enabled", True):
+            selected, llm_meta = await self._llm_geo_select(original_query, expectation, candidates, geo_policy)
+            attachments["llm_decision"] = llm_meta
+            if selected:
+                reason = validated.get("error") or "LLM_DISAMBIGUATION_SUCCESS"
+                return self._build_geo_result_from_detail(result, selected, "llm_disambiguation", reason, attachments)
+
+        failure = dict(validated)
+        failure["fallback_attempted"] = True
+        failure["fallback_source"] = "amap__maps_text_search"
+        failure["fallback_args"] = fallback_args
+        failure.setdefault("error_type", "GEO_COMMON_SENSE_FAILURE")
+        failure.setdefault("error", validated.get("error") or "GEO_FALLBACK_UNRESOLVED")
+        if attachments:
+            failure.setdefault("attachments", {})["geo_fallback"] = attachments
+        return failure
+
+    def _make_geo_text_search_args(
+        self,
+        original_query: str,
+        tool_args: Dict[str, Any],
+        plan_metadata: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        keywords = str(tool_args.get("address") or tool_args.get("keywords") or original_query or "").strip()
+        if not keywords:
+            return None
+        args: Dict[str, Any] = {"keywords": keywords}
+        city = tool_args.get("city")
+        if city:
+            args["city"] = city
+            args["citylimit"] = bool(plan_metadata.get("force_citylimit"))
+        else:
+            args["citylimit"] = False
+        return args
+
+    def _collect_geo_expectation(
+        self,
+        tool_args: Dict[str, Any],
+        plan_metadata: Dict[str, Any],
+        original_query: str,
+    ) -> Dict[str, Any]:
+        slot_key = (plan_metadata or {}).get("slot_key")
+        address_text = str(tool_args.get("address") or tool_args.get("keywords") or original_query or "")
+        tokens = self._extract_geo_tokens(address_text)
+        expected_city = self._sanitize_city(tool_args.get("city") or plan_metadata.get("expected_city"))
+        expected_adcode = None
+        if plan_metadata.get("expected_adcode"):
+            expected_adcode = str(plan_metadata.get("expected_adcode")).strip()
+        return {
+            "slot_key": slot_key,
+            "address_text": address_text,
+            "tokens": tokens,
+            "expected_city": expected_city,
+            "expected_adcode": expected_adcode,
+        }
+
+    async def _structured_geo_filter(
+        self,
+        fallback_args: Dict[str, Any],
+        expectation: Dict[str, Any],
+        profile: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        policy = profile.get("llm_disambiguation") or {}
+        limit_raw = policy.get("max_candidates") or profile.get("structured_filter", {}).get("max_candidates") or 5
+        try:
+            limit = max(1, min(int(limit_raw), 8))
+        except Exception:
+            limit = 5
+
+        text_result = await self.mcp_manager.call_tool("amap", "maps_text_search", fallback_args)
+        if not text_result.get("success"):
+            return {
+                "status": "error",
+                "text_result": text_result,
+                "error": text_result.get("error") or text_result.get("error_type"),
+            }
+
+        payload = text_result.get("result") or {}
+        pois = payload.get("pois")
+        if not isinstance(pois, list) or not pois:
+            return {"status": "no_candidates", "text_result": text_result}
+
+        trimmed = [p for p in pois if isinstance(p, dict)][:limit]
+        detail_inputs = []
+        for poi in trimmed:
+            poi_id = poi.get("id") or poi.get("poiId") or poi.get("poiid")
+            if not poi_id:
+                continue
+            detail_inputs.append((poi, {"id": poi_id}))
+
+        candidates: List[Dict[str, Any]] = []
+        if detail_inputs:
+            tasks = [self.mcp_manager.call_tool("amap", "maps_search_detail", args) for _, args in detail_inputs]
+            detail_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for (poi, _), raw in zip(detail_inputs, detail_results):
+                if isinstance(raw, Exception):
+                    detail_result = {"success": False, "error_type": "CLIENT_EXCEPTION", "error": repr(raw)}
+                else:
+                    detail_result = raw
+                candidate = self._build_candidate_snapshot(poi, detail_result, expectation)
+                if candidate.get("match") and candidate.get("location"):
+                    return {
+                        "status": "matched",
+                        "candidate": candidate,
+                        "strategy": "structured_filter",
+                        "reason": "STRUCTURED_CITY_MATCH",
+                        "metadata": {"detail_success": detail_result.get("success")},
+                        "text_result": text_result,
+                    }
+                candidates.append(candidate)
+        else:
+            for poi in trimmed:
+                candidates.append(self._build_candidate_snapshot(poi, None, expectation))
+
+        return {"status": "candidates", "candidates": candidates, "text_result": text_result}
+
+    def _build_candidate_snapshot(
+        self,
+        poi: Dict[str, Any],
+        detail_result: Optional[Dict[str, Any]],
+        expectation: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        detail_entry = None
+        detail_payload = None
+        if isinstance(detail_result, dict):
+            detail_payload = detail_result.get("result")
+            if detail_result.get("success"):
+                detail_entry = self._extract_detail_entry(detail_payload)
+
+        candidate_id = poi.get("id") or poi.get("poiId") or poi.get("poiid")
+        if candidate_id is not None:
+            candidate_id = str(candidate_id)
+
+        location = None
+        if isinstance(detail_entry, dict):
+            location = detail_entry.get("location")
+        if not location and isinstance(poi.get("location"), str):
+            location = poi.get("location")
+
+        city = None
+        for source in (detail_entry, poi):
+            if isinstance(source, dict):
+                for key in ("city", "cityname", "district", "adname", "pname"):
+                    value = self._sanitize_city(source.get(key))
+                    if value:
+                        city = value
+                        break
+            if city:
+                break
+
+        adcode = None
+        if isinstance(detail_entry, dict):
+            adcode = detail_entry.get("adcode") or detail_entry.get("citycode")
+        if not adcode:
+            adcode = poi.get("adcode")
+
+        address = None
+        if isinstance(detail_entry, dict):
+            address = detail_entry.get("formatted_address") or detail_entry.get("address")
+        if not address:
+            address = poi.get("address")
+
+        match, match_context = self._detail_matches_expectation(detail_entry, poi, expectation)
+        confidence = 0.9 if match_context.get("city_match") else (0.5 if location else 0.2)
+
+        return {
+            "id": candidate_id,
+            "name": (detail_entry.get("name") if isinstance(detail_entry, dict) else None) or poi.get("name"),
+            "address": address,
+            "city": city,
+            "adcode": adcode,
+            "location": location,
+            "type": (detail_entry.get("type") if isinstance(detail_entry, dict) else None) or poi.get("type"),
+            "detail_entry": detail_entry,
+            "detail_payload": detail_payload if isinstance(detail_payload, dict) else None,
+            "detail_result": detail_result if isinstance(detail_result, dict) else None,
+            "text_entry": poi,
+            "match": match,
+            "match_context": match_context,
+            "confidence": confidence,
+        }
+
+    def _extract_detail_entry(self, payload: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(payload, dict):
+            pois = payload.get("pois")
+            if isinstance(pois, list) and pois:
+                first = pois[0]
+                if isinstance(first, dict):
+                    return first
+            if payload.get("location"):
+                return payload
+        return None
+
+    def _detail_matches_expectation(
+        self,
+        detail_entry: Optional[Dict[str, Any]],
+        poi_entry: Dict[str, Any],
+        expectation: Dict[str, Any],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        reasons: List[str] = []
+        candidate_city = None
+        for source in (detail_entry, poi_entry):
+            if isinstance(source, dict):
+                for key in ("city", "cityname", "district", "adname", "pname"):
+                    value = self._sanitize_city(source.get(key))
+                    if value:
+                        candidate_city = value
+                        break
+            if candidate_city:
+                break
+
+        expected_city = expectation.get("expected_city")
+        city_match = False
+        if expected_city and candidate_city:
+            if candidate_city == expected_city or expected_city in candidate_city or candidate_city in expected_city:
+                reasons.append("city_match")
+                city_match = True
+
+        token_hit = None
+        combined_fields: List[str] = []
+        for source in (detail_entry, poi_entry):
+            if isinstance(source, dict):
+                combined_fields.extend([
+                    source.get("name"),
+                    source.get("address"),
+                    source.get("formatted_address"),
+                    source.get("type"),
+                    source.get("pname"),
+                    source.get("adname"),
+                ])
+        combined_text = " ".join(str(field) for field in combined_fields if isinstance(field, str))
+        for token in expectation.get("tokens") or []:
+            if token and token in combined_text:
+                reasons.append(f"token:{token}")
+                token_hit = token
+                break
+
+        return bool(reasons), {
+            "candidate_city": candidate_city,
+            "reasons": reasons,
+            "token_match": token_hit,
+            "city_match": city_match,
+        }
+
+    def _extract_geo_tokens(self, text: Optional[str]) -> List[str]:
+        if not text:
+            return []
+        tokens: List[str] = []
+        for match in re.findall(r"[一-龥]{2,6}", str(text)):
+            if match not in tokens:
+                tokens.append(match)
+        return tokens
+
+    def _compress_geo_candidate(self, candidate: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": candidate.get("id"),
+            "name": candidate.get("name"),
+            "address": candidate.get("address"),
+            "city": candidate.get("city"),
+            "adcode": candidate.get("adcode"),
+            "location": candidate.get("location"),
+            "confidence": candidate.get("confidence"),
+            "match_context": candidate.get("match_context"),
+        }
+
+    def _build_geo_result_from_detail(
+        self,
+        original_result: Dict[str, Any],
+        candidate: Dict[str, Any],
+        strategy: str,
+        reason: str,
+        attachments: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        location = candidate.get("location")
+        if not location:
+            return original_result
+
+        detail_entry = candidate.get("detail_entry") or {}
+        text_entry = candidate.get("text_entry") or {}
+
+        name = candidate.get("name")
+        if not name and isinstance(detail_entry, dict):
+            name = detail_entry.get("name")
+        if not name and isinstance(text_entry, dict):
+            name = text_entry.get("name")
+
+        address = candidate.get("address")
+        if not address and isinstance(detail_entry, dict):
+            address = detail_entry.get("formatted_address") or detail_entry.get("address")
+        if not address and isinstance(text_entry, dict):
+            address = text_entry.get("address")
+
+        city = candidate.get("city")
+        if not city and isinstance(detail_entry, dict):
+            city = self._sanitize_city(detail_entry.get("city") or detail_entry.get("cityname"))
+        if not city and isinstance(text_entry, dict):
+            city = self._sanitize_city(text_entry.get("city") or text_entry.get("cityname"))
+
+        normalized = {
+            "id": candidate.get("id"),
+            "name": name,
+            "location": location,
+            "formatted_address": address,
+            "address": address,
+            "city": city,
+            "adcode": candidate.get("adcode"),
+            "source": strategy,
+            "confidence": candidate.get("confidence"),
+            "raw_detail": candidate.get("detail_payload"),
+            "raw_text": text_entry,
+        }
+
+        payload = {
+            "results": [normalized],
+            "fallback_strategy": strategy,
+        }
+
+        updated = dict(original_result)
+        updated["success"] = True
+        updated["result"] = payload
+        updated["fallback_used"] = True
+        updated["fallback_source"] = strategy
+        updated["fallback_reason"] = reason
+        updated["selected_candidate"] = {
+            "id": candidate.get("id"),
+            "name": name,
+            "city": city,
+            "location": location,
+            "adcode": candidate.get("adcode"),
+            "confidence": candidate.get("confidence"),
+        }
+        updated.pop("error", None)
+        updated.pop("error_details", None)
+        updated.pop("error_type", None)
+        if attachments:
+            updated.setdefault("attachments", {})["geo_fallback"] = attachments
+        return updated
+
+    async def _llm_geo_select(
+        self,
+        original_query: str,
+        expectation: Dict[str, Any],
+        candidates: List[Dict[str, Any]],
+        llm_cfg: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        manager = self._llm_manager
+        if not manager:
+            return None, {"status": "unavailable"}
+
+        payload = {
+            "query": original_query,
+            "expected_city": expectation.get("expected_city"),
+            "slot_key": expectation.get("slot_key"),
+            "candidates": [
+                {
+                    "id": c.get("id"),
+                    "name": c.get("name"),
+                    "address": c.get("address"),
+                    "city": c.get("city"),
+                    "adcode": c.get("adcode"),
+                    "location": c.get("location"),
+                    "confidence": c.get("confidence"),
+                    "match_context": c.get("match_context"),
+                }
+                for c in candidates
+            ],
+        }
+
+        user_prompt = json.dumps(payload, ensure_ascii=False, indent=2)
+        instruction = (
+            "请根据候选POI信息选择最符合用户描述的地点。必须返回JSON，"
+            "包含字段 selected_id(字符串或null)、selected_location(经纬度字符串或null)、confidence(0-1之间数字)、reason(简短中文)。"
+        )
+
+        try:
+            response = await manager.structured_decision(
+                system_prompt="你是地图定位分析助手，负责从候选POI中做出最合理的选择。",
+                user_content=f"{instruction}\n{user_prompt}",
+                temperature=float(llm_cfg.get("temperature", 0)),
+            )
+        except Exception as exc:
+            return None, {"status": "error", "error": str(exc)}
+
+        if not isinstance(response, dict):
+            return None, {"status": "invalid_payload"}
+
+        selected_id = response.get("selected_id") or response.get("id")
+        confidence = response.get("confidence")
+        if isinstance(confidence, str):
+            try:
+                confidence = float(confidence)
+            except ValueError:
+                confidence = None
+        if not isinstance(confidence, (int, float)):
+            confidence = 0.0
+
+        threshold = float(llm_cfg.get("confidence_threshold", 0.6) or 0.0)
+        meta = {
+            "raw_response": response,
+            "confidence": confidence,
+            "threshold": threshold,
+            "reason": response.get("reason"),
+        }
+
+        if not selected_id:
+            meta["status"] = "no_selection"
+            return None, meta
+
+        candidate = next((c for c in candidates if c.get("id") == selected_id), None)
+        if not candidate:
+            meta["status"] = "id_not_found"
+            return None, meta
+
+        if confidence < threshold:
+            meta["status"] = "low_confidence"
+            return None, meta
+
+        selected = dict(candidate)
+        selected["confidence"] = confidence
+        selected_location = response.get("selected_location")
+        if isinstance(selected_location, str) and selected_location:
+            selected["location"] = selected.get("location") or selected_location
+
+        meta["status"] = "selected"
+        return selected, meta
+
 
     # ------------------------------------------------------------------
     # Context handlers
@@ -716,61 +1165,87 @@ class ToolRuntimeCoordinator:
                 return new_result, signature
         return result, None
 
-    def _validate_geo_result_with_common_sense(self, query: dict, geo_result: dict) -> dict:
-        # removed: pass-through
-        return geo_result
+    def _validate_geo_result_with_common_sense(
+        self,
+        tool_args: Dict[str, Any],
+        plan_metadata: Dict[str, Any],
+        geo_result: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not isinstance(geo_result, dict):
+            return {
+                "success": False,
+                "error_type": "GEO_COMMON_SENSE_FAILURE",
+                "error": "GEO_RESULT_INVALID",
+                "original_result": geo_result,
+            }
+        if not geo_result.get("success"):
+            return geo_result
 
-    def _extract_province_and_institution(self, query: str) -> Tuple[Optional[str], Optional[str], bool]:
-        import re
+        payload = geo_result.get("result")
+        if not isinstance(payload, dict):
+            failure = dict(geo_result)
+            failure.update({
+                "success": False,
+                "error_type": "GEO_COMMON_SENSE_FAILURE",
+                "error": "GEO_RESULT_INVALID_PAYLOAD",
+                "original_result": geo_result,
+            })
+            return failure
 
-        province_patterns = {
-            "河南": "郑州",
-            "北京": "北京",
-            "上海": "上海",
-            "广东": "广州",
-            "江苏": "南京",
-            "浙江": "杭州",
-            "山东": "济南",
-            "四川": "成都",
-            "湖北": "武汉",
-            "湖南": "长沙",
-            "陕西": "西安",
-            "重庆": "重庆",
-            "天津": "天津",
-            "辽宁": "沈阳",
-            "吉林": "长春",
-            "黑龙江": "哈尔滨",
-        }
+        primary: Optional[Dict[str, Any]] = None
+        results = payload.get("results")
+        if isinstance(results, list) and results:
+            first = results[0]
+            if isinstance(first, dict):
+                primary = first
+        if primary is None and payload.get("location"):
+            primary = payload
+        if not isinstance(primary, dict):
+            failure = dict(geo_result)
+            failure.update({
+                "success": False,
+                "error_type": "GEO_COMMON_SENSE_FAILURE",
+                "error": "GEO_RESULT_MISSING_PRIMARY",
+                "original_result": geo_result,
+            })
+            return failure
 
-        provincial_institutions = [
-            "省政府",
-            "省委",
-            "省人大",
-            "省政协",
-            "省法院",
-            "省检察院",
-            "日报",
-            "晚报",
-            "电视台",
-            "广播电台",
-            "出版社",
-            "大学",
-            "省医院",
-            "省博物馆",
-            "省图书馆",
-            "省体育馆",
-        ]
+        location = primary.get("location")
+        if not isinstance(location, str) or not location.strip():
+            failure = dict(geo_result)
+            failure.update({
+                "success": False,
+                "error_type": "GEO_COMMON_SENSE_FAILURE",
+                "error": "GEO_RESULT_MISSING_LOCATION",
+                "original_result": geo_result,
+            })
+            return failure
 
-        detected_province = None
-        expected_city = None
-        for province, capital in province_patterns.items():
-            if province in query:
-                detected_province = province
-                expected_city = capital
+        expected_city = self._sanitize_city(tool_args.get("city") or plan_metadata.get("expected_city"))
+        candidate_city: Optional[str] = None
+        for key in ("city", "cityname", "district", "adname", "pname"):
+            candidate_city = self._sanitize_city(primary.get(key))
+            if candidate_city:
                 break
+        if not candidate_city:
+            candidate_city = self._sanitize_city(payload.get("city"))
 
-        is_provincial_institution = any(inst in query for inst in provincial_institutions)
-        return detected_province, expected_city, is_provincial_institution
+        if expected_city and candidate_city:
+            if not (
+                candidate_city == expected_city
+                or expected_city in candidate_city
+                or candidate_city in expected_city
+            ):
+                failure = dict(geo_result)
+                failure.update({
+                    "success": False,
+                    "error_type": "GEO_COMMON_SENSE_FAILURE",
+                    "error": f"定位结果城市({candidate_city}) 与期望城市({expected_city}) 不匹配",
+                    "original_result": geo_result,
+                })
+                return failure
+
+        return geo_result
 
 
 __all__ = ["ToolRuntimeCoordinator", "RepetitionPolicy"]

@@ -91,6 +91,150 @@ class UnifiedLLMManager:
                 else: print(f"❌ 无效选择，请输入 1 到 {len(self.available_models)} 之间的数字。")
             except (ValueError, IndexError): print("❌ 无效输入，请输入一个数字。")
 
+    async def structured_intent_completion(self, *, query: str, session: Optional[Dict[str, Any]], prompt_config: Dict[str, Any], history: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
+        if not self.current_model:
+            self.auto_select_default_model()
+        if not self.current_model:
+            return None
+        prompt_cfg = prompt_config or {}
+        system_prompt = prompt_cfg.get('system')
+        user_template = prompt_cfg.get('user_template') or "Query: {{query}}\nSession: {{session_summary}}\nRespond with JSON."
+        session_summary = self._summarize_session(session)
+        user_content = user_template.replace('{{query}}', query).replace('{{session_summary}}', session_summary)
+        messages: List[Dict[str, Any]] = []
+        if system_prompt:
+            messages.append({'role': 'system', 'content': system_prompt})
+        if history:
+            summary = self._summarize_history(history)
+            if summary:
+                messages.append({'role': 'system', 'content': summary})
+        messages.append({'role': 'user', 'content': user_content})
+        provider = self.current_model.provider
+        temperature = prompt_cfg.get('temperature', 0)
+        try:
+            if provider in {'openai', 'deepseek'}:
+                client = self.clients.get(provider)
+                if not client:
+                    return None
+                response = await client.chat.completions.create(
+                    model=self.current_model.model_id,
+                    messages=messages,
+                    temperature=temperature,
+                )
+                content = response.choices[0].message.content or ''
+            elif provider == 'qwen':
+                response = dashscope.Generation.call(
+                    model=self.current_model.model_id,
+                    messages=messages,
+                    result_format='message',
+                    temperature=temperature,
+                )
+                if not (response and getattr(response, 'output', None) and response.output.choices):
+                    return None
+                content = response.output.choices[0].message.content or ''
+            else:
+                return None
+        except Exception as exc:
+            print(f"❌ structured_intent_completion error: {exc}")
+            return None
+        return self._extract_json_payload(content)
+
+    async def structured_decision(self, system_prompt: str, user_content: str, temperature: float = 0.0) -> Optional[Dict[str, Any]]:
+        if not self.current_model:
+            self.auto_select_default_model()
+        if not self.current_model:
+            return None
+        provider = self.current_model.provider
+        messages = []
+        if system_prompt:
+            messages.append({'role': 'system', 'content': system_prompt})
+        messages.append({'role': 'user', 'content': user_content})
+        try:
+            if provider in {'openai', 'deepseek'}:
+                client = self.clients.get(provider)
+                if not client:
+                    return None
+                response = await client.chat.completions.create(
+                    model=self.current_model.model_id,
+                    messages=messages,
+                    temperature=temperature,
+                )
+                content = response.choices[0].message.content or ''
+            elif provider == 'qwen':
+                response = dashscope.Generation.call(
+                    model=self.current_model.model_id,
+                    messages=messages,
+                    result_format='message',
+                    temperature=temperature,
+                )
+                if not (response and getattr(response, 'output', None) and response.output.choices):
+                    return None
+                content = response.output.choices[0].message.content or ''
+            else:
+                return None
+        except Exception as exc:
+            print(f"❌ structured_decision error: {exc}")
+            return None
+        return self._extract_json_payload(content)
+
+
+    def _summarize_history(self, history: Optional[List[Any]]) -> str:
+        if not history:
+            return ''
+        snippets: List[str] = []
+        for msg in history[-4:]:
+            content = getattr(msg, 'content', None)
+            if isinstance(content, str) and content.strip():
+                snippets.append(content.strip()[:80])
+        if not snippets:
+            return ''
+        return '最近对话摘要: ' + ' | '.join(snippets)
+
+    def _summarize_session(self, session: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(session, dict):
+            return '{}'
+        summary: Dict[str, Any] = {}
+        last_weather = session.get('last_weather_city')
+        if last_weather:
+            summary['last_weather_city'] = last_weather
+        geo = session.get('geo_cache') if isinstance(session.get('geo_cache'), dict) else None
+        if isinstance(geo, dict):
+            geo_summary: Dict[str, Any] = {}
+            for key in ('origin', 'destination'):
+                entry = geo.get(key)
+                if isinstance(entry, dict):
+                    geo_summary[key] = {k: entry.get(k) for k in ('city', 'name', 'location') if entry.get(k)}
+            if geo_summary:
+                summary['geo'] = geo_summary
+        station_codes = session.get('station_codes')
+        if isinstance(station_codes, dict) and station_codes:
+            summary['station_codes'] = list(sorted(station_codes.keys()))[:4]
+        try:
+            return json.dumps(summary, ensure_ascii=False)
+        except Exception:
+            return '{}'
+
+    def _extract_json_payload(self, text: str) -> Optional[Dict[str, Any]]:
+        if not text:
+            return None
+        candidate = text.strip()
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        match = re.search(r'\{.*\}', candidate, re.DOTALL)
+        if match:
+            snippet = match.group(0)
+            try:
+                parsed = json.loads(snippet)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                return None
+        return None
+
     def _format_messages_for_api(self, messages: List[BaseMessage]) -> List[Dict[str, Any]]:
         """[已修复] 健壮地处理 tool_calls，无论其为对象还是字典。"""
         formatted = []
