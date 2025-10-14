@@ -1006,12 +1006,78 @@ class ToolRuntimeCoordinator:
         if city_key:
             city_cache[city_key] = records
 
-        if slot_key and slot_key not in station_map:
-            chosen = self._select_station_for_slot(records, city_key)
-            if chosen:
-                station_map[slot_key] = chosen["station_code"]
-                slot_meta = station_map.setdefault("_slot_meta", {})
-                slot_meta[slot_key] = chosen
+        assigned_slot = slot_key or self._infer_station_slot(city_key, session_context)
+        if assigned_slot:
+            self._assign_station_slot(station_map, assigned_slot, records, city_key)
+
+
+
+
+    def _assign_station_slot(
+        self,
+        station_map: Dict[str, Any],
+        slot_key: Optional[str],
+        records: List[Dict[str, str]],
+        city_key: Optional[str],
+    ) -> None:
+        if not slot_key or station_map.get(slot_key):
+            return
+        chosen = self._select_station_for_slot(records, city_key) if records else None
+        if not chosen and records:
+            chosen = records[0]
+        if not chosen:
+            return
+        code = chosen.get("station_code")
+        if not code:
+            return
+        station_map[slot_key] = code
+        slot_meta = station_map.setdefault("_slot_meta", {})
+        slot_meta[slot_key] = chosen
+        label = chosen.get("station_name")
+        if isinstance(label, str) and label.strip():
+            station_map.setdefault(f"{slot_key}_station", label.strip())
+
+    def _infer_station_slot(
+        self,
+        city_key: Optional[str],
+        session_context: Dict[str, Any],
+    ) -> Optional[str]:
+        if not city_key or not isinstance(session_context, dict):
+            return None
+        geo_cache = session_context.get("geo_cache")
+        if isinstance(geo_cache, dict):
+            for slot in ("origin", "destination"):
+                entry = geo_cache.get(slot)
+                candidate_city = self._extract_geo_entry_city(entry)
+                if candidate_city and self._city_matches(city_key, candidate_city):
+                    return slot
+        station_codes = session_context.get("station_codes")
+        if isinstance(station_codes, dict):
+            slot_meta = station_codes.get("_slot_meta")
+            if isinstance(slot_meta, dict):
+                for slot, meta in slot_meta.items():
+                    candidate_city = None
+                    if isinstance(meta, dict):
+                        candidate_city = self._sanitize_city(meta.get("station_name"))
+                    if candidate_city and self._city_matches(city_key, candidate_city):
+                        return slot
+        return None
+
+    def _extract_geo_entry_city(self, entry: Any) -> Optional[str]:
+        if not isinstance(entry, dict):
+            return None
+        for key in ("city", "district", "adname", "pname", "name", "address"):
+            value = entry.get(key)
+            if isinstance(value, str):
+                normalized = self._sanitize_city(value)
+                if normalized:
+                    return normalized
+        return None
+
+    def _city_matches(self, target: str, candidate: str) -> bool:
+        if not target or not candidate:
+            return False
+        return target == candidate or target in candidate or candidate in target
 
     def _sanitize_city(self, city: Any) -> Optional[str]:
         if not city:
