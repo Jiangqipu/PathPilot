@@ -1236,6 +1236,56 @@ class LangGraphApp:
         if queue:
             await asyncio.sleep(0.1)
         plan_snapshot = list(state.get('plan', []))
+        # DAG就绪性检查：当计划项存在 metadata.depends_on（依赖项）时，仅允许“依赖已完成”的调用进入本批次
+        def _deps_satisfied(item: Optional[Dict[str, Any]], snapshot: List[Dict[str, Any]]) -> tuple[bool, list[str]]:
+            if not isinstance(item, dict):
+                return True, []
+            md = item.get('metadata') or {}
+            depends = md.get('depends_on')
+            if not depends:
+                return True, []
+            if not isinstance(depends, (list, tuple)):
+                depends = [depends]
+            missing: list[str] = []
+            for dep in depends:
+                # 支持三种形式：字符串tool名、完整签名、对象{tool,args}
+                dep_tool = None; dep_args = None; dep_sig = None
+                if isinstance(dep, str):
+                    if '|' in dep:
+                        dep_sig = dep
+                    else:
+                        dep_tool = dep
+                elif isinstance(dep, dict):
+                    dep_tool = dep.get('tool')
+                    dep_args = dep.get('args') if isinstance(dep.get('args'), dict) else None
+                # 遍历快照判断是否存在“已完成”的依赖
+                ok = False
+                for it in snapshot:
+                    if not isinstance(it, dict):
+                        continue
+                    if it.get('status') != self.plan_manager.STATUS_SUCCEEDED:
+                        continue
+                    if dep_sig:
+                        # 粗放签名匹配：工具名一致且参数为子集
+                        tool, _, payload = dep_sig.partition('|')
+                        if tool and it.get('tool') == tool:
+                            try:
+                                import json as _json
+                                exp = _json.loads(payload) if payload else {}
+                            except Exception:
+                                exp = {}
+                            if self._args_subset(exp, it.get('args') or {}):
+                                ok = True; break
+                    else:
+                        if dep_tool and it.get('tool') != dep_tool:
+                            continue
+                        if dep_args is not None and not self._args_subset(dep_args, it.get('args') or {}):
+                            continue
+                        ok = True; break
+                if not ok:
+                    label = dep_sig or (dep_tool or 'unknown')
+                    missing.append(str(label))
+            return (len(missing) == 0), missing
         deduped_calls = []
         seen_signatures = set()
         binder_logs: List[str] = []
@@ -1249,6 +1299,12 @@ class LangGraphApp:
                 name = getattr(tc, 'name', None)
                 args = getattr(tc, 'args', None) or {}
             plan_item = self._match_plan_item(name, plan_snapshot, args)
+            # 依赖未满足则跳过本轮调用，避免“先详情后搜索”等错误顺序
+            ready, missing = _deps_satisfied(plan_item, plan_snapshot)
+            if not ready:
+                skip_msg = f"  -> 跳过: {name or 'unknown'} 依赖未满足 -> {', '.join(missing)}"
+                await self._log_update('log', skip_msg, queue)
+                continue
             original_args = dict(args) if isinstance(args, dict) else {}
             if isinstance(args, dict):
                 state_payload = dict(state) if isinstance(state, dict) else {}
