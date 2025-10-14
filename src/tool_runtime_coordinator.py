@@ -332,15 +332,27 @@ class ToolRuntimeCoordinator:
     ) -> Dict[str, Any]:
         profile = self._tool_profiles.get(tool_full_name) or {}
         original_query = str(tool_args.get("address") or tool_args.get("keywords") or "").strip()
-        validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
-        if validated.get("success"):
-            return validated
-        if validated.get("error_type") != "GEO_COMMON_SENSE_FAILURE":
-            return validated
+
+        baseline = result
+        run_fallback = False
+        if result.get("success"):
+            validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
+            if validated.get("success"):
+                return validated
+            baseline = validated
+            run_fallback = True
+        else:
+            baseline = dict(result)
+            baseline.setdefault("error_type", result.get("error_type") or "GEO_PRIMARY_FAILURE")
+            baseline.setdefault("error", result.get("error") or "GEO_PRIMARY_FAILURE")
+            run_fallback = True
+
+        if not run_fallback:
+            return baseline
 
         fallback_args = self._make_geo_text_search_args(original_query, tool_args, plan_metadata)
         if not fallback_args:
-            return validated
+            return baseline
 
         expectation = self._collect_geo_expectation(tool_args, plan_metadata, original_query)
         structured = await self._structured_geo_filter(fallback_args, expectation, profile)
@@ -360,9 +372,9 @@ class ToolRuntimeCoordinator:
             metadata = structured.get("metadata") or {}
             if metadata:
                 attachments["structured_decision"] = metadata
-            reason = validated.get("error") or structured.get("reason") or "STRUCTURED_FILTER_MATCH"
+            reason = baseline.get("error") or structured.get("reason") or "STRUCTURED_FILTER_MATCH"
             strategy = structured.get("strategy") or "structured_filter"
-            return self._build_geo_result_from_detail(result, candidate, strategy, reason, attachments)
+            return self._build_geo_result_from_detail(baseline, candidate, strategy, reason, attachments)
 
         candidates = structured.get("candidates") if status == "candidates" else []
         if candidates:
@@ -373,15 +385,16 @@ class ToolRuntimeCoordinator:
             selected, llm_meta = await self._llm_geo_select(original_query, expectation, candidates, geo_policy)
             attachments["llm_decision"] = llm_meta
             if selected:
-                reason = validated.get("error") or "LLM_DISAMBIGUATION_SUCCESS"
-                return self._build_geo_result_from_detail(result, selected, "llm_disambiguation", reason, attachments)
+                reason = baseline.get("error") or "LLM_DISAMBIGUATION_SUCCESS"
+                return self._build_geo_result_from_detail(baseline, selected, "llm_disambiguation", reason, attachments)
 
-        failure = dict(validated)
+        failure = dict(baseline)
         failure["fallback_attempted"] = True
         failure["fallback_source"] = "amap__maps_text_search"
         failure["fallback_args"] = fallback_args
-        failure.setdefault("error_type", "GEO_COMMON_SENSE_FAILURE")
-        failure.setdefault("error", validated.get("error") or "GEO_FALLBACK_UNRESOLVED")
+        if failure.get("error_type") not in {"GEO_COMMON_SENSE_FAILURE", "GEO_PRIMARY_FAILURE"}:
+            failure["error_type"] = failure.get("error_type") or "GEO_FALLBACK_UNRESOLVED"
+        failure.setdefault("error", "GEO_FALLBACK_UNRESOLVED")
         if attachments:
             failure.setdefault("attachments", {})["geo_fallback"] = attachments
         return failure
@@ -587,7 +600,6 @@ class ToolRuntimeCoordinator:
                 reasons.append("city_match")
                 city_match = True
 
-        token_hit = None
         combined_fields: List[str] = []
         for source in (detail_entry, poi_entry):
             if isinstance(source, dict):
@@ -599,7 +611,20 @@ class ToolRuntimeCoordinator:
                     source.get("pname"),
                     source.get("adname"),
                 ])
+
+        address_text = expectation.get("address_text")
+        address_match = False
+        expected_norm = self._normalize_compare_text(address_text)
+        if expected_norm:
+            for field in combined_fields:
+                if isinstance(field, str):
+                    if expected_norm in self._normalize_compare_text(field):
+                        address_match = True
+                        reasons.append("address_match")
+                        break
+
         combined_text = " ".join(str(field) for field in combined_fields if isinstance(field, str))
+        token_hit = None
         for token in expectation.get("tokens") or []:
             if token and token in combined_text:
                 reasons.append(f"token:{token}")
@@ -611,6 +636,7 @@ class ToolRuntimeCoordinator:
             "reasons": reasons,
             "token_match": token_hit,
             "city_match": city_match,
+            "address_match": address_match,
         }
 
     def _city_relaxed_match(
@@ -659,10 +685,28 @@ class ToolRuntimeCoordinator:
         if not text:
             return []
         tokens: List[str] = []
-        for match in re.findall(r"[一-龥]{2,6}", str(text)):
-            if match not in tokens:
-                tokens.append(match)
+        seen: Set[str] = set()
+
+        def _append(token: Optional[str]) -> None:
+            if not token:
+                return
+            if token in seen:
+                return
+            seen.add(token)
+            tokens.append(token)
+
+        value = str(text)
+        for match in re.findall(r"[一-龥]{2,6}", value):
+            _append(match)
+        for match in re.findall(r"[0-9]+", value):
+            _append(match)
         return tokens
+
+    def _normalize_compare_text(self, value: Optional[str]) -> str:
+        if value is None:
+            return ""
+        cleaned = re.sub(r"\s+", "", str(value))
+        return cleaned.lower()
 
     def _compress_geo_candidate(self, candidate: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -1310,26 +1354,31 @@ class ToolRuntimeCoordinator:
         result: Dict[str, Any],
         bundle: Dict[str, Any],
     ) -> Tuple[Dict[str, Any], Optional[str]]:
-        if result.get('success'):
+        if result.get("success"):
             return result, None
-        bundle_results = bundle.get('results', {})
+        bundle_results = bundle.get("results", {})
         if not isinstance(bundle_results, dict):
             return result, None
         for key, entry in bundle_results.items():
-            if entry.get('success') and entry.get('data') is not None:
-                new_result = dict(result)
-                new_result['success'] = True
-                new_result['result'] = entry.get('data')
-                new_result.pop('error', None)
-                new_result.pop('error_details', None)
-                new_result['error_type'] = None
-                new_result['fallback_used'] = True
-                new_result['fallback_source'] = key.replace('.', '__')
-                previous_reason = result.get('error') or result.get('error_details') or result.get('error_type')
-                if previous_reason:
-                    new_result['fallback_reason'] = previous_reason
-                signature = self._make_signature(tool_full_name, tool_args)
-                return new_result, signature
+            data = entry.get("data")
+            if not entry.get("success") or data is None:
+                continue
+            key_label = str(key or "")
+            if ".maps_text_search" in key_label or "__maps_text_search" in key_label:
+                continue
+            new_result = dict(result)
+            new_result["success"] = True
+            new_result["result"] = data
+            new_result.pop("error", None)
+            new_result.pop("error_details", None)
+            new_result["error_type"] = None
+            new_result["fallback_used"] = True
+            new_result["fallback_source"] = key_label.replace(".", "__")
+            previous_reason = result.get("error") or result.get("error_details") or result.get("error_type")
+            if previous_reason:
+                new_result["fallback_reason"] = previous_reason
+            signature = self._make_signature(tool_full_name, tool_args)
+            return new_result, signature
         return result, None
 
     def _validate_geo_result_with_common_sense(

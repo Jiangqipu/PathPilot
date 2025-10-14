@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
@@ -63,3 +64,64 @@ def test_context_store_geo_result_soft_match():
     assert entry.get("source") == "structured_filter"
     assert entry.get("confidence") <= 0.6
     assert entry.get("confidence") >= 0.4
+
+
+def test_detail_matches_expectation_address_match():
+    coord = build_coordinator()
+    tool_args = {"address": "河南日报报业大厦", "city": "郑州"}
+    expectation = coord._collect_geo_expectation(tool_args, {}, tool_args["address"])
+    detail_entry = {
+        "name": "河南日报报业集团",
+        "formatted_address": "河南省郑州市金水区农业路东28号",
+        "city": "郑州",
+    }
+    match, context = coord._detail_matches_expectation(detail_entry, detail_entry, expectation)
+    assert match is True
+    assert context.get("address_match") is False
+    assert any(reason.startswith("token:") for reason in context.get("reasons", []))
+
+
+def test_fallback_geo_on_api_failure(monkeypatch):
+    coord = build_coordinator()
+
+    async def fake_structured(args, expectation, profile):
+        return {
+            "status": "matched",
+            "candidate": {
+                "id": "poi-1",
+                "name": "河南日报报业集团",
+                "location": "113.66038,34.76728",
+                "address": "农业路东28号",
+                "city": "郑州",
+                "confidence": 0.9,
+                "detail_entry": {
+                    "name": "河南日报报业集团",
+                    "location": "113.66038,34.76728",
+                    "formatted_address": "河南省郑州市金水区农业路东28号",
+                    "city": "郑州",
+                },
+                "match_context": {
+                    "city_match": True,
+                    "reasons": ["city_match", "address_match"],
+                },
+            },
+            "strategy": "structured_filter",
+            "reason": "STRUCTURED_FILTER_MATCH",
+        }
+
+    monkeypatch.setattr(coord, "_structured_geo_filter", fake_structured)
+
+    tool_args = {"address": "河南日报报业大厦", "city": "郑州"}
+    plan_metadata = {}
+    result = {"success": False, "error_type": "API_FAILURE", "error": "API 调用失败"}
+
+    updated = asyncio.run(coord._fallback_geo_common_sense("amap__maps_geo", tool_args, result, plan_metadata))
+    assert updated.get("success") is True
+    payload = updated.get("result", {})
+    assert isinstance(payload, dict)
+    entries = payload.get("results")
+    assert isinstance(entries, list) and entries
+    first = entries[0]
+    assert first.get("location") == "113.66038,34.76728"
+    assert updated.get("fallback_used") is True
+
