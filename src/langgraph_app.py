@@ -905,7 +905,7 @@ class LangGraphApp:
 
         # 预校验：驾车/步行/骑行必须具备坐标，并按阈值限制超长距离（跨城守卫）
         try:
-            if server_name == 'amap' and tool_name in ('maps_direction_driving', 'maps_direction_walking', 'maps_direction_bicycling'):
+            if server_name == 'amap' and tool_name in ('maps_direction_driving', 'maps_direction_walking', 'maps_direction_bicycling', 'maps_direction_transit_integrated'):
                 def _is_latlng(v):
                     if not isinstance(v, str) or ',' not in v:
                         return False
@@ -938,10 +938,10 @@ class LangGraphApp:
                 dcfg = (cfg.get('direction') or {})
                 guard = (dcfg.get('cross_city_guard') or {})
                 enabled = bool(guard.get('enabled', True))
-                modes = guard.get('modes') if isinstance(guard.get('modes'), list) else ['driving','walking','bicycling']
-                mode_enabled = guard.get('mode_enabled') if isinstance(guard.get('mode_enabled'), dict) else {'driving': True, 'walking': True, 'bicycling': True}
+                modes = guard.get('modes') if isinstance(guard.get('modes'), list) else ['driving','walking','bicycling','transit']
+                mode_enabled = guard.get('mode_enabled') if isinstance(guard.get('mode_enabled'), dict) else {'driving': True, 'walking': True, 'bicycling': True, 'transit': True}
                 # 将工具名映射为模式名
-                mode = 'driving' if tool_name == 'maps_direction_driving' else ('walking' if tool_name == 'maps_direction_walking' else 'bicycling')
+                mode = 'driving' if tool_name == 'maps_direction_driving' else ('walking' if tool_name == 'maps_direction_walking' else ('bicycling' if tool_name == 'maps_direction_bicycling' else ('transit' if tool_name == 'maps_direction_transit_integrated' else 'driving')))
                 if enabled and mode in modes and bool(mode_enabled.get(mode, True)):
                     def _parse_lnglat(s):
                         a,b = s.split(',',1)
@@ -967,7 +967,7 @@ class LangGraphApp:
                     except Exception:
                         max_km = 80.0
                     if isinstance(dist_km, (int, float)) and dist_km > max_km:
-                        label = {'driving':'驾车','walking':'步行','bicycling':'骑行'}.get(mode, '路线')
+                        label = {'driving':'驾车','walking':'步行','bicycling':'骑行','transit':'公交/地铁'}.get(mode, '路线')
                         msg = f'{label}距离约{dist_km:.1f}km，超过阈值{max_km:.0f}km。请改用跨城交通或确认是否需要长距离{label}规划。'
                         result = {"success": False, "error": msg, "error_type": "CROSS_CITY_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
                         payload = json.dumps(result, ensure_ascii=False)

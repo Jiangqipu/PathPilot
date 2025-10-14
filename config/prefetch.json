@@ -23,18 +23,21 @@
       "modes": [
         "driving",
         "walking",
-        "bicycling"
+        "bicycling",
+        "transit"
       ],
       "default_max_km": 80,
       "per_mode": {
         "walking": 5,
         "bicycling": 20,
-        "driving": 150
+        "driving": 150,
+        "transit": 120
       },
       "mode_enabled": {
         "walking": true,
         "bicycling": true,
-        "driving": true
+        "driving": true,
+        "transit": true
       }
     },
     "transit_guard": {

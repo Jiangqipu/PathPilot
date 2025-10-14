@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Set, TYPE_CHECKIN
 import re
 
 from src.multi_mcp_manager import MultiMCPManager
+from src.rules_registry import get_rules_registry
 
 if TYPE_CHECKING:
     from src.unified_llm_manager import UnifiedLLMManager
@@ -111,7 +112,7 @@ class ToolRuntimeCoordinator:
             return result
 
         signature = self._make_signature(tool_full_name, tool_args)
-        updated = await self._apply_fallbacks(tool_full_name, tool_args, result, plan_metadata or {})
+        updated = await self._apply_fallbacks(tool_full_name, tool_args, result, plan_metadata or {}, session_context)
         bundle = await self._apply_parallel(tool_full_name, tool_args, updated)
         cooldown_signature = None
         if bundle is not None:
@@ -146,6 +147,7 @@ class ToolRuntimeCoordinator:
         tool_args: Dict[str, Any],
         result: Dict[str, Any],
         plan_metadata: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
     ) -> Dict[str, Any]:
         profile = self._tool_profiles.get(tool_full_name) or {}
         handlers: List[str] = profile.get("fallbacks", [])
@@ -154,7 +156,7 @@ class ToolRuntimeCoordinator:
             handler = getattr(self, f"_fallback_{handler_name}", None)
             if not handler:
                 continue
-            current = await handler(tool_full_name, tool_args, current, plan_metadata)
+            current = await handler(tool_full_name, tool_args, current, plan_metadata, session_context)
         return current
 
     def _apply_context(
@@ -241,16 +243,33 @@ class ToolRuntimeCoordinator:
         tool_args: Dict[str, Any],
         result: Dict[str, Any],
         plan_metadata: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
     ) -> Dict[str, Any]:
         """Enhance station code lookup results by querying individual names when needed."""
         payload = result.get("result")
         success = result.get("success")
+        payload_names: Set[str] = set(payload.keys()) if isinstance(payload, dict) else set()
+        # 从 geo_cache 提取 district（如 “曲阜市”→“曲阜”）作为候选
+        district_candidates: List[str] = []
+        try:
+            geo_cache = session_context.get("geo_cache", {}) if isinstance(session_context, dict) else {}
+            for key in ("destination", "origin"):
+                entry = geo_cache.get(key) if isinstance(geo_cache, dict) else None
+                if isinstance(entry, dict):
+                    district = entry.get("district") or (entry.get("raw") or {}).get("district")
+                    if isinstance(district, str) and district:
+                        nm = self._sanitize_city(district)
+                        if nm and nm not in district_candidates:
+                            district_candidates.append(nm)
+        except Exception:
+            pass
         if success and isinstance(payload, dict):
             missing: List[str] = []
             for name, info in payload.items():
                 if isinstance(info, dict) and info.get("error"):
                     missing.append(name)
-            if payload and not missing:
+            need_augment = [n for n in district_candidates if n not in payload_names]
+            if payload and not missing and not need_augment:
                 return result
         elif isinstance(payload, str) and ("未检索到" in payload or "未找到" in payload):
             missing = []
@@ -265,6 +284,9 @@ class ToolRuntimeCoordinator:
             candidates = []
         if success and isinstance(payload, dict) and payload:
             candidates.extend([name for name, info in payload.items() if isinstance(info, dict) and info.get("error")])
+        for n in district_candidates:
+            if n and n not in candidates and n not in payload_names:
+                candidates.append(n)
         candidates = list(dict.fromkeys(candidates))
         if not candidates:
             return result
@@ -329,6 +351,7 @@ class ToolRuntimeCoordinator:
         tool_args: Dict[str, Any],
         result: Dict[str, Any],
         plan_metadata: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
     ) -> Dict[str, Any]:
         profile = self._tool_profiles.get(tool_full_name) or {}
         original_query = str(tool_args.get("address") or tool_args.get("keywords") or "").strip()
@@ -338,7 +361,11 @@ class ToolRuntimeCoordinator:
         if result.get("success"):
             validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
             if validated.get("success"):
-                return validated
+                if not tool_args.get("city") and _looks_like_poi_name(original_query):
+                    baseline = validated
+                    run_fallback = True
+                else:
+                    return validated
             baseline = validated
             run_fallback = True
         else:
@@ -1498,3 +1525,20 @@ class ToolRuntimeCoordinator:
 
 
 __all__ = ["ToolRuntimeCoordinator", "RepetitionPolicy"]
+
+# Heuristic: detect POI-like names (config-driven)
+def _looks_like_poi_name(text: Optional[str]) -> bool:
+        if not text:
+            return False
+        t = str(text).strip()
+        if not t:
+            return False
+        try:
+            suffixes = get_rules_registry().poi_suffixes() or (
+                "站","大厦","集团","酒店","中心","广场","大学","医院","景区","公园","机场","车站","宾馆","公司","科技园",
+            )
+        except Exception:
+            suffixes = (
+                "站","大厦","集团","酒店","中心","广场","大学","医院","景区","公园","机场","车站","宾馆","公司","科技园",
+            )
+        return any(t.endswith(s) for s in suffixes) or len(t) <= 10
