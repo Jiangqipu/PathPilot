@@ -234,6 +234,11 @@ class SlotFiller:
         slots = analysis.slots
         geo_cache = context.get("geo_cache", {})
         station_codes = context.get("station_codes", {})
+        if not isinstance(station_codes, dict):
+            station_codes = {}
+        else:
+            for key in ("origin", "destination"):
+                self._coerce_station_slot(station_codes, key)
 
         plan: List[Dict[str, Any]] = []
 
@@ -467,6 +472,44 @@ class SlotFiller:
         if label:
             station_codes.setdefault(f"{slot_key}_station", label)
 
+    def _coerce_station_slot(self, station_codes: Dict[str, Any], slot_key: str) -> None:
+        if not isinstance(station_codes, dict) or not slot_key:
+            return
+        current = station_codes.get(slot_key)
+        code = self._extract_station_code(current)
+        if not code:
+            slot_meta = station_codes.get('_slot_meta')
+            if isinstance(slot_meta, dict):
+                code = self._extract_station_code(slot_meta.get(slot_key))
+        if code:
+            station_codes[slot_key] = code
+
+    def _extract_station_code(self, payload: Any) -> Optional[str]:
+        if isinstance(payload, str):
+            normalized = payload.strip().upper()
+            if self._is_station_code(normalized):
+                return normalized
+            return None
+        if isinstance(payload, dict):
+            direct = payload.get('station_code') or payload.get('code')
+            direct_code = self._extract_station_code(direct)
+            if direct_code:
+                return direct_code
+            for value in payload.values():
+                code = self._extract_station_code(value)
+                if code:
+                    return code
+            return None
+        if isinstance(payload, list):
+            for item in payload:
+                code = self._extract_station_code(item)
+                if code:
+                    return code
+        return None
+
+    def _is_station_code(self, value: str) -> bool:
+        return bool(re.fullmatch(r"[A-Z0-9]{2,6}", (value or "").strip()))
+
     def _select_cached_station(self, city: Optional[str], candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if not candidates:
             return None
@@ -513,4 +556,11 @@ class SlotFiller:
     def _can_fetch_tickets(self, slots: Dict[str, Any], station_codes: Dict[str, str]) -> bool:
         if not slots.get("target_date"):
             return False
-        return "origin" in station_codes and "destination" in station_codes
+        origin_code = station_codes.get("origin")
+        destination_code = station_codes.get("destination")
+        return (
+            isinstance(origin_code, str)
+            and bool(origin_code)
+            and isinstance(destination_code, str)
+            and bool(destination_code)
+        )

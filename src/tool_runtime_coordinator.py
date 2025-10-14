@@ -1020,7 +1020,11 @@ class ToolRuntimeCoordinator:
         records: List[Dict[str, str]],
         city_key: Optional[str],
     ) -> None:
-        if not slot_key or station_map.get(slot_key):
+        if not slot_key:
+            return
+
+        existing = station_map.get(slot_key)
+        if isinstance(existing, str) and existing.strip():
             return
         chosen = self._select_station_for_slot(records, city_key) if records else None
         if not chosen and records:

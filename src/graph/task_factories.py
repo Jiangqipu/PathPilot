@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Set
+import re
 
 from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskCoroutine
 
@@ -142,13 +143,67 @@ def build_tickets_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
         tickets_state = {}
 
     normalized_lookup: Dict[str, str] = {}
+
+    def _looks_like_station_code(raw: Any) -> Optional[str]:
+        if not isinstance(raw, str):
+            return None
+        code = raw.strip().upper()
+        if not code:
+            return None
+        if not re.fullmatch(r"[A-Z0-9]{2,6}", code):
+            return None
+        return code
+
+    def _record_mapping(name: Optional[str], code: Optional[str]) -> None:
+        if not isinstance(name, str) or not code:
+            return
+        normalized_lookup.setdefault(name, code)
+        norm = _norm_city(name)
+        if norm and norm not in normalized_lookup:
+            normalized_lookup[norm] = code
+
     for key, value in station_map_raw.items():
-        if not isinstance(key, str) or not value:
+        if not isinstance(key, str) or value is None:
             continue
-        normalized_lookup.setdefault(key, value)
-        norm_key = _normalize_city(key)
-        if norm_key and norm_key not in normalized_lookup:
-            normalized_lookup[norm_key] = value
+
+        code = _looks_like_station_code(value)
+        if code:
+            _record_mapping(key, code)
+            continue
+
+        if isinstance(value, dict):
+            primary_code: Optional[str] = None
+            candidate = _looks_like_station_code(value.get("station_code") or value.get("code"))
+            if candidate:
+                primary_code = candidate
+                _record_mapping(key, candidate)
+            for sub_key, sub_value in value.items():
+                if not isinstance(sub_key, str):
+                    continue
+                sub_code = _looks_like_station_code(sub_value)
+                if not sub_code and isinstance(sub_value, dict):
+                    sub_code = _looks_like_station_code(sub_value.get("station_code") or sub_value.get("code"))
+                if sub_code:
+                    _record_mapping(sub_key, sub_code)
+                    if not primary_code:
+                        primary_code = sub_code
+            if primary_code and key not in normalized_lookup:
+                _record_mapping(key, primary_code)
+            continue
+
+        if isinstance(value, list):
+            primary_code: Optional[str] = None
+            for item in value:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("station_name") or item.get("name") or item.get("station")
+                sub_code = _looks_like_station_code(item.get("station_code") or item.get("code"))
+                if sub_code and isinstance(name, str):
+                    _record_mapping(name, sub_code)
+                    if not primary_code:
+                        primary_code = sub_code
+            if primary_code:
+                _record_mapping(key, primary_code)
 
     if not normalized_lookup:
         return None
