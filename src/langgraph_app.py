@@ -1543,7 +1543,7 @@ class LangGraphApp:
                         'tool': call_name or pattern.detail_tool,
                         'args': call_args,
                         'priority': 3.5,
-                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': True},
+                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': False, 'required': True},
                     })
                 readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
                 new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
