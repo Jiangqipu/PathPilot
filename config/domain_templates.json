@@ -124,7 +124,8 @@
               "city": "{{ slots.city|fallback:slots.location|fallback:slots.destination_city }}"
             },
             "metadata": {
-              "type": "weather"
+              "type": "weather",
+              "required": true
             }
           }
         ]
@@ -157,7 +158,12 @@
               "cityd": "{{ slots.destination_city|city }}"
             },
             "metadata": {
-              "type": "transit"
+              "type": "transit",
+              "allow_skip_errors": [
+                "CROSS_CITY_DISTANCE_BLOCKED",
+                "TRANSIT_CROSS_CITY_BLOCKED",
+                "TRANSIT_DISTANCE_BLOCKED"
+              ]
             }
           }
         ]
@@ -187,7 +193,12 @@
               "cityd": "{{ slots.destination_city|city }}"
             },
             "metadata": {
-              "type": "transit"
+              "type": "transit",
+              "allow_skip_errors": [
+                "CROSS_CITY_DISTANCE_BLOCKED",
+                "TRANSIT_CROSS_CITY_BLOCKED",
+                "TRANSIT_DISTANCE_BLOCKED"
+              ]
             }
           }
         ]
@@ -217,7 +228,13 @@
               "destination": "{{ session.geo_cache.destination.location }}"
             },
             "metadata": {
-              "type": "route"
+              "type": "route",
+              "allow_skip_errors": [
+                "CROSS_CITY_DISTANCE_BLOCKED",
+                "DRIVING_DISTANCE_BLOCKED",
+                "TRANSIT_CROSS_CITY_BLOCKED",
+                "TRANSIT_DISTANCE_BLOCKED"
+              ]
             }
           }
         ]
@@ -248,7 +265,10 @@
               "toStation": "{{ session.station_codes.destination }}"
             },
             "metadata": {
-              "type": "tickets"
+              "type": "tickets",
+              "allow_skip_errors": [
+                "RESOURCE_NOT_FOUND"
+              ]
             }
           }
         ]
@@ -277,6 +297,27 @@
               "keywords": "{{ slots.hotel_target|fallback:slots.destination_address|fallback:analysis.original_query }} {{ slots.amenities|join }}",
               "city": "{{ slots.destination_city|city|fallback:slots.city }}",
               "citylimit": "{{ slots.destination_city|has_city }}"
+            },
+            "metadata": {
+              "type": "hotel_search"
+            }
+          }
+        ]
+      },
+      {
+        "id": "hotel_search_basic_around",
+        "conditions": {
+          "session_present": [
+            "geo_cache.destination.location"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "amap__maps_around_search",
+            "priority": 3.6,
+            "args": {
+              "keywords": "{{ slots.hotel_target|fallback:slots.destination_address|fallback:analysis.original_query }} {{ slots.amenities|join }}",
+              "radius": 2500
             },
             "metadata": {
               "type": "hotel_search"

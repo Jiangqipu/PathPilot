@@ -1,7 +1,26 @@
 {
-  "transit_triggers": ["公交", "地铁", "公共交通", "换乘"],
+  "transit_triggers": [
+    "公交",
+    "地铁",
+    "公共交通",
+    "换乘"
+  ],
   "poi_suffixes": [
-    "站", "大厦", "集团", "酒店", "中心", "广场", "大学", "医院", "景区", "公园", "机场", "车站", "宾馆", "公司", "科技园"
+    "站",
+    "大厦",
+    "集团",
+    "酒店",
+    "中心",
+    "广场",
+    "大学",
+    "医院",
+    "景区",
+    "公园",
+    "机场",
+    "车站",
+    "宾馆",
+    "公司",
+    "科技园"
   ],
   "hotel_features": [
     "游泳池",
@@ -13,5 +32,39 @@
     "健身房",
     "spa"
   ],
-  "city_suffixes": ["市", "县", "区", "州", "盟", "旗", "自治州", "特别行政区"]
+  "city_suffixes": [
+    "市",
+    "县",
+    "区",
+    "州",
+    "盟",
+    "旗",
+    "自治州",
+    "特别行政区"
+  ],
+  "plan_defaults": {
+    "weather": {
+      "tool": "amap__maps_weather",
+      "priority": 5.0
+    },
+    "hotel_search": {
+      "tool": "amap__maps_text_search",
+      "priority": 4.0
+    },
+    "station_code": {
+      "city_lookup_tool": "12306__get-stations-code-in-city",
+      "name_lookup_tool": "12306__get-station-code-by-names",
+      "priority": 3.5
+    },
+    "transit_lookup": {
+      "keywords": [
+        "公交",
+        "地铁",
+        "公共交通",
+        "换乘"
+      ],
+      "tool": "amap__maps_direction_transit_integrated",
+      "priority": 3.2
+    }
+  }
 }

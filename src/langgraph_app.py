@@ -4,6 +4,7 @@ import json
 import asyncio
 import traceback
 import re
+import uuid
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -105,6 +106,9 @@ class LangGraphApp:
         self._last_plan_overview_stage: Optional[str] = None
         self._last_hint_signature: Optional[str] = None
         self._last_domain_supp_sig: Optional[str] = None
+        self._last_required_signature: Optional[str] = None
+        self._auto_required_types: set[str] = {"weather"}
+        self._auto_dispatch_tools: set[str] = {"amap__maps_weather", "amap__maps_search_detail"}
         # 默认并发上限（可通过实例属性覆盖）
         self.max_parallel_tools: Optional[int] = 8
         # 路由日志：避免重复打印相同的 Human 内容
@@ -129,6 +133,7 @@ class LangGraphApp:
         self._last_plan_overview_signature = None
         self._last_plan_overview_stage = None
         self._last_router_human_sig = None
+        self._last_required_signature = None
 
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -504,8 +509,10 @@ class LangGraphApp:
 
     def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
         metadata = item.get("metadata") or {}
+        tool_name = item.get('tool')
         plan_type = metadata.get("type")
         if plan_type:
+            return plan_type
             return plan_type
         tool_name = item.get("tool")
         if not tool_name:
@@ -584,6 +591,60 @@ class LangGraphApp:
             return ""
         return "\n".join(lines)
 
+
+
+    def _is_plan_item_effectively_resolved(self, item: Dict[str, Any]) -> bool:
+        if not isinstance(item, dict):
+            return True
+        status = item.get("status")
+        if status == self.plan_manager.STATUS_SUCCEEDED:
+            return True
+        metadata = item.get("metadata") or {}
+        tool_name = item.get('tool')
+        if metadata.get("allow_skip"):
+            return True
+        if metadata.get("type") == "hotel_search" and tool_name == 'amap__maps_text_search':
+            session_ctx = self.session_context if isinstance(self.session_context, dict) else {}
+            candidates = session_ctx.get('poi_candidates') if isinstance(session_ctx, dict) else None
+            if isinstance(candidates, list) and candidates:
+                return True
+        if status == self.plan_manager.STATUS_FAILED:
+            allowed = metadata.get("allow_skip_errors")
+            if isinstance(allowed, (list, tuple)) and item.get("last_error_type") in allowed:
+                metadata.setdefault("skipped_due_to", item.get("last_error_type"))
+                return True
+        return False
+
+    def _required_plan_items(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        required: List[Dict[str, Any]] = []
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if self._is_plan_item_effectively_resolved(item):
+                continue
+            metadata = item.get("metadata") or {}
+            item_type = metadata.get("type")
+            if metadata.get("required") is True or (item_type in self._auto_required_types):
+                required.append(item)
+        return required
+
+    def _render_required_instruction(self, items: List[Dict[str, Any]]) -> str:
+        if not items:
+            return ""
+        lines = ["⚠️ 仍有必要计划未完成，请先完成以下工具调用再生成总结："]
+        for entry in items[:4]:
+            tool = (entry.get("tool") or "").replace("__", ".")
+            args_preview = json.dumps(entry.get("args", {}), ensure_ascii=False)
+            item_type = (entry.get("metadata") or {}).get("type")
+            if item_type:
+                lines.append(f"- [{item_type}] {tool} -> {args_preview}")
+            else:
+                lines.append(f"- {tool} -> {args_preview}")
+        if len(items) > 4:
+            lines.append(f"- 其余 {len(items) - 4} 项计划待执行")
+        lines.append("请优先完成上述工具调用，若多次失败请在回答中说明原因。")
+        return "\n".join(lines)
+
     async def _log_plan_overview(self, queue: Optional[asyncio.Queue], plan: List[Dict[str, Any]], stage: str) -> None:
         if not plan:
             return
@@ -657,7 +718,13 @@ class LangGraphApp:
             pass
 
     def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
-        return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
+        messages = state.get('messages') or []
+        last_message = messages[-1] if messages else None
+        if last_message and self._get_tool_calls_from_message(last_message):
+            return "continue"
+        if self._required_plan_items(state.get('plan', [])):
+            return "continue"
+        return "end"
     def check_for_stagnation(self, state: AgentState, config: RunnableConfig) -> str:
         failures = state.get('consecutive_failures', 0)
         if failures >= self.max_consecutive_failures:
@@ -737,24 +804,64 @@ class LangGraphApp:
                 suffix = f" (+{more} 项)" if more > 0 else ''
                 log_lines.append(f"  -> 计划提示: {show}{suffix}")
         
-        # 收集必要项（metadata.required=True 且未完成），作为强提示并在必要时自动触发
-        required_pending = []
-        for it in state.get('plan', []) or []:
-            if not isinstance(it, dict):
-                continue
-            if it.get('status') == self.plan_manager.STATUS_SUCCEEDED:
-                continue
-            md = it.get('metadata') or {}
-            if md.get('required') is True:
-                required_pending.append(it)
+        state_session_ctx = state.get('session_ctx') if isinstance(state.get('session_ctx'), dict) else self.session_context
+        required_pending = self._required_plan_items(state.get('plan', []))
         if required_pending:
-            for it in required_pending[:3]:
+            sig_parts: List[str] = []
+            for entry in required_pending:
+                tool_name = entry.get('tool') or ''
+                args = entry.get('args', {}) if isinstance(entry.get('args'), dict) else {}
                 try:
-                    _args = it.get('args', {}) if isinstance(it.get('args'), dict) else {}
-                    _tool = (it.get('tool') or '').replace('__','.')
-                    pending_hints.append(f"必要任务：调用 {_tool}，参数 {json.dumps(_args, ensure_ascii=False)}")
+                    sig_parts.append(self._create_tool_signature(tool_name, args))
                 except Exception:
-                    pass
+                    sig_parts.append(tool_name)
+            signature = '|'.join(sorted(sig_parts))
+            auto_dispatch: List[tuple[str, Dict[str, Any]]] = []
+            analysis_dict = analysis if isinstance(analysis, dict) else {}
+            for entry in required_pending:
+                tool_name = entry.get('tool') or ''
+                if tool_name in self._auto_dispatch_tools:
+                    auto_args = dict(entry.get('args') or {})
+                    slot_key = (entry.get('metadata') or {}).get('slot_key')
+                    state_payload = dict(state)
+                    if 'session_ctx' not in state_payload:
+                        state_payload['session_ctx'] = state_session_ctx
+                    if slot_key:
+                        state_payload['binder_slot_key'] = slot_key
+                        state_payload['binder_slot_city_key'] = f"{slot_key}_city"
+                    try:
+                        self.argument_binder.bind(
+                            tool_name,
+                            auto_args,
+                            plan_item=entry,
+                            analysis=analysis_dict,
+                            state=state_payload,
+                        )
+                    except Exception:
+                        pass
+                    if tool_name == 'amap__maps_search_detail' and not auto_args.get('id'):
+                        continue
+                    auto_dispatch.append((tool_name, auto_args))
+            if auto_dispatch:
+                self._last_required_signature = signature
+                tool_calls_payload: List[ToolCall] = []
+                dispatched_labels: List[str] = []
+                for tool_name, auto_args in auto_dispatch:
+                    call_id = f"auto_{uuid.uuid4().hex[:8]}"
+                    tool_calls_payload.append(ToolCall(id=call_id, name=tool_name, args=auto_args))
+                    dispatched_labels.append(tool_name.replace('__', '.'))
+                log_lines.append(f"  <- 自动派发工具 -> [{', '.join(dispatched_labels)}]")
+                auto_message = AIMessage(content="", tool_calls=tool_calls_payload)
+                await self._log_update('log', '\n'.join(log_lines), queue)
+                return {'messages': [auto_message], 'pending_tool_hints': pending_hints, 'last_cycle_had_tools': True}
+            if signature != (self._last_required_signature or ''):
+                instruction = self._render_required_instruction(required_pending)
+                if instruction:
+                    hint_messages.append(SystemMessage(content=instruction))
+                    log_lines.append(f"  -> 必要计划未完成: {len(required_pending)} 项")
+                self._last_required_signature = signature
+        else:
+            self._last_required_signature = None
 
         tools_for_llm = self._sorted_tools_for_llm(category)
         response = await self.llm_manager.tool_router_completion(
@@ -1327,6 +1434,10 @@ class LangGraphApp:
                 continue
             original_args = dict(args) if isinstance(args, dict) else {}
             if isinstance(args, dict):
+                plan_args = (plan_item or {}).get('args', {}) if isinstance(plan_item, dict) else {}
+                for key, value in (plan_args or {}).items():
+                    if key in {'address', 'city', 'origin', 'destination', 'keywords', 'id'} and value not in (None, ''):
+                        args[key] = value
                 state_payload = dict(state) if isinstance(state, dict) else {}
                 if 'session_ctx' not in state_payload:
                     state_payload['session_ctx'] = state_session_ctx
@@ -1665,6 +1776,37 @@ class LangGraphApp:
                         'slot_key': md.get('slot_key')
                     }
                 })
+            if isinstance(state_session_ctx, dict):
+                poi_candidates = state_session_ctx.get('poi_candidates')
+                dispatched = state_session_ctx.setdefault('detail_dispatched_ids', [])
+            else:
+                poi_candidates = None
+                dispatched = None
+            dispatched_set = set(dispatched or [])
+            if isinstance(poi_candidates, list):
+                for poi in poi_candidates[:3]:
+                    if not isinstance(poi, dict):
+                        continue
+                    poi_id = poi.get('id')
+                    if not poi_id:
+                        continue
+                    poi_id_str = str(poi_id)
+                    if poi_id_str in dispatched_set or poi_id_str in existing_detail_ids:
+                        continue
+                    detail_updates.append({
+                        'tool': 'amap__maps_search_detail',
+                        'args': {'id': poi_id},
+                        'priority': 3.2,
+                        'metadata': {
+                            'source': 'auto_detail_from_around',
+                            'poi_name': poi.get('name'),
+                            'required': True
+                        }
+                    })
+                    existing_detail_ids.add(poi_id_str)
+                    if isinstance(dispatched, list):
+                        dispatched.append(poi_id_str)
+                        dispatched_set.add(poi_id_str)
             if detail_updates:
                 if category:
                     detail_updates = self._apply_strategy_bias(detail_updates, category)
@@ -1823,6 +1965,8 @@ class LangGraphApp:
                 continue
             plan_args = item.get('args') or {}
             if self._args_subset(plan_args, call_args):
+                return item
+            if self._args_subset(call_args, plan_args):
                 return item
         return next((item for item in plan_snapshot if isinstance(item, dict) and item.get('tool') == tool_name), None)
 

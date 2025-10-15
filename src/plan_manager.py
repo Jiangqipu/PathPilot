@@ -155,10 +155,19 @@ class PlanManager:
                 item.pop('last_error_type', None)
                 item['last_result_excerpt'] = self._summarize(payload.get('result'))
             elif success is False:
+                metadata = item.get('metadata')
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                    item['metadata'] = metadata
                 item['status'] = self.STATUS_FAILED
                 item['last_error'] = payload.get('error') or payload.get('error_details') or payload.get('message')
                 item['last_error_type'] = payload.get('error_type')
                 item['last_result_excerpt'] = self._summarize(payload.get('result'))
+                allowed = metadata.get('allow_skip_errors') if isinstance(metadata, dict) else None
+                if isinstance(allowed, (list, tuple)) and item['last_error_type'] in allowed:
+                    metadata['skipped_due_to'] = item['last_error_type']
+                    metadata['skipped'] = True
+                    item['status'] = self.STATUS_SUCCEEDED
             else:
                 item['last_result_excerpt'] = self._summarize(payload.get('result'))
         return normalized
@@ -181,7 +190,15 @@ class PlanManager:
                 error = item.get("last_error") or "原因未知"
             else:
                 error = item.get("last_result_excerpt") or ""
-            template = self.hint_templates.get(status) or self.hint_templates.get("default")
+            is_required = bool(metadata.get("required"))
+            template = metadata.get("hint_template")
+            if not template:
+                if status == self.STATUS_FAILED:
+                    template = self.hint_templates.get(status) or self.hint_templates.get("default")
+                elif is_required:
+                    template = "必要任务：调用 {tool}，参数 {args}"
+                else:
+                    template = self.hint_templates.get(status) or self.hint_templates.get("default")
             hint = template.format(tool=tool_name, args=args_summary, error=error)
             ranked.append((priority, hint))
         ranked.sort(key=lambda x: (-x[0], x[1]))

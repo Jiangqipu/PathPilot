@@ -43,6 +43,13 @@ class RulesRegistry:
     def city_suffixes(self) -> Tuple[str, ...]:
         return self._get_list("city_suffixes", default=("市", "县", "区", "州", "盟", "旗"))
 
+    def plan_defaults(self) -> Dict[str, Any]:
+        self._ensure_fresh()
+        entry = self._payload.get("plan_defaults")
+        if isinstance(entry, dict):
+            return {str(key): value for key, value in entry.items()}
+        return {}
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "min_confidence": 0.55,
+  "cache_ttl": 360,
+  "max_retries": 1,
+  "timeout": 6.0,
+  "prompt": {
+    "system": "You are an intent classification assistant for a travel planning agent. Always respond with compact JSON containing category, confidence (0-1), slots (object), and features (array of strings). Do not include prose.",
+    "user_template": "Query: {{query}}\nKnown session context: {{session_summary}}\nReturn JSON with fields: category, confidence, slots, features, tasks."
+  },
+  "slot_allowlist": [
+    "origin_address",
+    "origin_city",
+    "destination_address",
+    "destination_city",
+    "date",
+    "target_date",
+    "amenities",
+    "city",
+    "location",
+    "transport_mode"
+  ]
+}
