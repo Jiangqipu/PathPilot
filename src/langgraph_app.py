@@ -4,6 +4,7 @@ import json
 import asyncio
 import traceback
 import re
+import time
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -53,6 +54,8 @@ class AgentState(TypedDict):
     last_cycle_had_tools: bool
     session_ctx: Dict[str, Any]
     subgraph_outputs: Dict[str, Any]
+    cycle_start_time: Optional[float]
+    cycle_count: int
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -693,6 +696,17 @@ class LangGraphApp:
         queue = config.get('configurable', {}).get('update_queue')
         await self._log_plan_overview(queue, state.get('plan', []), "决策前进度")
         await self._log_update('progress', '🧠 正在思考...', queue)
+
+        now = time.perf_counter()
+        cycle_start = state.get('cycle_start_time')
+        current_cycle = int(state.get('cycle_count', 0))
+        if cycle_start is not None and current_cycle >= 1:
+            duration = max(now - cycle_start, 0.0)
+            await self._log_update('log', f"⏱️ 第{current_cycle}轮耗时: {duration:.2f} 秒", queue)
+        if current_cycle >= 1:
+            next_cycle_index = current_cycle + 1
+        else:
+            next_cycle_index = 1
         log_lines = ['\n--- 🧠 [路由节点] ---']
         relevant_messages: List[BaseMessage] = []
         if state['messages']:
@@ -749,7 +763,13 @@ class LangGraphApp:
             log_lines.append('  <- 决策: 信息充足，生成最终回答')
             await self._log_update('progress', '💬 正在生成最终回答...', queue)
         await self._log_update('log', '\n'.join(log_lines), queue)
-        return {'messages': [response], 'pending_tool_hints': [], 'last_cycle_had_tools': bool(tool_calls)}
+        return {
+            'messages': [response],
+            'pending_tool_hints': [],
+            'last_cycle_had_tools': bool(tool_calls),
+            'cycle_start_time': now,
+            'cycle_count': next_cycle_index,
+        }
 
     def _group_tool_calls_by_server(self, tool_calls: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -1947,6 +1967,7 @@ class LangGraphApp:
         if not self.plugins_initialized:
             await self.plugin_manager.initialize_all()
             self.plugins_initialized = True
+        run_started_at = time.perf_counter()
         if not self.conversation_history:
             system_prompt = (
                 "你是一个追求极致效率和高稳定性的顶级智能助手。"
@@ -1986,11 +2007,18 @@ class LangGraphApp:
             'session_ctx': self.session_context,
             'subgraph_outputs': {},
             'last_cycle_had_tools': False,
+            'cycle_start_time': run_started_at,
+            'cycle_count': 0,
         }
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
         final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        total_duration = time.perf_counter() - run_started_at
+        final_cycle_start = final_state.get('cycle_start_time', run_started_at)
+        final_cycle_index = int(final_state.get('cycle_count', 0))
+        completion_timestamp = run_started_at + total_duration
+        final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
         self.session_context = final_state.get('session_ctx', self.session_context)
         self.conversation_history = final_state["messages"]
         self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
@@ -2004,6 +2032,9 @@ class LangGraphApp:
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
 
+        if final_cycle_index >= 1:
+            await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
+        await self._log_update('log', f"⏱️ 总耗时: {total_duration:.2f} 秒", update_queue)
         if update_queue:
             await self._log_update('final_answer', final_response_content, update_queue)
         else:
