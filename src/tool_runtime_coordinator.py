@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -351,7 +352,7 @@ class ToolRuntimeCoordinator:
         tool_args: Dict[str, Any],
         result: Dict[str, Any],
         plan_metadata: Dict[str, Any],
-        session_context: Dict[str, Dict[str, Any]],
+        session_context: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         profile = self._tool_profiles.get(tool_full_name) or {}
         original_query = str(tool_args.get("address") or tool_args.get("keywords") or "").strip()
@@ -361,11 +362,33 @@ class ToolRuntimeCoordinator:
         if result.get("success"):
             validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
             if validated.get("success"):
-                if not tool_args.get("city") and _looks_like_poi_name(original_query):
-                    baseline = validated
-                    run_fallback = True
+                needs_disambiguation = False
+                if _looks_like_poi_name(original_query):
+                    needs_disambiguation = True
                 else:
+                    expected_city = self._sanitize_city(
+                        tool_args.get("city") or plan_metadata.get("expected_city")
+                    )
+                    candidate_city = None
+                    payload = validated.get("result") or {}
+                    if isinstance(payload, dict):
+                        results_block = payload.get("results")
+                        if isinstance(results_block, list) and results_block:
+                            primary = results_block[0]
+                            if isinstance(primary, dict):
+                                candidate_city = self._sanitize_city(
+                                    primary.get("city") or primary.get("district")
+                                )
+                        elif payload.get("city"):
+                            candidate_city = self._sanitize_city(payload.get("city"))
+                    if expected_city and candidate_city and expected_city != candidate_city:
+                        needs_disambiguation = True
+
+                if not needs_disambiguation:
                     return validated
+
+                baseline = validated
+                run_fallback = True
             baseline = validated
             run_fallback = True
         else:
@@ -396,6 +419,9 @@ class ToolRuntimeCoordinator:
         status = structured.get("status")
         if status == "matched":
             candidate = structured.get("candidate") or {}
+            candidate, refine_meta = await self._refine_candidate_location(candidate, expectation)
+            if refine_meta:
+                attachments.setdefault("detail_refine", refine_meta)
             metadata = structured.get("metadata") or {}
             if metadata:
                 attachments["structured_decision"] = metadata
@@ -405,7 +431,17 @@ class ToolRuntimeCoordinator:
 
         candidates = structured.get("candidates") if status == "candidates" else []
         if candidates:
+            refined_candidates = []
+            refine_notes = []
+            for cand in candidates:
+                updated_cand, refine_meta = await self._refine_candidate_location(cand, expectation)
+                refined_candidates.append(updated_cand)
+                if refine_meta:
+                    refine_notes.append(refine_meta)
+            candidates = refined_candidates
             attachments["structured_candidates"] = [self._compress_geo_candidate(c) for c in candidates]
+            if refine_notes:
+                attachments["detail_refine_candidates"] = refine_notes
 
         geo_policy = profile.get("llm_disambiguation") or {}
         if status == "candidates" and candidates and self._llm_manager and geo_policy.get("enabled", True):
@@ -444,6 +480,79 @@ class ToolRuntimeCoordinator:
             args["citylimit"] = False
         return args
 
+
+
+    async def _refine_candidate_location(self, candidate: Dict[str, Any], expectation: Dict[str, Any]) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        if not isinstance(candidate, dict):
+            return candidate, None
+        detail_entry = candidate.get("detail_entry")
+        if not isinstance(detail_entry, dict):
+            return candidate, None
+        address = detail_entry.get("formatted_address") or detail_entry.get("address")
+        if not isinstance(address, str) or len(address.strip()) < 4:
+            return candidate, None
+        refine_args: Dict[str, Any] = {"address": address.strip()}
+        expected_city = expectation.get("expected_city")
+        if expected_city:
+            refine_args["city"] = expected_city
+        refine_profile = self._tool_profiles.get("amap__maps_geo", {})
+        min_delta = refine_profile.get("detail_refine_min_delta_km", 0.3)
+        try:
+            min_delta = float(min_delta)
+        except (TypeError, ValueError):
+            min_delta = 0.3
+        try:
+            refine_result = await self.mcp_manager.call_tool("amap", "maps_geo", refine_args)
+        except Exception as exc:
+            return candidate, {"status": "geo_refine_exception", "error": repr(exc)}
+        if not refine_result.get("success"):
+            return candidate, {"status": "geo_refine_failed", "error": refine_result.get("error") or refine_result.get("error_type")}
+        payload = refine_result.get("result") or {}
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list) or not results:
+            return candidate, {"status": "geo_refine_empty"}
+        best = results[0]
+        new_location = best.get("location") if isinstance(best, dict) else None
+        if not isinstance(new_location, str) or not new_location.strip():
+            return candidate, {"status": "geo_refine_missing_location"}
+        old_location = candidate.get("location") if isinstance(candidate.get("location"), str) else None
+        distance = self._distance_between_locations(old_location, new_location) if old_location else None
+        if distance is not None and distance < min_delta:
+            return candidate, {"status": "geo_refine_distance_below_threshold", "distance": distance}
+        refined = dict(candidate)
+        refined["location"] = new_location
+        if isinstance(best, dict):
+            refined.setdefault("adcode", best.get("adcode") or best.get("citycode"))
+        match_context = refined.get("match_context") if isinstance(refined.get("match_context"), dict) else {}
+        match_context = dict(match_context)
+        match_context["refined_by_detail"] = True
+        if distance is not None:
+            match_context["refined_distance_km"] = distance
+        refined["match_context"] = match_context
+        refine_meta = {"status": "geo_refine_success", "distance": distance, "args": refine_args}
+        return refined, refine_meta
+
+    def _distance_between_locations(self, first: Optional[str], second: Optional[str]) -> Optional[float]:
+        pt1 = self._parse_location(first)
+        pt2 = self._parse_location(second)
+        if not pt1 or not pt2:
+            return None
+        (lng1, lat1), (lng2, lat2) = pt1, pt2
+        rad = math.radians
+        dlat = rad(lat2 - lat1)
+        dlng = rad(lng2 - lng1)
+        a = math.sin(dlat / 2) ** 2 + math.cos(rad(lat1)) * math.cos(rad(lat2)) * math.sin(dlng / 2) ** 2
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        return 6371.0 * c
+
+    def _parse_location(self, value: Optional[str]) -> Optional[tuple[float, float]]:
+        if not isinstance(value, str) or "," not in value:
+            return None
+        try:
+            lng, lat = value.split(",", 1)
+            return float(lng.strip()), float(lat.strip())
+        except (ValueError, TypeError):
+            return None
     def _collect_geo_expectation(
         self,
         tool_args: Dict[str, Any],
@@ -1533,12 +1642,17 @@ def _looks_like_poi_name(text: Optional[str]) -> bool:
         t = str(text).strip()
         if not t:
             return False
+        base_suffixes = (
+            "站","大厦","集团","酒店","中心","广场","大学","医院","景区","公园","机场","车站","宾馆","公司","科技园","学校","小学","中学","幼儿园","学院","书城","博物馆","图书馆"
+        )
         try:
-            suffixes = get_rules_registry().poi_suffixes() or (
-                "站","大厦","集团","酒店","中心","广场","大学","医院","景区","公园","机场","车站","宾馆","公司","科技园",
-            )
+            registry_suffixes = tuple(get_rules_registry().poi_suffixes() or ())
         except Exception:
-            suffixes = (
-                "站","大厦","集团","酒店","中心","广场","大学","医院","景区","公园","机场","车站","宾馆","公司","科技园",
-            )
+            registry_suffixes = ()
+        suffixes = {s for s in base_suffixes}
+        for s in registry_suffixes:
+            if isinstance(s, str):
+                cleaned = s.strip()
+                if cleaned:
+                    suffixes.add(cleaned)
         return any(t.endswith(s) for s in suffixes) or len(t) <= 10
