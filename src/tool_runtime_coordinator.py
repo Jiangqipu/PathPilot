@@ -361,11 +361,33 @@ class ToolRuntimeCoordinator:
         if result.get("success"):
             validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
             if validated.get("success"):
-                if not tool_args.get("city") and _looks_like_poi_name(original_query):
-                    baseline = validated
-                    run_fallback = True
+                needs_disambiguation = False
+                if _looks_like_poi_name(original_query):
+                    needs_disambiguation = True
                 else:
+                    expected_city = self._sanitize_city(
+                        tool_args.get("city") or plan_metadata.get("expected_city")
+                    )
+                    candidate_city = None
+                    payload = validated.get("result") or {}
+                    if isinstance(payload, dict):
+                        results_block = payload.get("results")
+                        if isinstance(results_block, list) and results_block:
+                            primary = results_block[0]
+                            if isinstance(primary, dict):
+                                candidate_city = self._sanitize_city(
+                                    primary.get("city") or primary.get("district")
+                                )
+                        elif payload.get("city"):
+                            candidate_city = self._sanitize_city(payload.get("city"))
+                    if expected_city and candidate_city and expected_city != candidate_city:
+                        needs_disambiguation = True
+
+                if not needs_disambiguation:
                     return validated
+
+                baseline = validated
+                run_fallback = True
             baseline = validated
             run_fallback = True
         else:
