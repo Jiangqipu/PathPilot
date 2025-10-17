@@ -31,7 +31,11 @@
         "confidence_threshold": 0.6,
         "max_candidates": 5,
         "temperature": 0.0
-      }
+      },
+      "detail_refine_min_delta_km": 0.3,
+      "detail_refine_max_delta_km": 5.0,
+      "detail_refine_require_city_match": true,
+      "detail_refine_only_when_missing": false
     },
     "amap__maps_text_search": {
       "context_handlers": [
