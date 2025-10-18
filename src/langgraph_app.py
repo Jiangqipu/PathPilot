@@ -33,6 +33,7 @@ from src.domain_template_registry import get_domain_template_registry
 from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
+from src.progress_reporter import ProgressReporter
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -56,6 +57,7 @@ class AgentState(TypedDict):
     subgraph_outputs: Dict[str, Any]
     cycle_start_time: Optional[float]
     cycle_count: int
+    progress_events: List[Dict[str, Any]]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -96,6 +98,8 @@ class LangGraphApp:
         merged_overrides.update(strategy_overrides)
         self.plan_type_overrides = merged_overrides
         self.template_registry = template_registry
+        self.progress_config = self._load_progress_config()
+        self.progress_reporter = ProgressReporter(self.progress_config)
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
@@ -124,6 +128,18 @@ class LangGraphApp:
         except Exception:
             # 出错时安全回退为禁用态（空配置）
             self.prefetch_cfg = {}
+
+    def _load_progress_config(self) -> Dict[str, Any]:
+        cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'progress_config.json'))
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, 'r', encoding='utf-8') as f:
+                    payload = json.load(f) or {}
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                pass
+        return {}
     def clear_history(self):
         self.conversation_history = []
         self.last_run_telemetry = {}
@@ -132,6 +148,7 @@ class LangGraphApp:
         self._last_plan_overview_signature = None
         self._last_plan_overview_stage = None
         self._last_router_human_sig = None
+        self.progress_reporter.reset("")
 
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -163,6 +180,31 @@ class LangGraphApp:
         return workflow.compile()
 
     
+    async def _record_progress_event(
+        self,
+        state: Optional[AgentState],
+        stage: str,
+        summary: str,
+        status: str = "in_progress",
+        detail: Optional[Dict[str, Any]] = None,
+        queue: Optional[asyncio.Queue] = None,
+    ) -> Dict[str, Any]:
+        safe_detail: Dict[str, Any] = {}
+        if isinstance(detail, dict):
+            for key, value in detail.items():
+                try:
+                    json.dumps(value, ensure_ascii=False)
+                    safe_detail[key] = value
+                except TypeError:
+                    safe_detail[key] = str(value)
+        event = self.progress_reporter.record(stage, summary, status=status, detail=safe_detail)
+        if state is not None:
+            events = list(state.get('progress_events') or [])
+            events.append(event)
+            state['progress_events'] = events
+        if queue:
+            await self._log_update('progress_event', json.dumps(event, ensure_ascii=False), queue)
+        return event
 
     async def context_resolver_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get('analysis') or {}
@@ -284,6 +326,14 @@ class LangGraphApp:
         # 域子图规划（等价重构阶段：追加且去重，不改变现有行为）
         try:
             analysis_dict = asdict(analysis)
+            features = analysis_dict.get('features') or []
+            summary = f"识别到 {analysis_dict.get('category') or '通用'} 场景，特征 {', '.join(features[:3]) or '暂无'}"
+            detail_payload = {
+                "category": analysis_dict.get('category'),
+                "intent": analysis_dict.get('intent'),
+                "features": features,
+            }
+            await self._record_progress_event(state, "intent_analysis", summary, status="completed", detail=detail_payload, queue=queue)
             try:
                 import os, json
                 cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'intent_rules.json'))
@@ -402,6 +452,18 @@ class LangGraphApp:
                 self.plan_manager.telemetry_payload(normalized_plan),
             )
             await self._log_plan_overview(queue, normalized_plan, "分析阶段进度")
+            total_steps = len(normalized_plan)
+            pending_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_PENDING)
+            completed_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_SUCCEEDED)
+            detail_payload = {
+                "total": total_steps,
+                "pending": pending_count,
+                "completed": completed_count,
+            }
+            summary = f"已生成 {total_steps} 项并行计划，待执行 {pending_count} 项"
+            await self._record_progress_event(state, "plan_ready", summary, status="completed", detail=detail_payload, queue=queue)
+        else:
+            await self._record_progress_event(state, "plan_ready", "无需新增计划，直接进入决策", status="completed", detail={"total": 0}, queue=queue)
         initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
         return {
             'analysis': asdict(analysis),
@@ -657,6 +719,19 @@ class LangGraphApp:
                 for issue in item.get('issues', []):
                     lines.append(f"     · {issue}")
             await self._log_update('log', '\n'.join(lines), queue)
+            valid_count = sum(1 for item in feedback if item.get('is_valid'))
+            await self._record_progress_event(
+                state,
+                "validation",
+                f"完成 {len(feedback)} 项结果验证，其中 {valid_count} 项通过",
+                status="completed",
+                detail={
+                    "total": len(feedback),
+                    "passed": valid_count,
+                    "issues": len(feedback) - valid_count,
+                },
+                queue=queue,
+            )
             pass
 
     def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
@@ -762,6 +837,14 @@ class LangGraphApp:
         else:
             log_lines.append('  <- 决策: 信息充足，生成最终回答')
             await self._log_update('progress', '💬 正在生成最终回答...', queue)
+            await self._record_progress_event(
+                state,
+                "finalizing",
+                "生成最终回答",
+                status="in_progress",
+                detail={},
+                queue=queue,
+            )
         await self._log_update('log', '\n'.join(log_lines), queue)
         return {
             'messages': [response],
@@ -1252,6 +1335,14 @@ class LangGraphApp:
         tool_calls = self._get_tool_calls_from_message(last_message)
         if not tool_calls:
             return {'messages': [], 'telemetry': state.get('telemetry', {}), 'plan': state.get('plan', []), 'pending_tool_hints': state.get('pending_tool_hints', []), 'last_cycle_had_tools': False}
+        await self._record_progress_event(
+            state,
+            "tool_execution",
+            f"准备并行执行 {len(tool_calls)} 个工具调用",
+            status="in_progress",
+            detail={"planned": len(tool_calls)},
+            queue=queue,
+        )
         await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
         if queue:
             await asyncio.sleep(0.1)
@@ -1407,6 +1498,8 @@ class LangGraphApp:
         executed_by_sig = {}
         telemetry_state = dict(state.get('telemetry', {}))
         invocations = list(telemetry_state.get('tool_invocations', []))
+        success_count = 0
+        failure_count = 0
         for log_entry, tool_message in results:
             try:
                 full_name = getattr(tool_message, 'name', None) or log_entry.get('call', '').replace('.', '__')
@@ -1443,6 +1536,10 @@ class LangGraphApp:
             rt_s = f"{rt:.3f}s" if isinstance(rt,(int,float)) else '-'
             status = '成功' if success else ('失败' if success is False else '未知')
             log_lines.append(f"  <- 结果: {status}; 用时 {rt_s}; 错误: {err_t or '-'}{fb}")
+            if success:
+                success_count += 1
+            elif success is False:
+                failure_count += 1
             metrics = log_entry.get('metrics')
             # 关键要点提炼（按工具类型提取核心字段）
             try:
@@ -1544,6 +1641,18 @@ class LangGraphApp:
             tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
         telemetry_state['tool_invocations'] = invocations[-200:]
         await self._log_update('log', '\n'.join(log_lines), queue)
+        await self._record_progress_event(
+            state,
+            "tool_execution",
+            f"完成 {len(results)} 项工具执行，成功 {success_count} 项",
+            status="completed",
+            detail={
+                "total": len(results),
+                "success": success_count,
+                "failed": failure_count,
+            },
+            queue=queue,
+        )
         should_batch, pattern, batch_data = self.batch_enhancer.should_enable_batch_processing(tool_messages)
         plan_updates: List[Dict[str, Any]] = []
         new_hints: List[str] = []
@@ -1992,6 +2101,15 @@ class LangGraphApp:
         self.conversation_history.append(HumanMessage(content=user_query))
         self.runtime_tool_cache = {}
         self.last_query = user_query
+        self.progress_reporter.reset(user_query)
+        await self._record_progress_event(
+            None,
+            "query_received",
+            f"已收到请求：{user_query}",
+            status="received",
+            detail={"query": user_query},
+            queue=update_queue,
+        )
         graph_input_state: AgentState = {
             'messages': self.conversation_history,
             'last_tool_signature': None,
@@ -2009,11 +2127,13 @@ class LangGraphApp:
             'last_cycle_had_tools': False,
             'cycle_start_time': run_started_at,
             'cycle_count': 0,
+            'progress_events': [],
         }
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
         final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        final_state['progress_events'] = list(self.progress_reporter.events)
         total_duration = time.perf_counter() - run_started_at
         final_cycle_start = final_state.get('cycle_start_time', run_started_at)
         final_cycle_index = int(final_state.get('cycle_count', 0))
@@ -2035,6 +2155,14 @@ class LangGraphApp:
         if final_cycle_index >= 1:
             await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
         await self._log_update('log', f"⏱️ 总耗时: {total_duration:.2f} 秒", update_queue)
+        await self._record_progress_event(
+            None,
+            "completed",
+            "任务处理完毕",
+            status="completed",
+            detail={"elapsed_seconds": round(total_duration, 2)},
+            queue=update_queue,
+        )
         if update_queue:
             await self._log_update('final_answer', final_response_content, update_queue)
         else:
@@ -2049,6 +2177,7 @@ class LangGraphApp:
                 'telemetry': self.last_run_telemetry,
                 'plan': final_state.get('plan', []),
                 'validation_feedback': final_state.get('validation_feedback', []),
+                'progress': self.progress_reporter.snapshot(),
             }
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None
