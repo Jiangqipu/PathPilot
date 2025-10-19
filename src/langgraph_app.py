@@ -150,6 +150,48 @@ class LangGraphApp:
         self._last_router_human_sig = None
         self.progress_reporter.reset("")
 
+    def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
+        try:
+            order = int(event.get("order", 0))
+        except (TypeError, ValueError):
+            order = 0
+        label = event.get("label") or event.get("stage") or "未知阶段"
+        status_key = event.get("status") or "in_progress"
+        status_map = {
+            "received": "已收到",
+            "in_progress": "执行中",
+            "completed": "已完成",
+            "pending": "待处理",
+            "failed": "失败",
+            "stagnated": "已中止",
+            "relaxed": "已完成",
+            "exact": "已完成",
+        }
+        status_text = status_map.get(status_key, status_key)
+        summary = (event.get("summary") or "").strip()
+        detail = event.get("detail")
+        detail_parts: List[str] = []
+        if isinstance(detail, dict):
+            for key, value in detail.items():
+                if value is None or value == "":
+                    continue
+                if isinstance(value, (int, float, str, bool)):
+                    detail_parts.append(f"{key}: {value}")
+                elif isinstance(value, list):
+                    detail_parts.append(f"{key}: {len(value)}项")
+                elif isinstance(value, dict):
+                    inner_total = value.get("total") if isinstance(value.get("total"), (int, float)) else None
+                    if inner_total is not None:
+                        detail_parts.append(f"{key}: {inner_total}")
+                if len(detail_parts) >= 2:
+                    break
+        detail_text = f" ｜ {'；'.join(detail_parts)}" if detail_parts else ""
+        main_text = f"📍 阶段 #{order:02d} · {label} ｜ 状态：{status_text}"
+        if summary:
+            main_text += f" ｜ {summary}"
+        main_text += detail_text
+        return main_text
+
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
         elif type == 'log': print(data)
@@ -204,6 +246,10 @@ class LangGraphApp:
             state['progress_events'] = events
         if queue:
             await self._log_update('progress_event', json.dumps(event, ensure_ascii=False), queue)
+        else:
+            formatted = self._format_progress_event_message(event)
+            if formatted:
+                await self._log_update('log', formatted, queue)
         return event
 
     async def context_resolver_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
