@@ -15,18 +15,24 @@
 
 ## 开发环境设置
 
-### 远程服务器连接
+### 本地开发环境
 
-- **必须通过SSH工具连接到远程服务器 `mcp2`，即: `ssh mcp2`**
-- 项目路径：`~/langgraph-refactor`
-- 虚拟环境激活：`source venv/bin/activate`
-
-### 启动命令
+**家里/单位电脑**：
 
 ```bash
-cd ~/langgraph-refactor
-source venv/bin/activate
+cd ~/projects/pathpilot/main
+source ../venv/bin/activate
 python src/main.py
+```
+
+**mcp2 服务器**：
+
+```bash
+ssh mcp2
+cd ~/projects/pathpilot/main
+../venv/bin/python src/main.py
+# 或使用便捷脚本
+~/projects/pathpilot/run-main.sh src/main.py
 ```
 
 ## 核心设计原则
