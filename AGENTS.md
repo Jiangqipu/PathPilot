@@ -17,22 +17,34 @@
 
 ### 启动程序
 
+**家里/单位电脑**：
+
 **步骤1：进入项目目录**
 
 ```bash
-cd ~/Documents/site/others/langgraph-project/langgraph-dev
+cd ~/projects/pathpilot/pp-cdx
 ```
 
 **步骤2：激活虚拟环境**
 
 ```bash
-source venv/bin/activate
+source ../venv/bin/activate
 ```
 
 **步骤3：启动程序**
 
 ```bash
 python src/main.py
+```
+
+**mcp2 服务器**：
+
+```bash
+ssh mcp2
+cd ~/projects/pathpilot/pp-cdx
+../venv/bin/python src/main.py
+# 或使用便捷脚本
+~/projects/pathpilot/run-cdx.sh src/main.py
 ```
 
 **步骤4：开始交互**
@@ -199,13 +211,13 @@ touch TASK_LIST.md
 **进入项目目录**：
 
 ```bash
-cd '/Users/yn/Library/Mobile Documents/com~apple~CloudDocs/Documents/site/others/langgraph-project/langgraph-dev'
+cd ~/projects/pathpilot/pp-cdx
 ```
 
 **激活虚拟环境**：
 
 ```bash
-source venv/bin/activate
+source ../venv/bin/activate
 ```
 
 **启动程序**：
@@ -267,7 +279,8 @@ mkdir -p logs/test_sessions
 script logs/test_sessions/test_$(date +%Y%m%d_%H%M%S).log
 
 # 然后进行正常的测试流程
-source venv/bin/activate
+cd ~/projects/pathpilot/pp-cdx
+source ../venv/bin/activate
 python src/main.py
 
 # 输入测试用例...
