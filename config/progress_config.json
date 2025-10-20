@@ -1,0 +1,11 @@
+{
+  "stages": [
+    { "id": "query_received", "label": "收到请求" },
+    { "id": "intent_analysis", "label": "意图分析" },
+    { "id": "plan_ready", "label": "计划准备" },
+    { "id": "tool_execution", "label": "工具执行" },
+    { "id": "validation", "label": "结果验证" },
+    { "id": "finalizing", "label": "生成回答" },
+    { "id": "completed", "label": "完成" }
+  ]
+}

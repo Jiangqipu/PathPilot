@@ -4,7 +4,7 @@ import json
 import asyncio
 import traceback
 import re
-import uuid
+import time
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -33,10 +33,36 @@ from src.domain_template_registry import get_domain_template_registry
 from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
+from src.progress_reporter import ProgressReporter
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
+
+TOOL_ACTION_NAMES = {
+    "12306__get-current-date": "查询当前日期",
+    "12306__get-station-code-of-citys": "查询城市火车站代码",
+    "12306__get-stations-code-in-city": "查询城市所有火车站",
+    "12306__get-station-code-by-names": "查询具体火车站代码",
+    "12306__get-tickets": "查询火车票",
+    "amap__maps_weather": "查询天气",
+    "amap__maps_geo": "解析地理位置",
+    "amap__maps_text_search": "搜索地点信息",
+    "amap__maps_around_search": "搜索周边地点",
+    "amap__maps_search_detail": "获取地点详情",
+    "amap__maps_direction_driving": "规划驾车路线",
+    "amap__maps_direction_transit_integrated": "规划公共交通路线",
+}
+
+STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
+    "query_received": ("🧭", "理解需求"),
+    "intent_analysis": ("🧭", "理解需求"),
+    "plan_ready": ("🛠️", "构建计划"),
+    "tool_execution": ("⚡", "执行验证"),
+    "validation": ("⚡", "执行验证"),
+    "finalizing": ("🧾", "整理输出"),
+    "completed": ("🧾", "整理输出"),
+}
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -54,6 +80,9 @@ class AgentState(TypedDict):
     last_cycle_had_tools: bool
     session_ctx: Dict[str, Any]
     subgraph_outputs: Dict[str, Any]
+    cycle_start_time: Optional[float]
+    cycle_count: int
+    progress_events: List[Dict[str, Any]]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -94,6 +123,10 @@ class LangGraphApp:
         merged_overrides.update(strategy_overrides)
         self.plan_type_overrides = merged_overrides
         self.template_registry = template_registry
+        self.progress_config = self._load_progress_config()
+        self.progress_reporter = ProgressReporter(self.progress_config)
+        self.stage_groups = dict(STAGE_GROUPS)
+        self.tool_action_names = dict(TOOL_ACTION_NAMES)
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
@@ -106,13 +139,12 @@ class LangGraphApp:
         self._last_plan_overview_stage: Optional[str] = None
         self._last_hint_signature: Optional[str] = None
         self._last_domain_supp_sig: Optional[str] = None
-        self._last_required_signature: Optional[str] = None
-        self._auto_required_types: set[str] = {"weather"}
-        self._auto_dispatch_tools: set[str] = {"amap__maps_weather", "amap__maps_search_detail"}
         # 默认并发上限（可通过实例属性覆盖）
         self.max_parallel_tools: Optional[int] = 8
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None
+        # 记录最近输出的宏阶段，避免重复打印
+        self._last_progress_macro: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -125,6 +157,18 @@ class LangGraphApp:
         except Exception:
             # 出错时安全回退为禁用态（空配置）
             self.prefetch_cfg = {}
+
+    def _load_progress_config(self) -> Dict[str, Any]:
+        cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'progress_config.json'))
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, 'r', encoding='utf-8') as f:
+                    payload = json.load(f) or {}
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                pass
+        return {}
     def clear_history(self):
         self.conversation_history = []
         self.last_run_telemetry = {}
@@ -133,7 +177,55 @@ class LangGraphApp:
         self._last_plan_overview_signature = None
         self._last_plan_overview_stage = None
         self._last_router_human_sig = None
-        self._last_required_signature = None
+        self.progress_reporter.reset("")
+        self._last_progress_macro = None
+
+    def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
+        try:
+            order = int(event.get("order", 0))
+        except (TypeError, ValueError):
+            order = 0
+        label = event.get("label") or event.get("stage") or "未知阶段"
+        status_key = event.get("status") or "in_progress"
+        status_map = {
+            "received": "已记录",
+            "in_progress": "执行中",
+            "completed": "已完成",
+            "pending": "待处理",
+            "failed": "失败",
+            "stagnated": "已中止",
+            "relaxed": "已完成",
+            "exact": "已完成",
+        }
+        status_text = status_map.get(status_key, status_key)
+        summary = (event.get("summary") or "").strip()
+        detail = event.get("detail")
+        lines: List[str] = []
+        if isinstance(detail, dict):
+            macro_info = detail.get("macro_stage")
+            if isinstance(macro_info, dict):
+                icon = macro_info.get("icon") or ""
+                macro_label = macro_info.get("label") or ""
+                macro_key = f"{icon}|{macro_label}" if macro_label else None
+                if macro_label and macro_key != self._last_progress_macro:
+                    prefix = f"{icon} " if icon else ""
+                    lines.append(f"{prefix}阶段：{macro_label}")
+                    self._last_progress_macro = macro_key
+        main_text = f"📍 #{order:02d} {label} ｜ 状态：{status_text}"
+        if summary:
+            main_text += f" ｜ {summary}"
+        if isinstance(detail, dict):
+            info_segments: List[str] = []
+            next_step = detail.get("next_step")
+            if isinstance(next_step, str) and next_step.strip():
+                info_segments.append(f"下一步：{next_step.strip()}")
+            notes = detail.get("notes")
+            if isinstance(notes, str) and notes.strip():
+                info_segments.append(notes.strip())
+            if info_segments:
+                main_text += " ｜ " + " ｜ ".join(info_segments)
+        lines.append(main_text)
+        return "\n".join(lines)
 
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -141,6 +233,9 @@ class LangGraphApp:
 
     async def _log(self, queue: Optional[asyncio.Queue], message: str) -> None:
         await self._log_update('log', message, queue)
+
+    def reset_progress_log_context(self) -> None:
+        self._last_progress_macro = None
 
     
     def _build_graph(self):
@@ -165,6 +260,41 @@ class LangGraphApp:
         return workflow.compile()
 
     
+    async def _record_progress_event(
+        self,
+        state: Optional[AgentState],
+        stage: str,
+        summary: str,
+        status: str = "in_progress",
+        detail: Optional[Dict[str, Any]] = None,
+        queue: Optional[asyncio.Queue] = None,
+    ) -> Dict[str, Any]:
+        stage_group = self.stage_groups.get(stage)
+        detail_payload: Dict[str, Any] = {}
+        if isinstance(detail, dict):
+            detail_payload.update(detail)
+        if stage_group:
+            icon, label = stage_group
+            detail_payload.setdefault("macro_stage", {"icon": icon, "label": label})
+        safe_detail: Dict[str, Any] = {}
+        for key, value in detail_payload.items():
+            try:
+                json.dumps(value, ensure_ascii=False)
+                safe_detail[key] = value
+            except TypeError:
+                safe_detail[key] = str(value)
+        event = self.progress_reporter.record(stage, summary, status=status, detail=safe_detail)
+        if state is not None:
+            events = list(state.get('progress_events') or [])
+            events.append(event)
+            state['progress_events'] = events
+        if queue:
+            await self._log_update('progress_event', json.dumps(event, ensure_ascii=False), queue)
+        else:
+            formatted = self._format_progress_event_message(event)
+            if formatted:
+                await self._log_update('log', formatted, queue)
+        return event
 
     async def context_resolver_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get('analysis') or {}
@@ -233,6 +363,109 @@ class LangGraphApp:
             return "  -> 🛠️  工具返回 ({}): {}".format(msg.name.replace("__", ".")[:30], content_str)
         return "  -> ❔ 未知消息"
 
+    def _normalize_tool_name(self, tool_name: Optional[str]) -> Optional[str]:
+        if not isinstance(tool_name, str):
+            return None
+        return tool_name if '__' in tool_name else tool_name.replace('.', '__')
+
+    def _describe_tool_action(
+        self,
+        tool_name: Optional[str],
+        args: Optional[Dict[str, Any]] = None,
+        plan_item: Optional[Dict[str, Any]] = None,
+        analysis: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        normalized = self._normalize_tool_name(tool_name) or ""
+        args = args or {}
+        slots = analysis.get('slots', {}) if isinstance(analysis, dict) and isinstance(analysis.get('slots'), dict) else {}
+        plan_metadata = plan_item.get('metadata') if isinstance(plan_item, dict) else {}
+        plan_type = plan_metadata.get('type') if isinstance(plan_metadata, dict) else None
+        hotel_target = slots.get('hotel_target') or slots.get('destination_address')
+        dest_city = slots.get('destination_city') or slots.get('city')
+        dest_city = dest_city[:-1] if isinstance(dest_city, str) and dest_city.endswith('市') else dest_city
+        if normalized == "12306__get-current-date":
+            return "查询当前日期以锁定目标日期"
+        if normalized == "amap__maps_weather":
+            city = args.get('city') if isinstance(args, dict) else None
+            if isinstance(city, str) and city.strip():
+                return f"获取{city.strip()}的天气预报数据"
+            return "获取天气预报数据"
+        if normalized == "amap__maps_text_search":
+            if plan_type == 'hotel_search' and hotel_target:
+                feature_desc = ''
+                features = analysis.get('features') if isinstance(analysis, dict) else []
+                if isinstance(features, list) and features:
+                    collected = [f for f in features if isinstance(f, str) and f.strip()]
+                    joined = '、'.join(collected)
+                    feature_desc = f"（含{joined}）" if joined else ''
+                return f"搜索 {hotel_target}{feature_desc} 的酒店候选"
+            keyword = args.get('keywords') if isinstance(args, dict) else None
+            if isinstance(keyword, str) and keyword.strip():
+                return f"搜索 {keyword.strip()} 的地点信息"
+            address = args.get('address') if isinstance(args, dict) else None
+            if isinstance(address, str) and address.strip():
+                return f"搜索 {address.strip()} 的地点信息"
+            return "搜索地点信息"
+        if normalized == "amap__maps_geo":
+            address = args.get('address') if isinstance(args, dict) else None
+            if isinstance(address, str) and address.strip():
+                return f"解析 {address.strip()} 的地理位置"
+            return "解析地理位置信息"
+        if normalized == "amap__maps_direction_transit_integrated":
+            origin = args.get('origin') if isinstance(args, dict) else None
+            destination = args.get('destination') if isinstance(args, dict) else None
+            if all(isinstance(val, str) and val.strip() for val in (origin, destination)):
+                return f"规划从 {origin.strip()} 到 {destination.strip()} 的公共交通路线"
+            return "规划公共交通路线"
+        if normalized == "amap__maps_direction_driving":
+            origin = args.get('origin') if isinstance(args, dict) else None
+            destination = args.get('destination') if isinstance(args, dict) else None
+            if all(isinstance(val, str) and val.strip() for val in (origin, destination)):
+                return f"规划从 {origin.strip()} 到 {destination.strip()} 的驾车路线"
+            return "规划驾车路线"
+        if normalized == "amap__maps_around_search":
+            keyword = args.get('keywords') if isinstance(args, dict) else None
+            if isinstance(keyword, str) and keyword.strip():
+                return f"搜索周边的 {keyword.strip()}"
+            return "搜索周边地点"
+        fallback = self.tool_action_names.get(normalized)
+        if fallback:
+            return fallback
+        dot_name = normalized.replace('__', '.') if normalized else None
+        plan_type = None
+        if dot_name:
+            plan_type = self.plan_type_overrides.get(dot_name) or self.plan_type_overrides.get(normalized)
+        if plan_type:
+            label = self.plan_type_labels.get(plan_type, plan_type)
+            return f"处理{label}任务"
+        return "执行关键任务"
+
+    def _summarize_tool_batch(
+        self,
+        tool_calls: List[Dict[str, Any]],
+        plan_snapshot: List[Dict[str, Any]],
+        analysis: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        summaries: List[str] = []
+        for call in tool_calls or []:
+            if not isinstance(call, dict):
+                continue
+            name = call.get('name')
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            plan_item = self._match_plan_item(name, plan_snapshot, args)
+            summaries.append(self._describe_tool_action(name, args, plan_item, analysis))
+        return summaries
+
+    def _describe_validation_outcome(self, tool_name: Optional[str], is_valid: bool) -> str:
+        normalized = self._normalize_tool_name(tool_name) or ""
+        suffix = "通过" if is_valid else "需关注"
+        if normalized == "12306__get-current-date":
+            return f"日期校验{suffix}"
+        if normalized == "amap__maps_weather":
+            return f"天气数据结构化校验{suffix}"
+        action = self._describe_tool_action(tool_name)
+        return f"{action}结果{suffix}"
+
     def _contextualize_intent(self, query: str, analysis):
         """基于对话上下文对意图进行补充，处理如“信阳呢”这类省略问法。
         规则：
@@ -286,6 +519,17 @@ class LangGraphApp:
         # 域子图规划（等价重构阶段：追加且去重，不改变现有行为）
         try:
             analysis_dict = asdict(analysis)
+            features = analysis_dict.get('features') or []
+            category_label = analysis_dict.get('category') or '通用'
+            feature_count = len(features)
+            summary = f"解析需求，判定为【{category_label}】场景，抽取 {feature_count} 个要素"
+            detail_payload = {
+                "category": category_label,
+                "intent": analysis_dict.get('intent'),
+                "features": features,
+                "next_step": "整理执行计划",
+            }
+            await self._record_progress_event(state, "intent_analysis", summary, status="completed", detail=detail_payload, queue=queue)
             try:
                 import os, json
                 cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'intent_rules.json'))
@@ -404,6 +648,28 @@ class LangGraphApp:
                 self.plan_manager.telemetry_payload(normalized_plan),
             )
             await self._log_plan_overview(queue, normalized_plan, "分析阶段进度")
+            total_steps = len(normalized_plan)
+            pending_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_PENDING)
+            completed_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_SUCCEEDED)
+            next_step_hint = self._describe_next_plan_step(normalized_plan)
+            detail_payload = {
+                "total": total_steps,
+                "pending": pending_count,
+                "completed": completed_count,
+            }
+            if next_step_hint:
+                detail_payload["next_step"] = next_step_hint
+            summary = f"确认执行方案，包含 {total_steps} 步，待执行 {pending_count} 步"
+            await self._record_progress_event(state, "plan_ready", summary, status="completed", detail=detail_payload, queue=queue)
+        else:
+            await self._record_progress_event(
+                state,
+                "plan_ready",
+                "确认执行方案，当前无需新增计划",
+                status="completed",
+                detail={"total": 0, "next_step": "进入决策阶段"},
+                queue=queue,
+            )
         initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
         return {
             'analysis': asdict(analysis),
@@ -509,10 +775,8 @@ class LangGraphApp:
 
     def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
         metadata = item.get("metadata") or {}
-        tool_name = item.get('tool')
         plan_type = metadata.get("type")
         if plan_type:
-            return plan_type
             return plan_type
         tool_name = item.get("tool")
         if not tool_name:
@@ -591,59 +855,30 @@ class LangGraphApp:
             return ""
         return "\n".join(lines)
 
-
-
-    def _is_plan_item_effectively_resolved(self, item: Dict[str, Any]) -> bool:
-        if not isinstance(item, dict):
-            return True
-        status = item.get("status")
-        if status == self.plan_manager.STATUS_SUCCEEDED:
-            return True
-        metadata = item.get("metadata") or {}
-        tool_name = item.get('tool')
-        if metadata.get("allow_skip"):
-            return True
-        if metadata.get("type") == "hotel_search" and tool_name == 'amap__maps_text_search':
-            session_ctx = self.session_context if isinstance(self.session_context, dict) else {}
-            candidates = session_ctx.get('poi_candidates') if isinstance(session_ctx, dict) else None
-            if isinstance(candidates, list) and candidates:
-                return True
-        if status == self.plan_manager.STATUS_FAILED:
-            allowed = metadata.get("allow_skip_errors")
-            if isinstance(allowed, (list, tuple)) and item.get("last_error_type") in allowed:
-                metadata.setdefault("skipped_due_to", item.get("last_error_type"))
-                return True
-        return False
-
-    def _required_plan_items(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        required: List[Dict[str, Any]] = []
-        for item in plan or []:
-            if not isinstance(item, dict):
+    def _describe_next_plan_step(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        for entry in plan:
+            if not isinstance(entry, dict):
                 continue
-            if self._is_plan_item_effectively_resolved(item):
+            status = entry.get('status', PLAN_STATUS_PENDING)
+            if status != PLAN_STATUS_PENDING:
                 continue
-            metadata = item.get("metadata") or {}
-            item_type = metadata.get("type")
-            if metadata.get("required") is True or (item_type in self._auto_required_types):
-                required.append(item)
-        return required
-
-    def _render_required_instruction(self, items: List[Dict[str, Any]]) -> str:
-        if not items:
-            return ""
-        lines = ["⚠️ 仍有必要计划未完成，请先完成以下工具调用再生成总结："]
-        for entry in items[:4]:
-            tool = (entry.get("tool") or "").replace("__", ".")
-            args_preview = json.dumps(entry.get("args", {}), ensure_ascii=False)
-            item_type = (entry.get("metadata") or {}).get("type")
-            if item_type:
-                lines.append(f"- [{item_type}] {tool} -> {args_preview}")
-            else:
-                lines.append(f"- {tool} -> {args_preview}")
-        if len(items) > 4:
-            lines.append(f"- 其余 {len(items) - 4} 项计划待执行")
-        lines.append("请优先完成上述工具调用，若多次失败请在回答中说明原因。")
-        return "\n".join(lines)
+            args = entry.get('args') if isinstance(entry.get('args'), dict) else {}
+            plan_type = self._resolve_plan_type(entry)
+            label = self.plan_type_labels.get(plan_type, plan_type) if plan_type else None
+            target = None
+            if isinstance(args, dict):
+                for key in ('city', 'address', 'keywords', 'destination', 'origin', 'station'):
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        target = value.strip()
+                        break
+            if label and target:
+                return f"推进 {target} 的{label}"
+            if label:
+                return f"推进{label}步骤"
+            if target:
+                return f"推进与 {target} 相关的任务"
+        return None
 
     async def _log_plan_overview(self, queue: Optional[asyncio.Queue], plan: List[Dict[str, Any]], stage: str) -> None:
         if not plan:
@@ -715,16 +950,30 @@ class LangGraphApp:
                 for issue in item.get('issues', []):
                     lines.append(f"     · {issue}")
             await self._log_update('log', '\n'.join(lines), queue)
+            valid_count = sum(1 for item in feedback if item.get('is_valid'))
+            validation_summaries = [
+                self._describe_validation_outcome(item.get('tool'), bool(item.get('is_valid')))
+                for item in feedback
+            ]
+            validation_summary = '；'.join(validation_summaries) if validation_summaries else f"完成 {len(feedback)} 项结果验证"
+            next_step_hint = "准备生成最终回答" if valid_count == len(feedback) else "根据反馈进行修正"
+            await self._record_progress_event(
+                state,
+                "validation",
+                validation_summary,
+                status="completed",
+                detail={
+                    "total": len(feedback),
+                    "passed": valid_count,
+                    "issues": len(feedback) - valid_count,
+                    "next_step": next_step_hint,
+                },
+                queue=queue,
+            )
             pass
 
     def should_continue(self, state: AgentState, config: RunnableConfig) -> str:
-        messages = state.get('messages') or []
-        last_message = messages[-1] if messages else None
-        if last_message and self._get_tool_calls_from_message(last_message):
-            return "continue"
-        if self._required_plan_items(state.get('plan', [])):
-            return "continue"
-        return "end"
+        return "continue" if self._get_tool_calls_from_message(state['messages'][-1]) else "end"
     def check_for_stagnation(self, state: AgentState, config: RunnableConfig) -> str:
         failures = state.get('consecutive_failures', 0)
         if failures >= self.max_consecutive_failures:
@@ -760,6 +1009,17 @@ class LangGraphApp:
         queue = config.get('configurable', {}).get('update_queue')
         await self._log_plan_overview(queue, state.get('plan', []), "决策前进度")
         await self._log_update('progress', '🧠 正在思考...', queue)
+
+        now = time.perf_counter()
+        cycle_start = state.get('cycle_start_time')
+        current_cycle = int(state.get('cycle_count', 0))
+        if cycle_start is not None and current_cycle >= 1:
+            duration = max(now - cycle_start, 0.0)
+            await self._log_update('log', f"⏱️ 第{current_cycle}轮耗时: {duration:.2f} 秒", queue)
+        if current_cycle >= 1:
+            next_cycle_index = current_cycle + 1
+        else:
+            next_cycle_index = 1
         log_lines = ['\n--- 🧠 [路由节点] ---']
         relevant_messages: List[BaseMessage] = []
         if state['messages']:
@@ -803,66 +1063,6 @@ class LangGraphApp:
                 more = len(pending_hints) - 3
                 suffix = f" (+{more} 项)" if more > 0 else ''
                 log_lines.append(f"  -> 计划提示: {show}{suffix}")
-        
-        state_session_ctx = state.get('session_ctx') if isinstance(state.get('session_ctx'), dict) else self.session_context
-        required_pending = self._required_plan_items(state.get('plan', []))
-        if required_pending:
-            sig_parts: List[str] = []
-            for entry in required_pending:
-                tool_name = entry.get('tool') or ''
-                args = entry.get('args', {}) if isinstance(entry.get('args'), dict) else {}
-                try:
-                    sig_parts.append(self._create_tool_signature(tool_name, args))
-                except Exception:
-                    sig_parts.append(tool_name)
-            signature = '|'.join(sorted(sig_parts))
-            auto_dispatch: List[tuple[str, Dict[str, Any]]] = []
-            analysis_dict = analysis if isinstance(analysis, dict) else {}
-            for entry in required_pending:
-                tool_name = entry.get('tool') or ''
-                if tool_name in self._auto_dispatch_tools:
-                    auto_args = dict(entry.get('args') or {})
-                    slot_key = (entry.get('metadata') or {}).get('slot_key')
-                    state_payload = dict(state)
-                    if 'session_ctx' not in state_payload:
-                        state_payload['session_ctx'] = state_session_ctx
-                    if slot_key:
-                        state_payload['binder_slot_key'] = slot_key
-                        state_payload['binder_slot_city_key'] = f"{slot_key}_city"
-                    try:
-                        self.argument_binder.bind(
-                            tool_name,
-                            auto_args,
-                            plan_item=entry,
-                            analysis=analysis_dict,
-                            state=state_payload,
-                        )
-                    except Exception:
-                        pass
-                    if tool_name == 'amap__maps_search_detail' and not auto_args.get('id'):
-                        continue
-                    auto_dispatch.append((tool_name, auto_args))
-            if auto_dispatch:
-                self._last_required_signature = signature
-                tool_calls_payload: List[ToolCall] = []
-                dispatched_labels: List[str] = []
-                for tool_name, auto_args in auto_dispatch:
-                    call_id = f"auto_{uuid.uuid4().hex[:8]}"
-                    tool_calls_payload.append(ToolCall(id=call_id, name=tool_name, args=auto_args))
-                    dispatched_labels.append(tool_name.replace('__', '.'))
-                log_lines.append(f"  <- 自动派发工具 -> [{', '.join(dispatched_labels)}]")
-                auto_message = AIMessage(content="", tool_calls=tool_calls_payload)
-                await self._log_update('log', '\n'.join(log_lines), queue)
-                return {'messages': [auto_message], 'pending_tool_hints': pending_hints, 'last_cycle_had_tools': True}
-            if signature != (self._last_required_signature or ''):
-                instruction = self._render_required_instruction(required_pending)
-                if instruction:
-                    hint_messages.append(SystemMessage(content=instruction))
-                    log_lines.append(f"  -> 必要计划未完成: {len(required_pending)} 项")
-                self._last_required_signature = signature
-        else:
-            self._last_required_signature = None
-
         tools_for_llm = self._sorted_tools_for_llm(category)
         response = await self.llm_manager.tool_router_completion(
             messages=state['messages'] + hint_messages,
@@ -875,8 +1075,24 @@ class LangGraphApp:
         else:
             log_lines.append('  <- 决策: 信息充足，生成最终回答')
             await self._log_update('progress', '💬 正在生成最终回答...', queue)
+            await self._record_progress_event(
+                state,
+                "finalizing",
+                "汇总信息，准备生成最终答复",
+                status="in_progress",
+                detail={
+                    "next_step": "输出最终回答",
+                },
+                queue=queue,
+            )
         await self._log_update('log', '\n'.join(log_lines), queue)
-        return {'messages': [response], 'pending_tool_hints': [], 'last_cycle_had_tools': bool(tool_calls)}
+        return {
+            'messages': [response],
+            'pending_tool_hints': [],
+            'last_cycle_had_tools': bool(tool_calls),
+            'cycle_start_time': now,
+            'cycle_count': next_cycle_index,
+        }
 
     def _group_tool_calls_by_server(self, tool_calls: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -1359,10 +1575,24 @@ class LangGraphApp:
         tool_calls = self._get_tool_calls_from_message(last_message)
         if not tool_calls:
             return {'messages': [], 'telemetry': state.get('telemetry', {}), 'plan': state.get('plan', []), 'pending_tool_hints': state.get('pending_tool_hints', []), 'last_cycle_had_tools': False}
+        plan_snapshot = list(state.get('plan', []))
+        analysis_snapshot = state.get('analysis') if isinstance(state.get('analysis'), dict) else (state.get('analysis') or {})
+        action_descriptions = self._summarize_tool_batch(tool_calls, plan_snapshot, analysis_snapshot)
+        action_summary = '；'.join(action_descriptions) if action_descriptions else f"启动 {len(tool_calls)} 项任务"
+        await self._record_progress_event(
+            state,
+            "tool_execution",
+            action_summary,
+            status="in_progress",
+            detail={
+                "planned": len(tool_calls),
+                "next_step": "等待任务完成",
+            },
+            queue=queue,
+        )
         await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
         if queue:
             await asyncio.sleep(0.1)
-        plan_snapshot = list(state.get('plan', []))
         # DAG就绪性检查：当计划项存在 metadata.depends_on（依赖项）时，仅允许“依赖已完成”的调用进入本批次
         def _deps_satisfied(item: Optional[Dict[str, Any]], snapshot: List[Dict[str, Any]]) -> tuple[bool, list[str]]:
             if not isinstance(item, dict):
@@ -1416,7 +1646,7 @@ class LangGraphApp:
         deduped_calls = []
         seen_signatures = set()
         binder_logs: List[str] = []
-        analysis_snapshot = state.get('analysis') if isinstance(state.get('analysis'), dict) else (state.get('analysis') or {})
+        alignment_by_sig: Dict[str, Dict[str, Any]] = {}
         state_session_ctx = state.get('session_ctx') if isinstance(state.get('session_ctx'), dict) else self.session_context
         for tc in tool_calls:
             if isinstance(tc, dict):
@@ -1426,6 +1656,9 @@ class LangGraphApp:
                 name = getattr(tc, 'name', None)
                 args = getattr(tc, 'args', None) or {}
             plan_item = self._match_plan_item(name, plan_snapshot, args)
+            alignment_note = self._enforce_plan_alignment(name, plan_item, args, analysis_snapshot)
+            if alignment_note:
+                binder_logs.append(alignment_note)
             # 依赖未满足则跳过本轮调用，避免“先详情后搜索”等错误顺序
             ready, missing = _deps_satisfied(plan_item, plan_snapshot)
             if not ready:
@@ -1434,10 +1667,6 @@ class LangGraphApp:
                 continue
             original_args = dict(args) if isinstance(args, dict) else {}
             if isinstance(args, dict):
-                plan_args = (plan_item or {}).get('args', {}) if isinstance(plan_item, dict) else {}
-                for key, value in (plan_args or {}).items():
-                    if key in {'address', 'city', 'origin', 'destination', 'keywords', 'id'} and value not in (None, ''):
-                        args[key] = value
                 state_payload = dict(state) if isinstance(state, dict) else {}
                 if 'session_ctx' not in state_payload:
                     state_payload['session_ctx'] = state_session_ctx
@@ -1488,6 +1717,9 @@ class LangGraphApp:
                 continue
             if signature:
                 seen_signatures.add(signature)
+                alignment_by_sig[signature] = {
+                    'plan_item': plan_item,
+                }
             deduped_calls.append(tc)
         # 控制并发上限，按服务分组并行执行
         max_n = getattr(self, "max_parallel_tools", None)
@@ -1518,6 +1750,8 @@ class LangGraphApp:
         executed_by_sig = {}
         telemetry_state = dict(state.get('telemetry', {}))
         invocations = list(telemetry_state.get('tool_invocations', []))
+        success_count = 0
+        failure_count = 0
         for log_entry, tool_message in results:
             try:
                 full_name = getattr(tool_message, 'name', None) or log_entry.get('call', '').replace('.', '__')
@@ -1526,6 +1760,7 @@ class LangGraphApp:
                     'payload': log_entry.get('result'),
                     'metrics': log_entry.get('metrics'),
                     'name': full_name,
+                    'plan_item': alignment_by_sig.get(signature, {}).get('plan_item'),
                 }
             except Exception:
                 pass
@@ -1544,6 +1779,34 @@ class LangGraphApp:
             else:
                 payload = raw_payload or {}
             success = payload.get('success')
+            signature = self._create_tool_signature(full_name, log_entry.get('args', {}) or {}) if full_name else None
+            plan_item = alignment_by_sig.get(signature, {}).get('plan_item') if signature else None
+            mismatch_note = None
+            if success:
+                mismatch_note = self._detect_result_mismatch(log_entry.get('call'), log_entry.get('args') or {}, payload, plan_item, analysis_snapshot)
+                if mismatch_note:
+                    success = False
+                    payload['success'] = False
+                    payload['error'] = mismatch_note
+                    payload['error_type'] = 'RESULT_MISMATCH'
+                    serialized = json.dumps(payload, ensure_ascii=False)
+                    log_entry['result'] = serialized
+                    try:
+                        tool_message.content = serialized
+                    except Exception:
+                        pass
+                    entry = executed_by_sig.get(signature) if signature else None
+                    if isinstance(entry, dict):
+                        entry['payload'] = serialized
+                        metrics_ref = entry.get('metrics')
+                        if isinstance(metrics_ref, dict):
+                            metrics_ref['success'] = False
+                            metrics_ref['error_type'] = 'RESULT_MISMATCH'
+                    metrics_current = log_entry.get('metrics')
+                    if isinstance(metrics_current, dict):
+                        metrics_current['success'] = False
+                        metrics_current['error_type'] = 'RESULT_MISMATCH'
+                    log_lines.append(f"  ↳ 校验提示: {mismatch_note}")
             err_t = payload.get('error_type')
             rt = payload.get('response_time')
             fb = ''
@@ -1554,6 +1817,10 @@ class LangGraphApp:
             rt_s = f"{rt:.3f}s" if isinstance(rt,(int,float)) else '-'
             status = '成功' if success else ('失败' if success is False else '未知')
             log_lines.append(f"  <- 结果: {status}; 用时 {rt_s}; 错误: {err_t or '-'}{fb}")
+            if success:
+                success_count += 1
+            elif success is False:
+                failure_count += 1
             metrics = log_entry.get('metrics')
             # 关键要点提炼（按工具类型提取核心字段）
             try:
@@ -1655,6 +1922,24 @@ class LangGraphApp:
             tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
         telemetry_state['tool_invocations'] = invocations[-200:]
         await self._log_update('log', '\n'.join(log_lines), queue)
+        completion_summary = action_summary
+        notes = None
+        if failure_count and success_count == 0:
+            notes = "请检查参数或稍后重试"
+        await self._record_progress_event(
+            state,
+            "tool_execution",
+            completion_summary,
+            status="completed",
+            detail={
+                "total": len(results),
+                "success": success_count,
+                "failed": failure_count,
+                "next_step": "进行结果校验",
+                **({"notes": notes} if notes else {}),
+            },
+            queue=queue,
+        )
         should_batch, pattern, batch_data = self.batch_enhancer.should_enable_batch_processing(tool_messages)
         plan_updates: List[Dict[str, Any]] = []
         new_hints: List[str] = []
@@ -1776,37 +2061,6 @@ class LangGraphApp:
                         'slot_key': md.get('slot_key')
                     }
                 })
-            if isinstance(state_session_ctx, dict):
-                poi_candidates = state_session_ctx.get('poi_candidates')
-                dispatched = state_session_ctx.setdefault('detail_dispatched_ids', [])
-            else:
-                poi_candidates = None
-                dispatched = None
-            dispatched_set = set(dispatched or [])
-            if isinstance(poi_candidates, list):
-                for poi in poi_candidates[:3]:
-                    if not isinstance(poi, dict):
-                        continue
-                    poi_id = poi.get('id')
-                    if not poi_id:
-                        continue
-                    poi_id_str = str(poi_id)
-                    if poi_id_str in dispatched_set or poi_id_str in existing_detail_ids:
-                        continue
-                    detail_updates.append({
-                        'tool': 'amap__maps_search_detail',
-                        'args': {'id': poi_id},
-                        'priority': 3.2,
-                        'metadata': {
-                            'source': 'auto_detail_from_around',
-                            'poi_name': poi.get('name'),
-                            'required': True
-                        }
-                    })
-                    existing_detail_ids.add(poi_id_str)
-                    if isinstance(dispatched, list):
-                        dispatched.append(poi_id_str)
-                        dispatched_set.add(poi_id_str)
             if detail_updates:
                 if category:
                     detail_updates = self._apply_strategy_bias(detail_updates, category)
@@ -1966,8 +2220,6 @@ class LangGraphApp:
             plan_args = item.get('args') or {}
             if self._args_subset(plan_args, call_args):
                 return item
-            if self._args_subset(call_args, plan_args):
-                return item
         return next((item for item in plan_snapshot if isinstance(item, dict) and item.get('tool') == tool_name), None)
 
     def _args_subset(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
@@ -1986,6 +2238,98 @@ class LangGraphApp:
                 if other != value:
                     return False
         return True
+
+    def _enforce_plan_alignment(
+        self,
+        tool_name: Optional[str],
+        plan_item: Optional[Dict[str, Any]],
+        call_args: Optional[Dict[str, Any]],
+        analysis: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if not tool_name or not isinstance(call_args, dict):
+            return None
+        normalized = self._normalize_tool_name(tool_name)
+        if normalized != 'amap__maps_text_search':
+            return None
+        if not isinstance(plan_item, dict):
+            return None
+        plan_args = plan_item.get('args') if isinstance(plan_item.get('args'), dict) else {}
+        adjustments: List[str] = []
+        expected_keywords = plan_args.get('keywords')
+        if isinstance(expected_keywords, str) and expected_keywords.strip():
+            current_keywords = call_args.get('keywords') if isinstance(call_args.get('keywords'), str) else ''
+            if expected_keywords not in current_keywords:
+                call_args['keywords'] = expected_keywords
+                adjustments.append(f"keywords→{expected_keywords}")
+        expected_city = plan_args.get('city') if isinstance(plan_args.get('city'), str) else None
+        if expected_city:
+            if call_args.get('city') != expected_city:
+                call_args['city'] = expected_city
+                adjustments.append(f"city→{expected_city}")
+            if 'citylimit' in plan_args:
+                call_args['citylimit'] = plan_args['citylimit']
+        else:
+            slots = analysis.get('slots') if isinstance(analysis, dict) else {}
+            dest_city = None
+            if isinstance(slots, dict):
+                dest_city = slots.get('destination_city') or slots.get('city')
+            if isinstance(dest_city, str) and dest_city:
+                normalized_city = dest_city[:-1] if dest_city.endswith('市') else dest_city
+                if normalized_city and call_args.get('city') != normalized_city:
+                    call_args['city'] = normalized_city
+                    call_args['citylimit'] = True
+                    adjustments.append(f"city→{normalized_city}")
+        if adjustments:
+            return f"  -> 参数对齐: {tool_name.replace('__', '.')} => {', '.join(adjustments)}"
+        return None
+
+    def _detect_result_mismatch(
+        self,
+        call_name: Optional[str],
+        call_args: Dict[str, Any],
+        payload: Dict[str, Any],
+        plan_item: Optional[Dict[str, Any]],
+        analysis: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if not isinstance(payload, dict):
+            return None
+        normalized = call_name.replace('.', '__') if isinstance(call_name, str) else call_name
+        if normalized != 'amap__maps_text_search':
+            return None
+        result = payload.get('result')
+        if not isinstance(result, dict):
+            return None
+        pois = result.get('pois') if isinstance(result.get('pois'), list) else None
+        if not pois:
+            return None
+        plan_args = plan_item.get('args') if isinstance(plan_item, dict) and isinstance(plan_item.get('args'), dict) else {}
+        slots = analysis.get('slots') if isinstance(analysis, dict) and isinstance(analysis.get('slots'), dict) else {}
+        city_candidates: List[str] = []
+        for candidate in (
+            plan_args.get('city'),
+            slots.get('destination_city'),
+            slots.get('city'),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                normalized_city = self._normalize_city_value(candidate) or candidate.strip().rstrip('市')
+                if normalized_city and normalized_city not in city_candidates:
+                    city_candidates.append(normalized_city)
+        if not city_candidates:
+            return None
+        top_texts: List[str] = []
+        for poi in pois[:3]:
+            if not isinstance(poi, dict):
+                continue
+            for key in ('city', 'address', 'name', 'pname', 'cityname'):
+                value = poi.get(key)
+                if isinstance(value, str) and value:
+                    top_texts.append(value)
+        if not top_texts:
+            return None
+        for token in city_candidates:
+            if any(token in text for text in top_texts):
+                return None
+        return f"返回地点未命中目标区域（预期包含 {city_candidates[0]}）"
 
     def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
         if not value:
@@ -2111,6 +2455,7 @@ class LangGraphApp:
         if not self.plugins_initialized:
             await self.plugin_manager.initialize_all()
             self.plugins_initialized = True
+        run_started_at = time.perf_counter()
         if not self.conversation_history:
             system_prompt = (
                 "你是一个追求极致效率和高稳定性的顶级智能助手。"
@@ -2135,6 +2480,16 @@ class LangGraphApp:
         self.conversation_history.append(HumanMessage(content=user_query))
         self.runtime_tool_cache = {}
         self.last_query = user_query
+        self.progress_reporter.reset(user_query)
+        self._last_progress_macro = None
+        await self._record_progress_event(
+            None,
+            "query_received",
+            f"捕获用户问题: {user_query}",
+            status="received",
+            detail={"query": user_query, "next_step": "解析意图"},
+            queue=update_queue,
+        )
         graph_input_state: AgentState = {
             'messages': self.conversation_history,
             'last_tool_signature': None,
@@ -2150,11 +2505,20 @@ class LangGraphApp:
             'session_ctx': self.session_context,
             'subgraph_outputs': {},
             'last_cycle_had_tools': False,
+            'cycle_start_time': run_started_at,
+            'cycle_count': 0,
+            'progress_events': [],
         }
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
         if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
         final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        final_state['progress_events'] = list(self.progress_reporter.events)
+        total_duration = time.perf_counter() - run_started_at
+        final_cycle_start = final_state.get('cycle_start_time', run_started_at)
+        final_cycle_index = int(final_state.get('cycle_count', 0))
+        completion_timestamp = run_started_at + total_duration
+        final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
         self.session_context = final_state.get('session_ctx', self.session_context)
         self.conversation_history = final_state["messages"]
         self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
@@ -2168,6 +2532,20 @@ class LangGraphApp:
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
 
+        if final_cycle_index >= 1:
+            await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
+        await self._log_update('log', f"⏱️ 总耗时: {total_duration:.2f} 秒", update_queue)
+        total_elapsed = round(total_duration, 2)
+        await self._record_progress_event(
+            None,
+            "completed",
+            f"处理结束，总耗时 {total_elapsed:.2f} 秒",
+            status="completed",
+            detail={
+                "elapsed_seconds": total_elapsed,
+            },
+            queue=update_queue,
+        )
         if update_queue:
             await self._log_update('final_answer', final_response_content, update_queue)
         else:
@@ -2182,6 +2560,7 @@ class LangGraphApp:
                 'telemetry': self.last_run_telemetry,
                 'plan': final_state.get('plan', []),
                 'validation_feedback': final_state.get('validation_feedback', []),
+                'progress': self.progress_reporter.snapshot(),
             }
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None

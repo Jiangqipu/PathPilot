@@ -19,9 +19,21 @@
 
 **家里/单位电脑**：
 
+**步骤1：进入项目目录**
+
 ```bash
 cd ~/projects/pathpilot/main
+```
+
+**步骤2：激活虚拟环境**
+
+```bash
 source ../venv/bin/activate
+```
+
+**步骤3：启动程序**
+
+```bash
 python src/main.py
 ```
 
@@ -175,6 +187,155 @@ touch TASK_LIST.md
 - 需要分阶段提交的复杂功能
 
 ## 测试说明
+
+### 测试执行指南
+
+#### 1. 启动测试环境
+
+**进入项目目录**：
+
+```bash
+cd ~/projects/pathpilot/pp-cdx
+```
+
+**激活虚拟环境**：
+
+```bash
+source ../venv/bin/activate
+```
+
+**启动程序**：
+
+```bash
+python src/main.py
+```
+
+#### 2. 交互式测试方法
+
+启动后会出现命令行提示符：
+
+```
+> 请输入您的问题 (输入 'new' 重置对话, 'quit' 退出):
+```
+
+**测试操作说明**：
+
+- 直接输入测试用例的问题文本
+- 观察系统返回的答案
+- 输入 `new` 重置对话上下文（开始新测试）
+- 输入 `quit` 退出程序
+
+**测试示例**：
+
+```
+> 郑州明天的天气如何
+[等待系统返回郑州明天的天气信息]
+
+> 信阳呢
+[系统应理解为查询信阳明天的天气]
+
+> new
+[对话已重置，上下文清空]
+
+> 帮我规划本周五从河南日报报业大厦到曲阜三孔景区附近的有游泳池的酒店的行程
+[等待系统返回完整行程规划]
+
+> new
+[对话已重置]
+```
+
+#### 3. 测试结果记录
+
+**自动记录测试会话**：
+
+测试会话会自动记录到日志文件中，文件名包含日期和时间戳。
+
+**首次使用：创建日志目录**
+
+```bash
+mkdir -p logs/test_sessions
+```
+
+**每次测试时执行**：
+
+```bash
+# 启动自动记录（文件名自动包含当前日期时间）
+script logs/test_sessions/test_$(date +%Y%m%d_%H%M%S).log
+
+# 然后进行正常的测试流程
+cd ~/projects/pathpilot/pp-cdx
+source ../venv/bin/activate
+python src/main.py
+
+# 输入测试用例...
+> 郑州明天的天气如何
+> 信阳呢
+> new
+> quit
+
+# 测试完成后，按 Ctrl+D 或输入 exit 结束记录
+exit
+```
+
+**日志文件说明**：
+
+- 保存位置：`logs/test_sessions/`
+- 文件名格式：`test_YYYYMMDD_HHMMSS.log`
+- 示例：`test_20250115_143022.log` （2025年1月15日 14:30:22 开始的测试）
+
+**查看测试记录**：
+
+```bash
+# 列出所有测试记录
+ls -lh logs/test_sessions/
+
+# 查看最新的测试记录
+ls -t logs/test_sessions/ | head -1 | xargs -I {} cat logs/test_sessions/{}
+
+# 查看指定日期的测试记录
+ls logs/test_sessions/test_20250115_*.log
+```
+
+**可选：使用一键启动脚本**
+
+创建 `start_test.sh` 文件：
+
+```bash
+#!/bin/bash
+mkdir -p logs/test_sessions
+LOG_FILE="logs/test_sessions/test_$(date +%Y%m%d_%H%M%S).log"
+echo "测试会话将记录到: $LOG_FILE"
+script "$LOG_FILE"
+echo "测试会话已保存到: $LOG_FILE"
+```
+
+使用方法：
+
+```bash
+# 首次使用：添加执行权限
+chmod +x start_test.sh
+
+# 每次测试：直接运行
+./start_test.sh
+```
+
+#### 4. 并发性能验证
+
+**针对测试2（复合任务并行处理）**：
+
+- 使用秒表或手机计时器记录总响应时间
+- 观察答案是否包含天气、路线、酒店三方面信息
+- 判断标准：
+  - ✅ 并行执行：总响应时间应在 3-5 秒左右
+  - ❌ 串行执行：总响应时间可能超过 8-10 秒
+
+**如何判断是否并行**：
+
+- 如果系统支持日志输出，可在另一个终端查看：
+  ```bash
+  tail -f logs/app.log  # 如果有日志文件
+  ```
+- 观察三个查询（天气、路线、酒店）的时间戳是否接近
 
 ### 基础测试用例
 
@@ -391,4 +552,3 @@ git commit -m "功能: 实现天气查询的上下文理解" \
 - 自动化验证按需使用，不必每次都执行
 - 保持代码简洁，避免过度设计
 - 优先解决核心问题，次要问题可以迭代优化
-

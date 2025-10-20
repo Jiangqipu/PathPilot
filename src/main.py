@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import os
 import signal
@@ -36,6 +37,25 @@ async def main_loop(app: LangGraphApp):
             print(f"\n{'='*50}")
             result = await app.run(user_query)
             print(f"\n🎯 查询结果:\n  📝 问题: {result.get('query')}\n  🤖 LLM: {result.get('llm_provider')}\n  🔧 使用工具: {', '.join(result.get('tools_used', []))}\n  💬 回答:\n{result.get('response')}")
+            progress = result.get("progress") if isinstance(result, dict) else None
+            events = progress.get("events") if isinstance(progress, dict) else None
+            if events:
+                print(f"\n{'='*50}\n📊 阶段进度总览")
+                if hasattr(app, "reset_progress_log_context"):
+                    app.reset_progress_log_context()
+                sorted_events = sorted(
+                    events,
+                    key=lambda evt: (
+                        evt.get("order")
+                        if isinstance(evt.get("order"), (int, float))
+                        else 0
+                    ),
+                )
+                for evt in sorted_events:
+                    message = app._format_progress_event_message(evt) if hasattr(app, "_format_progress_event_message") else None
+                    if message:
+                        print(f"  {message}")
+                print(f"{'='*50}")
             print(f"{'='*50}\n")
             
         except (KeyboardInterrupt, asyncio.CancelledError):
