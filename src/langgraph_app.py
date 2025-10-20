@@ -40,30 +40,9 @@ PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
 
-TOOL_ACTION_NAMES = {
-    "12306__get-current-date": "查询当前日期",
-    "12306__get-station-code-of-citys": "查询城市火车站代码",
-    "12306__get-stations-code-in-city": "查询城市所有火车站",
-    "12306__get-station-code-by-names": "查询具体火车站代码",
-    "12306__get-tickets": "查询火车票",
-    "amap__maps_weather": "查询天气",
-    "amap__maps_geo": "解析地理位置",
-    "amap__maps_text_search": "搜索地点信息",
-    "amap__maps_around_search": "搜索周边地点",
-    "amap__maps_search_detail": "获取地点详情",
-    "amap__maps_direction_driving": "规划驾车路线",
-    "amap__maps_direction_transit_integrated": "规划公共交通路线",
-}
+TOOL_ACTION_NAMES: Dict[str, str] = {}
 
-STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
-    "query_received": ("🧭", "理解需求"),
-    "intent_analysis": ("🧭", "理解需求"),
-    "plan_ready": ("🛠️", "构建计划"),
-    "tool_execution": ("⚡", "执行验证"),
-    "validation": ("⚡", "执行验证"),
-    "finalizing": ("🧾", "整理输出"),
-    "completed": ("🧾", "整理输出"),
-}
+STAGE_GROUPS: Dict[str, Tuple[str, str]] = {}
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -76,6 +55,8 @@ class AgentState(TypedDict):
     analysis: Optional[Dict[str, Any]]
     plan: List[Dict[str, Any]]
     plan_shared: bool
+    plan_delta: List[Dict[str, Any]]
+    plan_working: List[Dict[str, Any]]
     pending_tool_hints: List[str]
     validation_feedback: List[Dict[str, Any]]
     last_cycle_had_tools: bool
@@ -262,6 +243,7 @@ class LangGraphApp:
         workflow.add_node("intent_analysis", self.intent_analysis_node)
         workflow.add_node("context_resolver", self.context_resolver_node)
         workflow.add_node("subgraph_orchestrator", self.subgraph_orchestrator_node)
+        workflow.add_node("plan_consolidator", self.plan_consolidator_node)
         workflow.add_node("model_selection", self.model_selection_node)
         workflow.add_node("router", self.router_node)
         workflow.add_node("executor", self.executor_node)
@@ -270,7 +252,8 @@ class LangGraphApp:
         workflow.set_entry_point("intent_analysis")
         workflow.add_edge("intent_analysis", "context_resolver")
         workflow.add_edge("context_resolver", "subgraph_orchestrator")
-        workflow.add_edge("subgraph_orchestrator", "model_selection")
+        workflow.add_edge("subgraph_orchestrator", "plan_consolidator")
+        workflow.add_edge("plan_consolidator", "model_selection")
         workflow.add_edge("model_selection", "router")
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
         workflow.add_edge("executor", "validator")
@@ -684,7 +667,7 @@ class LangGraphApp:
         queue = config.get("configurable", {}).get("update_queue") if config else None
         analysis = state.get("analysis") or {}
         if not isinstance(analysis, dict):
-            return {}
+            return {"plan_delta": [], "plan_working": []}
         session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
         plan_snapshot = list(state.get("plan", []))
         cfg = getattr(self, "prefetch_cfg", {}) or {}
@@ -698,8 +681,28 @@ class LangGraphApp:
                 subgraph_outputs[key] = value
         if session_ctx is self.session_context:
             self.session_context = self.session_context_model.bind(merged_session)
-        merged_plan = self._merge_plan_contributions(plan_snapshot, plan_contrib) if plan_contrib else updated_plan
-        return {"plan": merged_plan, "session_ctx": merged_session, "subgraph_outputs": subgraph_outputs}
+        return {
+            "plan_working": updated_plan,
+            "plan_delta": plan_contrib,
+            "session_ctx": merged_session,
+            "subgraph_outputs": subgraph_outputs,
+        }
+
+    async def plan_consolidator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        base_plan = list(state.get("plan", []))
+        working_plan = state.get("plan_working") or []
+        delta_plan = state.get("plan_delta") or []
+        merged = base_plan
+        if working_plan:
+            merged = self.plan_manager.merge_plan(merged, working_plan)
+        if delta_plan:
+            merged = self.plan_manager.merge_plan(merged, delta_plan)
+        merged = self._prune_plan_with_context(merged)
+        return {
+            "plan": merged,
+            "plan_working": [],
+            "plan_delta": [],
+        }
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get("analysis") or {}
@@ -770,6 +773,8 @@ class LangGraphApp:
         }
         if isinstance(max_parallel, int) and max_parallel > 0:
             info["limit"] = max_parallel
+        if self.last_query:
+            info["conversation_id"] = self.last_query
         self.telemetry_recorder.record_parallel_batch(info)
 
     def _summarize_plan(self, query: str, plan: List[Dict[str, Any]]) -> str:
@@ -2426,6 +2431,8 @@ class LangGraphApp:
             'analysis': None,
             'plan': [],
             'plan_shared': False,
+            'plan_delta': [],
+            'plan_working': [],
             'pending_tool_hints': [],
             'validation_feedback': [],
             'session_ctx': self.session_context,
@@ -2446,7 +2453,18 @@ class LangGraphApp:
         final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
         self.session_context = self.session_context_model.bind(final_state.get('session_ctx', self.session_context))
         self.conversation_history = final_state["messages"]
-        self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
+        self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []}) or {"tool_invocations": []}
+        parallel_summary = self.telemetry_recorder.summarize_parallel_batches(self.last_query)
+        if parallel_summary:
+            if isinstance(self.last_run_telemetry, dict):
+                self.last_run_telemetry["parallel_summary"] = parallel_summary
+            summary_msg = (
+                f"⚙️ 并发概览：批次 {parallel_summary['count']} 个，"
+                f"平均耗时 {parallel_summary['avg_duration']:.2f}s，"
+                f"平均规模 {parallel_summary['avg_batch_size']:.1f}，"
+                f"最大规模 {parallel_summary['max_batch_size']}。"
+            )
+            await self._log_update('log', summary_msg, update_queue)
         last_message = final_state["messages"][-1]
         final_response_content = "处理已结束。"
         self.runtime_tool_cache = {}

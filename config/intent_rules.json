@@ -168,6 +168,9 @@
       ],
       "tool": "amap__maps_direction_transit_integrated",
       "priority": 3.2
+    },
+    "tickets": {
+      "train_filter_flags": "GCD"
     }
   }
 }

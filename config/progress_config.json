@@ -1,11 +1,25 @@
 {
-  "stages": [
-    { "id": "query_received", "label": "收到请求" },
-    { "id": "intent_analysis", "label": "意图分析" },
-    { "id": "plan_ready", "label": "计划准备" },
-    { "id": "tool_execution", "label": "工具执行" },
-    { "id": "validation", "label": "结果验证" },
-    { "id": "finalizing", "label": "生成回答" },
-    { "id": "completed", "label": "完成" }
-  ]
+  "stage_groups": {
+    "query_received": { "icon": "🧭", "label": "理解需求" },
+    "intent_analysis": { "icon": "🧭", "label": "理解需求" },
+    "plan_ready": { "icon": "🛠️", "label": "构建计划" },
+    "tool_execution": { "icon": "⚡", "label": "执行验证" },
+    "validation": { "icon": "⚡", "label": "执行验证" },
+    "finalizing": { "icon": "🧾", "label": "整理输出" },
+    "completed": { "icon": "🧾", "label": "整理输出" }
+  },
+  "tool_action_names": {
+    "12306__get-current-date": "查询当前日期",
+    "12306__get-station-code-of-citys": "查询城市火车站代码",
+    "12306__get-stations-code-in-city": "查询城市所有火车站",
+    "12306__get-station-code-by-names": "查询具体火车站代码",
+    "12306__get-tickets": "查询火车票",
+    "amap__maps_weather": "查询天气",
+    "amap__maps_geo": "解析地理位置",
+    "amap__maps_text_search": "搜索地点信息",
+    "amap__maps_around_search": "搜索周边地点",
+    "amap__maps_search_detail": "获取地点详情",
+    "amap__maps_direction_driving": "规划驾车路线",
+    "amap__maps_direction_transit_integrated": "规划公共交通路线"
+  }
 }

@@ -69,6 +69,14 @@ class SlotFiller:
     def transit_keywords(self) -> Tuple[str, ...]:
         return self._transit_keywords
 
+    def _tickets_filter_flags(self) -> Optional[str]:
+        defaults = self._rules.plan_defaults().get("tickets", {})
+        if isinstance(defaults, dict):
+            flags = defaults.get("train_filter_flags")
+            if isinstance(flags, str) and flags.strip():
+                return flags.strip()
+        return None
+
     def _city_suffixes(self) -> Tuple[str, ...]:
         suffixes = self._rules.city_suffixes()
         return suffixes if suffixes else ("市", "县", "区", "州", "盟", "旗")
@@ -369,18 +377,20 @@ class SlotFiller:
                 metadata={'type': 'route'}
             ))
 
-            if self._can_fetch_tickets(slots, station_codes):
-                plan.append(self._plan_item(
-                    tool='12306__get-tickets',
-                    args={
-                        'date': slots.get('target_date'),
-                        'fromStation': station_codes['origin'],
-                        'toStation': station_codes['destination'],
-                        'trainFilterFlags': 'GCD',
-                    },
-                    priority=2.5,
-                    metadata={'type': 'tickets'}
-                ))
+        if self._can_fetch_tickets(slots, station_codes):
+            plan.append(self._plan_item(
+                tool='12306__get-tickets',
+                args={
+                    'date': slots.get('target_date'),
+                    'fromStation': station_codes['origin'],
+                    'toStation': station_codes['destination'],
+                },
+                priority=2.5,
+                metadata={'type': 'tickets'}
+            ))
+            flags = self._tickets_filter_flags()
+            if flags:
+                plan[-1]['args']['trainFilterFlags'] = flags
 
             return plan
 
@@ -430,18 +440,20 @@ class SlotFiller:
                     priority=3.0,
                     metadata={'type': 'station_code_by_name', 'source': 'fallback_candidate'}
                 ))
-            if self._can_fetch_tickets(slots, station_codes):
-                plan.append(self._plan_item(
-                    tool='12306__get-tickets',
-                    args={
-                        'date': slots.get('target_date'),
-                        'fromStation': station_codes['origin'],
-                        'toStation': station_codes['destination'],
-                        'trainFilterFlags': 'GCD',
-                    },
-                    priority=2.8,
-                    metadata={'type': 'tickets'}
-                ))
+        if self._can_fetch_tickets(slots, station_codes):
+            plan.append(self._plan_item(
+                tool='12306__get-tickets',
+                args={
+                    'date': slots.get('target_date'),
+                    'fromStation': station_codes['origin'],
+                    'toStation': station_codes['destination'],
+                },
+                priority=2.8,
+                metadata={'type': 'tickets'}
+            ))
+            flags = self._tickets_filter_flags()
+            if flags:
+                plan[-1]['args']['trainFilterFlags'] = flags
             return plan
 
         return plan

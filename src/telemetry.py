@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import statistics
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 from datetime import datetime
@@ -92,6 +93,30 @@ class TelemetryRecorder:
         entry["timestamp"] = datetime.utcnow().isoformat()
         self.data.setdefault("parallel_batches", []).append(entry)
         self._flush()
+
+    def summarize_parallel_batches(self, conversation_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        batches = list(self.data.get("parallel_batches", []))
+        if conversation_id:
+            batches = [item for item in batches if item.get("conversation_id") == conversation_id]
+        if not batches:
+            return None
+        count = len(batches)
+        total_duration = sum(float(item.get("duration", 0) or 0.0) for item in batches)
+        avg_duration = total_duration / count if count else 0.0
+        total_size = sum(int(item.get("batch_size", 0) or 0) for item in batches)
+        avg_size = total_size / count if count else 0.0
+        max_size = max(int(item.get("batch_size", 0) or 0) for item in batches)
+        servers = Counter(item.get("server", "unknown") for item in batches)
+        tools = Counter(tool for item in batches for tool in item.get("tools", []) if tool)
+        return {
+            "count": count,
+            "total_duration": round(total_duration, 4),
+            "avg_duration": round(avg_duration, 4),
+            "avg_batch_size": round(avg_size, 2),
+            "max_batch_size": max_size,
+            "server_distribution": dict(servers),
+            "tool_distribution": dict(tools),
+        }
 
     def record_evaluation(self, evaluation: Dict[str, Any]) -> None:
         self.data.setdefault("runs", []).append({
