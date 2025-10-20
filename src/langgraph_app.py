@@ -127,6 +127,7 @@ class LangGraphApp:
         self.progress_reporter = ProgressReporter(self.progress_config)
         self.stage_groups = dict(STAGE_GROUPS)
         self.tool_action_names = dict(TOOL_ACTION_NAMES)
+        self.plan_match_threshold = 0.6
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
@@ -452,7 +453,7 @@ class LangGraphApp:
                 continue
             name = call.get('name')
             args = call.get('args') if isinstance(call.get('args'), dict) else {}
-            plan_item = self._match_plan_item(name, plan_snapshot, args)
+            plan_item, match_score = self._match_plan_item(name, plan_snapshot, args)
             summaries.append(self._describe_tool_action(name, args, plan_item, analysis))
         return summaries
 
@@ -1655,8 +1656,8 @@ class LangGraphApp:
             else:
                 name = getattr(tc, 'name', None)
                 args = getattr(tc, 'args', None) or {}
-            plan_item = self._match_plan_item(name, plan_snapshot, args)
-            alignment_note = self._enforce_plan_alignment(name, plan_item, args, analysis_snapshot)
+            plan_item, match_score = self._match_plan_item(name, plan_snapshot, args)
+            alignment_note = self._enforce_plan_alignment(name, plan_item, args, analysis_snapshot, match_score)
             if alignment_note:
                 binder_logs.append(alignment_note)
             # 依赖未满足则跳过本轮调用，避免“先详情后搜索”等错误顺序
@@ -1719,6 +1720,7 @@ class LangGraphApp:
                 seen_signatures.add(signature)
                 alignment_by_sig[signature] = {
                     'plan_item': plan_item,
+                    'match_score': match_score,
                 }
             deduped_calls.append(tc)
         # 控制并发上限，按服务分组并行执行
@@ -1781,32 +1783,6 @@ class LangGraphApp:
             success = payload.get('success')
             signature = self._create_tool_signature(full_name, log_entry.get('args', {}) or {}) if full_name else None
             plan_item = alignment_by_sig.get(signature, {}).get('plan_item') if signature else None
-            mismatch_note = None
-            if success:
-                mismatch_note = self._detect_result_mismatch(log_entry.get('call'), log_entry.get('args') or {}, payload, plan_item, analysis_snapshot)
-                if mismatch_note:
-                    success = False
-                    payload['success'] = False
-                    payload['error'] = mismatch_note
-                    payload['error_type'] = 'RESULT_MISMATCH'
-                    serialized = json.dumps(payload, ensure_ascii=False)
-                    log_entry['result'] = serialized
-                    try:
-                        tool_message.content = serialized
-                    except Exception:
-                        pass
-                    entry = executed_by_sig.get(signature) if signature else None
-                    if isinstance(entry, dict):
-                        entry['payload'] = serialized
-                        metrics_ref = entry.get('metrics')
-                        if isinstance(metrics_ref, dict):
-                            metrics_ref['success'] = False
-                            metrics_ref['error_type'] = 'RESULT_MISMATCH'
-                    metrics_current = log_entry.get('metrics')
-                    if isinstance(metrics_current, dict):
-                        metrics_current['success'] = False
-                        metrics_current['error_type'] = 'RESULT_MISMATCH'
-                    log_lines.append(f"  ↳ 校验提示: {mismatch_note}")
             err_t = payload.get('error_type')
             rt = payload.get('response_time')
             fb = ''
@@ -2211,16 +2187,44 @@ class LangGraphApp:
         if log_lines: await self._log_update('log', '\n'.join(log_lines), queue)
 
 
-    def _match_plan_item(self, tool_name: Optional[str], plan_snapshot: List[Dict[str, Any]], call_args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _match_plan_item(self, tool_name: Optional[str], plan_snapshot: List[Dict[str, Any]], call_args: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], float]:
         if not tool_name or not plan_snapshot:
-            return None
+            return None, 0.0
+        best_item: Optional[Dict[str, Any]] = None
+        best_score = -1.0
         for item in plan_snapshot:
             if not isinstance(item, dict) or item.get('tool') != tool_name:
                 continue
-            plan_args = item.get('args') or {}
-            if self._args_subset(plan_args, call_args):
-                return item
-        return next((item for item in plan_snapshot if isinstance(item, dict) and item.get('tool') == tool_name), None)
+            plan_args = item.get('args') if isinstance(item.get('args'), dict) else {}
+            score = self._plan_match_score(plan_args, call_args)
+            if score > best_score:
+                best_score = score
+                best_item = item
+        if best_score < self.plan_match_threshold:
+            return None, max(best_score, 0.0)
+        return best_item, best_score
+
+    def _plan_match_score(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> float:
+        if not isinstance(expected, dict) or not isinstance(actual, dict):
+            return 0.0
+        candidate_keys = {k for k, v in expected.items() if v is not None}
+        if not candidate_keys:
+            return 1.0
+        score = 0.0
+        total = float(len(candidate_keys))
+        for key in candidate_keys:
+            exp_val = expected.get(key)
+            act_val = actual.get(key)
+            if act_val is None:
+                continue
+            if exp_val == act_val:
+                score += 1.0
+            elif isinstance(exp_val, str) and isinstance(act_val, str):
+                exp_low = exp_val.lower()
+                act_low = act_val.lower()
+                if exp_low in act_low or act_low in exp_low:
+                    score += 0.5
+        return score / total if total else 0.0
 
     def _args_subset(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
         if not isinstance(expected, dict):
@@ -2245,6 +2249,7 @@ class LangGraphApp:
         plan_item: Optional[Dict[str, Any]],
         call_args: Optional[Dict[str, Any]],
         analysis: Optional[Dict[str, Any]],
+        match_score: Optional[float],
     ) -> Optional[str]:
         if not tool_name or not isinstance(call_args, dict):
             return None
@@ -2252,6 +2257,8 @@ class LangGraphApp:
         if normalized != 'amap__maps_text_search':
             return None
         if not isinstance(plan_item, dict):
+            return None
+        if match_score is not None and match_score < self.plan_match_threshold:
             return None
         plan_args = plan_item.get('args') if isinstance(plan_item.get('args'), dict) else {}
         adjustments: List[str] = []
@@ -2282,54 +2289,6 @@ class LangGraphApp:
         if adjustments:
             return f"  -> 参数对齐: {tool_name.replace('__', '.')} => {', '.join(adjustments)}"
         return None
-
-    def _detect_result_mismatch(
-        self,
-        call_name: Optional[str],
-        call_args: Dict[str, Any],
-        payload: Dict[str, Any],
-        plan_item: Optional[Dict[str, Any]],
-        analysis: Optional[Dict[str, Any]],
-    ) -> Optional[str]:
-        if not isinstance(payload, dict):
-            return None
-        normalized = call_name.replace('.', '__') if isinstance(call_name, str) else call_name
-        if normalized != 'amap__maps_text_search':
-            return None
-        result = payload.get('result')
-        if not isinstance(result, dict):
-            return None
-        pois = result.get('pois') if isinstance(result.get('pois'), list) else None
-        if not pois:
-            return None
-        plan_args = plan_item.get('args') if isinstance(plan_item, dict) and isinstance(plan_item.get('args'), dict) else {}
-        slots = analysis.get('slots') if isinstance(analysis, dict) and isinstance(analysis.get('slots'), dict) else {}
-        city_candidates: List[str] = []
-        for candidate in (
-            plan_args.get('city'),
-            slots.get('destination_city'),
-            slots.get('city'),
-        ):
-            if isinstance(candidate, str) and candidate.strip():
-                normalized_city = self._normalize_city_value(candidate) or candidate.strip().rstrip('市')
-                if normalized_city and normalized_city not in city_candidates:
-                    city_candidates.append(normalized_city)
-        if not city_candidates:
-            return None
-        top_texts: List[str] = []
-        for poi in pois[:3]:
-            if not isinstance(poi, dict):
-                continue
-            for key in ('city', 'address', 'name', 'pname', 'cityname'):
-                value = poi.get(key)
-                if isinstance(value, str) and value:
-                    top_texts.append(value)
-        if not top_texts:
-            return None
-        for token in city_candidates:
-            if any(token in text for text in top_texts):
-                return None
-        return f"返回地点未命中目标区域（预期包含 {city_candidates[0]}）"
 
     def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
         if not value:
