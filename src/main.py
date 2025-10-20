@@ -41,6 +41,8 @@ async def main_loop(app: LangGraphApp):
             events = progress.get("events") if isinstance(progress, dict) else None
             if events:
                 print(f"\n{'='*50}\n📊 阶段进度总览")
+                if hasattr(app, "reset_progress_log_context"):
+                    app.reset_progress_log_context()
                 sorted_events = sorted(
                     events,
                     key=lambda evt: (

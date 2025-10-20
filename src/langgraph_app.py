@@ -39,6 +39,31 @@ PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
 
+TOOL_ACTION_NAMES = {
+    "12306__get-current-date": "查询当前日期",
+    "12306__get-station-code-of-citys": "查询城市火车站代码",
+    "12306__get-stations-code-in-city": "查询城市所有火车站",
+    "12306__get-station-code-by-names": "查询具体火车站代码",
+    "12306__get-tickets": "查询火车票",
+    "amap__maps_weather": "查询天气",
+    "amap__maps_geo": "解析地理位置",
+    "amap__maps_text_search": "搜索地点信息",
+    "amap__maps_around_search": "搜索周边地点",
+    "amap__maps_search_detail": "获取地点详情",
+    "amap__maps_direction_driving": "规划驾车路线",
+    "amap__maps_direction_transit_integrated": "规划公共交通路线",
+}
+
+STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
+    "query_received": ("🧭", "理解需求"),
+    "intent_analysis": ("🧭", "理解需求"),
+    "plan_ready": ("🛠️", "构建计划"),
+    "tool_execution": ("⚡", "执行验证"),
+    "validation": ("⚡", "执行验证"),
+    "finalizing": ("🧾", "整理输出"),
+    "completed": ("🧾", "整理输出"),
+}
+
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
@@ -100,6 +125,8 @@ class LangGraphApp:
         self.template_registry = template_registry
         self.progress_config = self._load_progress_config()
         self.progress_reporter = ProgressReporter(self.progress_config)
+        self.stage_groups = dict(STAGE_GROUPS)
+        self.tool_action_names = dict(TOOL_ACTION_NAMES)
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
@@ -116,6 +143,8 @@ class LangGraphApp:
         self.max_parallel_tools: Optional[int] = 8
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None
+        # 记录最近输出的宏阶段，避免重复打印
+        self._last_progress_macro: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -149,6 +178,7 @@ class LangGraphApp:
         self._last_plan_overview_stage = None
         self._last_router_human_sig = None
         self.progress_reporter.reset("")
+        self._last_progress_macro = None
 
     def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
         try:
@@ -158,7 +188,7 @@ class LangGraphApp:
         label = event.get("label") or event.get("stage") or "未知阶段"
         status_key = event.get("status") or "in_progress"
         status_map = {
-            "received": "已收到",
+            "received": "已记录",
             "in_progress": "执行中",
             "completed": "已完成",
             "pending": "待处理",
@@ -170,27 +200,35 @@ class LangGraphApp:
         status_text = status_map.get(status_key, status_key)
         summary = (event.get("summary") or "").strip()
         detail = event.get("detail")
-        detail_parts: List[str] = []
+        lines: List[str] = []
         if isinstance(detail, dict):
-            for key, value in detail.items():
-                if value is None or value == "":
-                    continue
-                if isinstance(value, (int, float, str, bool)):
-                    detail_parts.append(f"{key}: {value}")
-                elif isinstance(value, list):
-                    detail_parts.append(f"{key}: {len(value)}项")
-                elif isinstance(value, dict):
-                    inner_total = value.get("total") if isinstance(value.get("total"), (int, float)) else None
-                    if inner_total is not None:
-                        detail_parts.append(f"{key}: {inner_total}")
-                if len(detail_parts) >= 2:
-                    break
-        detail_text = f" ｜ {'；'.join(detail_parts)}" if detail_parts else ""
-        main_text = f"📍 阶段 #{order:02d} · {label} ｜ 状态：{status_text}"
+            macro_info = detail.get("macro_stage")
+            if isinstance(macro_info, dict):
+                icon = macro_info.get("icon") or ""
+                macro_label = macro_info.get("label") or ""
+                macro_key = f"{icon}|{macro_label}" if macro_label else None
+                if macro_label and macro_key != self._last_progress_macro:
+                    prefix = f"{icon} " if icon else ""
+                    lines.append(f"{prefix}阶段：{macro_label}")
+                    self._last_progress_macro = macro_key
+        main_text = f"📍 #{order:02d} {label} ｜ 状态：{status_text}"
         if summary:
             main_text += f" ｜ {summary}"
-        main_text += detail_text
-        return main_text
+        if isinstance(detail, dict):
+            info_segments: List[str] = []
+            next_step = detail.get("next_step")
+            if isinstance(next_step, str) and next_step.strip():
+                info_segments.append(f"下一步：{next_step.strip()}")
+            metrics_text = detail.get("metrics_text")
+            if isinstance(metrics_text, str) and metrics_text.strip():
+                info_segments.append(f"指标：{metrics_text.strip()}")
+            notes = detail.get("notes")
+            if isinstance(notes, str) and notes.strip():
+                info_segments.append(notes.strip())
+            if info_segments:
+                main_text += " ｜ " + " ｜ ".join(info_segments)
+        lines.append(main_text)
+        return "\n".join(lines)
 
     async def _log_update(self, type: str, data: str, queue: Optional[asyncio.Queue] = None):
         if queue: await queue.put({"type": type, "data": data})
@@ -198,6 +236,9 @@ class LangGraphApp:
 
     async def _log(self, queue: Optional[asyncio.Queue], message: str) -> None:
         await self._log_update('log', message, queue)
+
+    def reset_progress_log_context(self) -> None:
+        self._last_progress_macro = None
 
     
     def _build_graph(self):
@@ -231,14 +272,20 @@ class LangGraphApp:
         detail: Optional[Dict[str, Any]] = None,
         queue: Optional[asyncio.Queue] = None,
     ) -> Dict[str, Any]:
-        safe_detail: Dict[str, Any] = {}
+        stage_group = self.stage_groups.get(stage)
+        detail_payload: Dict[str, Any] = {}
         if isinstance(detail, dict):
-            for key, value in detail.items():
-                try:
-                    json.dumps(value, ensure_ascii=False)
-                    safe_detail[key] = value
-                except TypeError:
-                    safe_detail[key] = str(value)
+            detail_payload.update(detail)
+        if stage_group:
+            icon, label = stage_group
+            detail_payload.setdefault("macro_stage", {"icon": icon, "label": label})
+        safe_detail: Dict[str, Any] = {}
+        for key, value in detail_payload.items():
+            try:
+                json.dumps(value, ensure_ascii=False)
+                safe_detail[key] = value
+            except TypeError:
+                safe_detail[key] = str(value)
         event = self.progress_reporter.record(stage, summary, status=status, detail=safe_detail)
         if state is not None:
             events = list(state.get('progress_events') or [])
@@ -319,6 +366,83 @@ class LangGraphApp:
             return "  -> 🛠️  工具返回 ({}): {}".format(msg.name.replace("__", ".")[:30], content_str)
         return "  -> ❔ 未知消息"
 
+    def _normalize_tool_name(self, tool_name: Optional[str]) -> Optional[str]:
+        if not isinstance(tool_name, str):
+            return None
+        return tool_name if '__' in tool_name else tool_name.replace('.', '__')
+
+    def _describe_tool_action(self, tool_name: Optional[str], args: Optional[Dict[str, Any]] = None) -> str:
+        normalized = self._normalize_tool_name(tool_name) or ""
+        args = args or {}
+        if normalized == "12306__get-current-date":
+            return "查询当前日期以锁定目标日期"
+        if normalized == "amap__maps_weather":
+            city = args.get('city') if isinstance(args, dict) else None
+            if isinstance(city, str) and city.strip():
+                return f"获取{city.strip()}的天气预报数据"
+            return "获取天气预报数据"
+        if normalized == "amap__maps_text_search":
+            keyword = args.get('keywords') if isinstance(args, dict) else None
+            if isinstance(keyword, str) and keyword.strip():
+                return f"搜索 {keyword.strip()} 的地点信息"
+            address = args.get('address') if isinstance(args, dict) else None
+            if isinstance(address, str) and address.strip():
+                return f"搜索 {address.strip()} 的地点信息"
+            return "搜索地点信息"
+        if normalized == "amap__maps_geo":
+            address = args.get('address') if isinstance(args, dict) else None
+            if isinstance(address, str) and address.strip():
+                return f"解析 {address.strip()} 的地理位置"
+            return "解析地理位置信息"
+        if normalized == "amap__maps_direction_transit_integrated":
+            origin = args.get('origin') if isinstance(args, dict) else None
+            destination = args.get('destination') if isinstance(args, dict) else None
+            if all(isinstance(val, str) and val.strip() for val in (origin, destination)):
+                return f"规划从 {origin.strip()} 到 {destination.strip()} 的公共交通路线"
+            return "规划公共交通路线"
+        if normalized == "amap__maps_direction_driving":
+            origin = args.get('origin') if isinstance(args, dict) else None
+            destination = args.get('destination') if isinstance(args, dict) else None
+            if all(isinstance(val, str) and val.strip() for val in (origin, destination)):
+                return f"规划从 {origin.strip()} 到 {destination.strip()} 的驾车路线"
+            return "规划驾车路线"
+        if normalized == "amap__maps_around_search":
+            keyword = args.get('keywords') if isinstance(args, dict) else None
+            if isinstance(keyword, str) and keyword.strip():
+                return f"搜索周边的 {keyword.strip()}"
+            return "搜索周边地点"
+        fallback = self.tool_action_names.get(normalized)
+        if fallback:
+            return fallback
+        dot_name = normalized.replace('__', '.') if normalized else None
+        plan_type = None
+        if dot_name:
+            plan_type = self.plan_type_overrides.get(dot_name) or self.plan_type_overrides.get(normalized)
+        if plan_type:
+            label = self.plan_type_labels.get(plan_type, plan_type)
+            return f"处理{label}任务"
+        return "执行关键任务"
+
+    def _summarize_tool_batch(self, tool_calls: List[Dict[str, Any]]) -> List[str]:
+        summaries: List[str] = []
+        for call in tool_calls or []:
+            if not isinstance(call, dict):
+                continue
+            name = call.get('name')
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            summaries.append(self._describe_tool_action(name, args))
+        return summaries
+
+    def _describe_validation_outcome(self, tool_name: Optional[str], is_valid: bool) -> str:
+        normalized = self._normalize_tool_name(tool_name) or ""
+        suffix = "通过" if is_valid else "需关注"
+        if normalized == "12306__get-current-date":
+            return f"日期校验{suffix}"
+        if normalized == "amap__maps_weather":
+            return f"天气数据结构化校验{suffix}"
+        action = self._describe_tool_action(tool_name)
+        return f"{action}结果{suffix}"
+
     def _contextualize_intent(self, query: str, analysis):
         """基于对话上下文对意图进行补充，处理如“信阳呢”这类省略问法。
         规则：
@@ -373,11 +497,15 @@ class LangGraphApp:
         try:
             analysis_dict = asdict(analysis)
             features = analysis_dict.get('features') or []
-            summary = f"识别到 {analysis_dict.get('category') or '通用'} 场景，特征 {', '.join(features[:3]) or '暂无'}"
+            category_label = analysis_dict.get('category') or '通用'
+            feature_count = len(features)
+            summary = f"解析需求，判定为【{category_label}】场景，抽取 {feature_count} 个要素"
             detail_payload = {
-                "category": analysis_dict.get('category'),
+                "category": category_label,
                 "intent": analysis_dict.get('intent'),
                 "features": features,
+                "metrics_text": f"要素数 {feature_count}",
+                "next_step": "整理执行计划",
             }
             await self._record_progress_event(state, "intent_analysis", summary, status="completed", detail=detail_payload, queue=queue)
             try:
@@ -501,15 +629,26 @@ class LangGraphApp:
             total_steps = len(normalized_plan)
             pending_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_PENDING)
             completed_count = sum(1 for item in normalized_plan if item.get('status') == self.plan_manager.STATUS_SUCCEEDED)
+            next_step_hint = self._describe_next_plan_step(normalized_plan)
             detail_payload = {
                 "total": total_steps,
                 "pending": pending_count,
                 "completed": completed_count,
+                "metrics_text": f"总步数 {total_steps}，待执行 {pending_count}",
             }
-            summary = f"已生成 {total_steps} 项并行计划，待执行 {pending_count} 项"
+            if next_step_hint:
+                detail_payload["next_step"] = next_step_hint
+            summary = f"确认执行方案，包含 {total_steps} 步，待执行 {pending_count} 步"
             await self._record_progress_event(state, "plan_ready", summary, status="completed", detail=detail_payload, queue=queue)
         else:
-            await self._record_progress_event(state, "plan_ready", "无需新增计划，直接进入决策", status="completed", detail={"total": 0}, queue=queue)
+            await self._record_progress_event(
+                state,
+                "plan_ready",
+                "确认执行方案，当前无需新增计划",
+                status="completed",
+                detail={"total": 0, "next_step": "进入决策阶段"},
+                queue=queue,
+            )
         initial_hints = self.plan_manager.collect_hints(normalized_plan) if normalized_plan else []
         return {
             'analysis': asdict(analysis),
@@ -695,6 +834,31 @@ class LangGraphApp:
             return ""
         return "\n".join(lines)
 
+    def _describe_next_plan_step(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        for entry in plan:
+            if not isinstance(entry, dict):
+                continue
+            status = entry.get('status', PLAN_STATUS_PENDING)
+            if status != PLAN_STATUS_PENDING:
+                continue
+            args = entry.get('args') if isinstance(entry.get('args'), dict) else {}
+            plan_type = self._resolve_plan_type(entry)
+            label = self.plan_type_labels.get(plan_type, plan_type) if plan_type else None
+            target = None
+            if isinstance(args, dict):
+                for key in ('city', 'address', 'keywords', 'destination', 'origin', 'station'):
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        target = value.strip()
+                        break
+            if label and target:
+                return f"推进 {target} 的{label}"
+            if label:
+                return f"推进{label}步骤"
+            if target:
+                return f"推进与 {target} 相关的任务"
+        return None
+
     async def _log_plan_overview(self, queue: Optional[asyncio.Queue], plan: List[Dict[str, Any]], stage: str) -> None:
         if not plan:
             return
@@ -766,15 +930,24 @@ class LangGraphApp:
                     lines.append(f"     · {issue}")
             await self._log_update('log', '\n'.join(lines), queue)
             valid_count = sum(1 for item in feedback if item.get('is_valid'))
+            validation_summaries = [
+                self._describe_validation_outcome(item.get('tool'), bool(item.get('is_valid')))
+                for item in feedback
+            ]
+            validation_summary = '；'.join(validation_summaries) if validation_summaries else f"完成 {len(feedback)} 项结果验证"
+            next_step_hint = "准备生成最终回答" if valid_count == len(feedback) else "根据反馈进行修正"
+            metrics_text = f"通过 {valid_count} 项，关注 {len(feedback) - valid_count} 项"
             await self._record_progress_event(
                 state,
                 "validation",
-                f"完成 {len(feedback)} 项结果验证，其中 {valid_count} 项通过",
+                validation_summary,
                 status="completed",
                 detail={
                     "total": len(feedback),
                     "passed": valid_count,
                     "issues": len(feedback) - valid_count,
+                    "metrics_text": metrics_text,
+                    "next_step": next_step_hint,
                 },
                 queue=queue,
             )
@@ -886,9 +1059,12 @@ class LangGraphApp:
             await self._record_progress_event(
                 state,
                 "finalizing",
-                "生成最终回答",
+                "汇总信息，准备生成最终答复",
                 status="in_progress",
-                detail={},
+                detail={
+                    "metrics_text": f"累计轮次 {next_cycle_index}",
+                    "next_step": "输出最终回答",
+                },
                 queue=queue,
             )
         await self._log_update('log', '\n'.join(log_lines), queue)
@@ -1381,12 +1557,18 @@ class LangGraphApp:
         tool_calls = self._get_tool_calls_from_message(last_message)
         if not tool_calls:
             return {'messages': [], 'telemetry': state.get('telemetry', {}), 'plan': state.get('plan', []), 'pending_tool_hints': state.get('pending_tool_hints', []), 'last_cycle_had_tools': False}
+        action_descriptions = self._summarize_tool_batch(tool_calls)
+        action_summary = '；'.join(action_descriptions) if action_descriptions else f"启动 {len(tool_calls)} 项任务"
         await self._record_progress_event(
             state,
             "tool_execution",
-            f"准备并行执行 {len(tool_calls)} 个工具调用",
+            action_summary,
             status="in_progress",
-            detail={"planned": len(tool_calls)},
+            detail={
+                "planned": len(tool_calls),
+                "metrics_text": f"并行任务 {len(tool_calls)} 项",
+                "next_step": "等待任务完成",
+            },
             queue=queue,
         )
         await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
@@ -1687,15 +1869,23 @@ class LangGraphApp:
             tool_messages.append(ToolMessage(content=payload, tool_call_id=t_id, name=t_name or 'unknown'))
         telemetry_state['tool_invocations'] = invocations[-200:]
         await self._log_update('log', '\n'.join(log_lines), queue)
+        completion_summary = action_summary
+        metrics_text = f"成功 {success_count} 项，失败 {failure_count} 项"
+        notes = None
+        if failure_count and success_count == 0:
+            notes = "请检查参数或稍后重试"
         await self._record_progress_event(
             state,
             "tool_execution",
-            f"完成 {len(results)} 项工具执行，成功 {success_count} 项",
+            completion_summary,
             status="completed",
             detail={
                 "total": len(results),
                 "success": success_count,
                 "failed": failure_count,
+                "metrics_text": metrics_text,
+                "next_step": "进行结果校验",
+                **({"notes": notes} if notes else {}),
             },
             queue=queue,
         )
@@ -2148,12 +2338,13 @@ class LangGraphApp:
         self.runtime_tool_cache = {}
         self.last_query = user_query
         self.progress_reporter.reset(user_query)
+        self._last_progress_macro = None
         await self._record_progress_event(
             None,
             "query_received",
-            f"已收到请求：{user_query}",
+            f"捕获用户问题: {user_query}",
             status="received",
-            detail={"query": user_query},
+            detail={"query": user_query, "next_step": "解析意图"},
             queue=update_queue,
         )
         graph_input_state: AgentState = {
@@ -2201,12 +2392,19 @@ class LangGraphApp:
         if final_cycle_index >= 1:
             await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
         await self._log_update('log', f"⏱️ 总耗时: {total_duration:.2f} 秒", update_queue)
+        total_elapsed = round(total_duration, 2)
+        telemetry = self.last_run_telemetry if isinstance(self.last_run_telemetry, dict) else {}
+        tool_invocations = telemetry.get('tool_invocations') if isinstance(telemetry.get('tool_invocations'), list) else []
+        metrics_text = f"路由轮次 {final_cycle_index} 次，执行任务 {len(tool_invocations)} 项"
         await self._record_progress_event(
             None,
             "completed",
-            "任务处理完毕",
+            f"处理结束，总耗时 {total_elapsed:.2f} 秒",
             status="completed",
-            detail={"elapsed_seconds": round(total_duration, 2)},
+            detail={
+                "elapsed_seconds": total_elapsed,
+                "metrics_text": metrics_text,
+            },
             queue=update_queue,
         )
         if update_queue:

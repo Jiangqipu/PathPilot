@@ -35,12 +35,12 @@ class ProgressReporter:
 
     DEFAULT_STAGES = [
         {"id": "query_received", "label": "收到请求"},
-        {"id": "intent_analysis", "label": "意图分析"},
-        {"id": "plan_ready", "label": "计划准备"},
-        {"id": "tool_execution", "label": "工具执行"},
-        {"id": "validation", "label": "结果验证"},
-        {"id": "finalizing", "label": "生成回答"},
-        {"id": "completed", "label": "完成"},
+        {"id": "intent_analysis", "label": "意图剖析"},
+        {"id": "plan_ready", "label": "计划编排"},
+        {"id": "tool_execution", "label": "并行调用"},
+        {"id": "validation", "label": "结果审核"},
+        {"id": "finalizing", "label": "生成答复"},
+        {"id": "completed", "label": "处理结束"},
     ]
 
     def __init__(self, stage_config: Optional[Dict[str, Any]] = None) -> None:
