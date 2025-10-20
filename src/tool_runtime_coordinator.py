@@ -130,6 +130,30 @@ class ToolRuntimeCoordinator:
         return updated
 
     # ------------------------------------------------------------------
+    # Preflight helpers
+    # ------------------------------------------------------------------
+    def prepare_invocation(
+        self,
+        tool_full_name: str,
+        tool_args: Dict[str, Any],
+        session_context: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """在正式调用前，根据策略预校验并补齐参数。"""
+        args = dict(tool_args or {})
+        profile = self._tool_profiles.get(tool_full_name) or {}
+        handler_name = profile.get("preflight")
+        if not handler_name:
+            return args, None
+        handler = getattr(self, f"_preflight_{handler_name}", None)
+        if not handler:
+            return args, None
+        try:
+            config = profile.get("preflight_config") if isinstance(profile.get("preflight_config"), dict) else {}
+            return handler(tool_full_name, args, session_context, config)
+        except Exception:
+            return args, None
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
     def _load_config(self, config_path: Optional[Path]) -> Dict[str, Any]:
@@ -234,6 +258,92 @@ class ToolRuntimeCoordinator:
         for item in aggregated:
             item["execution_log"] = list(execution_log)
         return self._integrate_parallel_results(aggregated, tool_args)
+
+    # ------------------------------------------------------------------
+    # Preflight handlers
+    # ------------------------------------------------------------------
+    def _preflight_transit_coordinates(
+        self,
+        tool_full_name: str,
+        tool_args: Dict[str, Any],
+        session_context: Dict[str, Any],
+        config: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        args = dict(tool_args or {})
+        server, tool = self._split_tool_name(tool_full_name)
+        if server != "amap" or tool != "maps_direction_transit_integrated":
+            return args, None
+
+        def _is_latlng(value: Any) -> bool:
+            if not isinstance(value, str) or "," not in value:
+                return False
+            try:
+                lng, lat = value.split(",", 1)
+                float(lng.strip())
+                float(lat.strip())
+                return True
+            except Exception:
+                return False
+
+        if not _is_latlng(args.get("origin")) or not _is_latlng(args.get("destination")):
+            geo_cache = session_context.get("geo_cache", {}) if isinstance(session_context, dict) else {}
+            if isinstance(geo_cache, dict):
+                origin_ctx = geo_cache.get("origin", {}) if isinstance(geo_cache.get("origin"), dict) else {}
+                dest_ctx = geo_cache.get("destination", {}) if isinstance(geo_cache.get("destination"), dict) else {}
+                origin_fix = origin_ctx.get("location")
+                dest_fix = dest_ctx.get("location")
+                if _is_latlng(origin_fix) and not _is_latlng(args.get("origin")):
+                    args["origin"] = origin_fix
+                if _is_latlng(dest_fix) and not _is_latlng(args.get("destination")):
+                    args["destination"] = dest_fix
+        if not _is_latlng(args.get("origin")) or not _is_latlng(args.get("destination")):
+            return args, {
+                "success": False,
+                "error": "缺少出发/目的地坐标，请先通过地理查询或详情获取坐标后再规划公交路径",
+                "error_type": "MISSING_COORDINATES",
+            }
+
+        same_only = bool(config.get("same_city_only"))
+        if same_only:
+            origin_city = self.normalize_city_value(args.get("city"))
+            dest_city = self.normalize_city_value(args.get("cityd"))
+            if origin_city and dest_city and origin_city != dest_city:
+                return args, {
+                    "success": False,
+                    "error": f"公交路径仅支持同城规划：{origin_city} ≠ {dest_city}。请改用跨城交通或拆分行程。",
+                    "error_type": "TRANSIT_CROSS_CITY_BLOCKED",
+                    "from_city": origin_city,
+                    "to_city": dest_city,
+                }
+
+        max_km = config.get("max_distance_km")
+        if isinstance(max_km, (int, float)) and float(max_km) > 0:
+            try:
+                origin_lng, origin_lat = (float(v.strip()) for v in args["origin"].split(",", 1))
+                dest_lng, dest_lat = (float(v.strip()) for v in args["destination"].split(",", 1))
+                from math import radians, sin, cos, asin, sqrt
+
+                def _haversine(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
+                    r = 6371.0
+                    dlat = radians(lat2 - lat1)
+                    dlon = radians(lng2 - lng1)
+                    a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+                    c = 2 * asin(sqrt(a))
+                    return r * c
+
+                distance = _haversine(origin_lng, origin_lat, dest_lng, dest_lat)
+                if distance > float(max_km):
+                    return args, {
+                        "success": False,
+                        "error": f"公交路径距离超出限制（{distance:.1f} km > {float(max_km):.1f} km），请使用其他交通方式。",
+                        "error_type": "TRANSIT_DISTANCE_EXCEEDED",
+                        "distance_km": distance,
+                        "limit_km": float(max_km),
+                    }
+            except Exception:
+                pass
+
+        return args, None
 
     # ------------------------------------------------------------------
     # Fallback handlers
@@ -1672,6 +1782,22 @@ class ToolRuntimeCoordinator:
             validation_meta["status"] = "unknown"
 
         return geo_result
+
+    # ------------------------------------------------------------------
+    # Shared utilities
+    # ------------------------------------------------------------------
+    @staticmethod
+    def normalize_city_value(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        if cleaned.endswith("市") and len(cleaned) > 1:
+            cleaned = cleaned[:-1]
+        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,8}", cleaned):
+            return None
+        return cleaned or None
 
 
 __all__ = ["ToolRuntimeCoordinator", "RepetitionPolicy"]

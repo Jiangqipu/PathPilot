@@ -48,6 +48,9 @@
         }
       ]
     },
+    "amap__maps_direction_transit_integrated": {
+      "preflight": "transit_coordinates"
+    },
     "12306__get-station-code-of-citys": {
       "fallbacks": [
         "station_code_city"

@@ -19,6 +19,7 @@ class TelemetryRecorder:
             "tool_usage": {},
             "runs": [],
             "plan_trace": [],
+            "parallel_batches": [],
         }
         self._load()
 
@@ -84,6 +85,12 @@ class TelemetryRecorder:
             latency = result.get("response_time")
             if isinstance(latency, (int, float)):
                 tool_stats["latencies"].append(latency)
+        self._flush()
+
+    def record_parallel_batch(self, info: Dict[str, Any]) -> None:
+        entry = dict(info or {})
+        entry["timestamp"] = datetime.utcnow().isoformat()
+        self.data.setdefault("parallel_batches", []).append(entry)
         self._flush()
 
     def record_evaluation(self, evaluation: Dict[str, Any]) -> None:

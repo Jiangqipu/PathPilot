@@ -34,6 +34,7 @@ from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 from src.progress_reporter import ProgressReporter
+from src.state_models import SessionContext
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -82,7 +83,6 @@ class AgentState(TypedDict):
     subgraph_outputs: Dict[str, Any]
     cycle_start_time: Optional[float]
     cycle_count: int
-    progress_events: List[Dict[str, Any]]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -129,8 +129,25 @@ class LangGraphApp:
         self.tool_action_names = dict(TOOL_ACTION_NAMES)
         self.plan_match_threshold = 0.6
 
+        stage_overrides = self.progress_config.get("stage_groups")
+        if isinstance(stage_overrides, dict):
+            for stage_key, override in stage_overrides.items():
+                if isinstance(override, dict):
+                    icon = str(override.get("icon", ""))
+                    label = str(override.get("label", ""))
+                    if label:
+                        self.stage_groups[str(stage_key)] = (icon, label)
+                elif isinstance(override, (list, tuple)) and len(override) >= 2:
+                    icon, label = str(override[0]), str(override[1])
+                    self.stage_groups[str(stage_key)] = (icon, label)
+        tool_overrides = self.progress_config.get("tool_action_names")
+        if isinstance(tool_overrides, dict):
+            for key, value in tool_overrides.items():
+                self.tool_action_names[str(key)] = str(value)
+
         self.plugins_initialized = False
-        self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
+        self.session_context_model = SessionContext()
+        self.session_context: Dict[str, Dict[str, Any]] = self.session_context_model.unwrap()
         self.graph = self._build_graph()
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
@@ -174,7 +191,8 @@ class LangGraphApp:
         self.conversation_history = []
         self.last_run_telemetry = {}
         self.runtime_tool_cache = {}
-        self.session_context = {"geo_cache": {}, "station_codes": {}}
+        self.session_context_model.reset()
+        self.session_context = self.session_context_model.unwrap()
         self._last_plan_overview_signature = None
         self._last_plan_overview_stage = None
         self._last_router_human_sig = None
@@ -285,10 +303,6 @@ class LangGraphApp:
             except TypeError:
                 safe_detail[key] = str(value)
         event = self.progress_reporter.record(stage, summary, status=status, detail=safe_detail)
-        if state is not None:
-            events = list(state.get('progress_events') or [])
-            events.append(event)
-            state['progress_events'] = events
         if queue:
             await self._log_update('progress_event', json.dumps(event, ensure_ascii=False), queue)
         else:
@@ -531,33 +545,19 @@ class LangGraphApp:
                 "next_step": "整理执行计划",
             }
             await self._record_progress_event(state, "intent_analysis", summary, status="completed", detail=detail_payload, queue=queue)
-            try:
-                import os, json
-                cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'intent_rules.json'))
-                triggers = ["公交", "地铁", "公共交通", "换乘"]
-                if os.path.exists(cfg):
-                    with open(cfg, 'r', encoding='utf-8') as f:
-                        payload = json.load(f) or {}
-                    arr = payload.get('transit_triggers')
-                    if isinstance(arr, list) and arr:
-                        triggers = [str(x) for x in arr]
-            except Exception:
-                triggers = ["公交", "地铁", "公共交通", "换乘"]
+            triggers = getattr(self.slot_filler, "transit_keywords", ("公交", "地铁", "公共交通", "换乘"))
             oq = analysis_dict.get('original_query') or latest_user.content
             feats = analysis_dict.get('features') or []
-            try:
-                if any(k in oq for k in triggers):
-                    if '公交' not in feats:
-                        feats.append('公交')
-                    analysis_dict['features'] = feats
-            except Exception:
-                pass
+            if any(k in oq for k in triggers):
+                if '公交' not in feats:
+                    feats.append('公交')
+                analysis_dict['features'] = feats
 
             domain_plan, domain_matches = self.domain_planner.plan(analysis_dict, {
                 'session_context': self.session_context
             })
             if domain_plan:
-                normalized_plan = self.plan_manager.merge_plan(normalized_plan, domain_plan)
+                normalized_plan = self._merge_plan_contributions(normalized_plan, domain_plan)
             # 日志输出命中的子图
             # 记录域规划遥测
             try:
@@ -688,7 +688,7 @@ class LangGraphApp:
         session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
         plan_snapshot = list(state.get("plan", []))
         cfg = getattr(self, "prefetch_cfg", {}) or {}
-        updated_plan, merged_session, outputs, logs = await self.domain_runner.run(analysis, plan_snapshot, session_ctx, cfg)
+        updated_plan, merged_session, outputs, logs, plan_contrib = await self.domain_runner.run(analysis, plan_snapshot, session_ctx, cfg)
         for line in logs:
             if line:
                 await self._log_update("log", line, queue)
@@ -697,8 +697,9 @@ class LangGraphApp:
             if value is not None:
                 subgraph_outputs[key] = value
         if session_ctx is self.session_context:
-            self.session_context = merged_session
-        return {"plan": updated_plan, "session_ctx": merged_session, "subgraph_outputs": subgraph_outputs}
+            self.session_context = self.session_context_model.bind(merged_session)
+        merged_plan = self._merge_plan_contributions(plan_snapshot, plan_contrib) if plan_contrib else updated_plan
+        return {"plan": merged_plan, "session_ctx": merged_session, "subgraph_outputs": subgraph_outputs}
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get("analysis") or {}
@@ -737,6 +738,39 @@ class LangGraphApp:
             adjusted.append(entry)
         adjusted.sort(key=lambda x: x.get('adjusted_priority', x.get('priority', 0.0)), reverse=True)
         return adjusted
+
+    def _merge_plan_contributions(self, base_plan: List[Dict[str, Any]], *chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged = list(base_plan or [])
+        for chunk in chunks:
+            if chunk:
+                merged = self.plan_manager.merge_plan(merged, chunk)
+        return merged
+
+    def _record_parallel_batch_metrics(
+        self,
+        calls: List[Dict[str, Any]],
+        max_parallel: Optional[int],
+        duration: float,
+    ) -> None:
+        if not calls:
+            return
+        server_name = "unknown"
+        tool_names: List[str] = []
+        for call in calls:
+            name = call.get("name") if isinstance(call, dict) else getattr(call, "name", None)
+            if isinstance(name, str):
+                tool_names.append(name)
+                if server_name == "unknown" and "__" in name:
+                    server_name = name.split("__", 1)[0]
+        info = {
+            "server": server_name,
+            "batch_size": len(calls),
+            "tools": tool_names,
+            "duration": round(duration, 4),
+        }
+        if isinstance(max_parallel, int) and max_parallel > 0:
+            info["limit"] = max_parallel
+        self.telemetry_recorder.record_parallel_batch(info)
 
     def _summarize_plan(self, query: str, plan: List[Dict[str, Any]]) -> str:
         if not plan:
@@ -1117,12 +1151,18 @@ class LangGraphApp:
             for i in range(0, len(calls), max_parallel):
                 chunk = calls[i:i + max_parallel]
                 tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
+                start = time.perf_counter()
                 part = await asyncio.gather(*tasks)
+                duration = time.perf_counter() - start
+                self._record_parallel_batch_metrics(chunk, max_parallel, duration)
                 results.extend(part)
         else:
             tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in calls]
             if tasks:
+                start = time.perf_counter()
                 results = await asyncio.gather(*tasks)
+                duration = time.perf_counter() - start
+                self._record_parallel_batch_metrics(calls, None, duration)
         return results
 
     async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
@@ -1169,83 +1209,23 @@ class LangGraphApp:
             return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full or "invalid")
 
         server_name, tool_name = tool_name_full.split("__", 1)
-
-        # 预校验：公交路径必须具备坐标
-        try:
-            if server_name == 'amap' and tool_name == 'maps_direction_transit_integrated':
-                def _is_latlng(v):
-                    if not isinstance(v, str) or ',' not in v:
-                        return False
-                    try:
-                        a,b = v.split(',',1)
-                        float(a.strip()); float(b.strip())
-                        return True
-                    except Exception:
-                        return False
-                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
-                    # 试图从会话上下文补齐
-                    oc = (self.session_context.get('geo_cache', {}) or {}).get('origin', {}) if isinstance(self.session_context, dict) else {}
-                    dc = (self.session_context.get('geo_cache', {}) or {}).get('destination', {}) if isinstance(self.session_context, dict) else {}
-                    o_fix = oc.get('location'); d_fix = dc.get('location')
-                    if _is_latlng(o_fix) and not _is_latlng(tool_args.get('origin')):
-                        tool_args['origin'] = o_fix
-                    if _is_latlng(d_fix) and not _is_latlng(tool_args.get('destination')):
-                        tool_args['destination'] = d_fix
-                if not _is_latlng(tool_args.get('origin')) or not _is_latlng(tool_args.get('destination')):
-                    error_msg = '缺少出发/目的地坐标，请先通过地理查询或详情获取坐标后再规划公交路径'
-                    result = {"success": False, "error": error_msg, "error_type": "MISSING_COORDINATES"}
-                    payload = json.dumps(result, ensure_ascii=False)
-                    log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "MISSING_COORDINATES"}}
-                    from langchain_core.messages import ToolMessage as _TM
-                    return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
-                # 可选：同城/距离守卫（默认关闭，通过配置开启）
-                try:
-                    cfg = getattr(self, 'prefetch_cfg', {}) or {}
-                    dcfg = (cfg.get('direction') or {})
-                    tguard = (dcfg.get('transit_guard') or {})
-                    same_only = bool(tguard.get('same_city_only'))
-                    max_km = tguard.get('max_distance_km')
-                    # 同城守卫
-                    if same_only:
-                        oc = self._normalize_city_value(tool_args.get('city')) if tool_args.get('city') else None
-                        dc = self._normalize_city_value(tool_args.get('cityd')) if tool_args.get('cityd') else None
-                        if oc and dc and oc != dc:
-                            msg = f"公交路径仅支持同城规划：{oc} ≠ {dc}。请改用跨城交通或拆分行程。"
-                            result = {"success": False, "error": msg, "error_type": "TRANSIT_CROSS_CITY_BLOCKED", "from_city": oc, "to_city": dc}
-                            payload = json.dumps(result, ensure_ascii=False)
-                            log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "TRANSIT_CROSS_CITY_BLOCKED"}}
-                            from langchain_core.messages import ToolMessage as _TM
-                            return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
-                    # 距离守卫
-                    if isinstance(max_km, (int, float)) and max_km is not None and float(max_km) > 0:
-                        try:
-                            def _parse_lnglat(s):
-                                a,b = s.split(',',1)
-                                return float(a.strip()), float(b.strip())
-                            o_lng, o_lat = _parse_lnglat(tool_args.get('origin'))
-                            d_lng, d_lat = _parse_lnglat(tool_args.get('destination'))
-                            from math import radians, sin, cos, asin, sqrt
-                            R = 6371.0
-                            dlat = radians(d_lat - o_lat)
-                            dlon = radians(d_lng - o_lng)
-                            a = sin(dlat/2)**2 + cos(radians(o_lat)) * cos(radians(d_lat)) * sin(dlon/2)**2
-                            c = 2 * asin(sqrt(a))
-                            dist_km = R * c
-                        except Exception:
-                            dist_km = None
-                        if isinstance(dist_km, (int, float)) and dist_km > float(max_km):
-                            msg = f"公交距离约{dist_km:.1f}km，超过阈值{float(max_km):.0f}km。请改用跨城交通或缩小范围。"
-                            result = {"success": False, "error": msg, "error_type": "TRANSIT_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
-                            payload = json.dumps(result, ensure_ascii=False)
-                            log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "TRANSIT_DISTANCE_BLOCKED"}}
-                            from langchain_core.messages import ToolMessage as _TM
-                            return log_entry, _TM(content=payload, tool_call_id=tool_id, name=tool_name_full)
-                except Exception:
-                    pass
-
-        except Exception:
-            pass
-
+        tool_args, preflight_result = self.tool_runtime.prepare_invocation(tool_name_full, tool_args, self.session_context)
+        if preflight_result is not None:
+            payload = json.dumps(preflight_result, ensure_ascii=False)
+            log_entry.update({
+                "call": f"{server_name}.{tool_name}",
+                "args": tool_args,
+                "result": payload,
+                "metrics": {
+                    "tool": tool_name_full,
+                    "server": server_name,
+                    "success": bool(preflight_result.get("success")),
+                    "error_type": preflight_result.get("error_type"),
+                    "response_time": None,
+                    "timestamp": None,
+                },
+            })
+            return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full)
 
         # 预校验：驾车/步行/骑行必须具备坐标，并按阈值限制超长距离（跨城守卫）
         try:
@@ -1693,8 +1673,8 @@ class LangGraphApp:
                                     desired_city = slot_geo.get('city')
                         if not desired_city and slot_key in ('origin', 'destination'):
                             desired_city = slots_ctx.get(f'{slot_key}_city')
-                    desired_city_norm = self._normalize_city_value(desired_city)
-                    current_city_norm = self._normalize_city_value(args.get('city'))
+                    desired_city_norm = self.tool_runtime.normalize_city_value(desired_city)
+                    current_city_norm = self.tool_runtime.normalize_city_value(args.get('city'))
                     if desired_city_norm and not current_city_norm:
                         args['city'] = desired_city_norm
                         binder_logs.append(f"  -> 参数校正: {name.replace('__', '.')} => city={desired_city_norm}")
@@ -2083,7 +2063,7 @@ class LangGraphApp:
             self.plan_manager.telemetry_payload(merged_plan),
         )
         if isinstance(state_session_ctx, dict):
-            self.session_context = state_session_ctx
+            self.session_context = self.session_context_model.bind(state_session_ctx)
 
         return {
             'messages': tool_messages,
@@ -2290,19 +2270,6 @@ class LangGraphApp:
             return f"  -> 参数对齐: {tool_name.replace('__', '.')} => {', '.join(adjustments)}"
         return None
 
-    def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
-        if not value:
-            return None
-        cleaned = str(value).strip()
-        if not cleaned:
-            return None
-        if cleaned.endswith('市') and len(cleaned) > 1:
-            cleaned = cleaned[:-1]
-        # 非中文或长度异常视为无效城市，交由后续映射处理
-        if not re.fullmatch(r'[\u4e00-\u9fa5]{2,8}', cleaned):
-            return None
-        return cleaned or None
-
     def _find_last_tool_cycle(self, state: AgentState) -> tuple[Optional[AIMessage], List[ToolMessage]]:
         messages = state['messages']
         last_ai_message_idx = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage) and self._get_tool_calls_from_message(messages[i])), -1)
@@ -2466,7 +2433,6 @@ class LangGraphApp:
             'last_cycle_had_tools': False,
             'cycle_start_time': run_started_at,
             'cycle_count': 0,
-            'progress_events': [],
         }
         config = {"recursion_limit": 80}
         if update_queue: config["configurable"] = {"update_queue": update_queue}
@@ -2478,7 +2444,7 @@ class LangGraphApp:
         final_cycle_index = int(final_state.get('cycle_count', 0))
         completion_timestamp = run_started_at + total_duration
         final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
-        self.session_context = final_state.get('session_ctx', self.session_context)
+        self.session_context = self.session_context_model.bind(final_state.get('session_ctx', self.session_context))
         self.conversation_history = final_state["messages"]
         self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})
         last_message = final_state["messages"][-1]

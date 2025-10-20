@@ -48,13 +48,14 @@ class ParallelDomainOrchestrator:
         plan: List[Dict[str, Any]],
         session_ctx: Dict[str, Any],
         cfg: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], List[str]]:
-        """执行符合条件的领域任务，返回更新后的 plan、session 和输出。"""
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], List[str], List[Dict[str, Any]]]:
+        """执行符合条件的领域任务，返回更新后的 plan、session、输出及计划增量。"""
 
         updated_plan = list(plan or [])
         merged_session = dict(session_ctx or {})
         outputs: Dict[str, Any] = {}
         logs: List[str] = []
+        plan_contributions: List[Dict[str, Any]] = []
 
         tasks: List[asyncio.Task[DomainTaskResult]] = []
         for spec in self._task_definitions:
@@ -80,7 +81,7 @@ class ParallelDomainOrchestrator:
             tasks.append(asyncio.create_task(coroutine))
 
         if not tasks:
-            return updated_plan, merged_session, outputs, logs
+            return updated_plan, merged_session, outputs, logs, plan_contributions
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -96,9 +97,11 @@ class ParallelDomainOrchestrator:
             if res.payload:
                 outputs[res.name] = res.payload
             if res.tool:
-                self._integrate_tool_result(updated_plan, res)
+                plan_item = self._integrate_tool_result(updated_plan, res)
+                if plan_item:
+                    plan_contributions.append(plan_item)
 
-        return updated_plan, merged_session, outputs, logs
+        return updated_plan, merged_session, outputs, logs, plan_contributions
 
     # ------------------------------------------------------------------
     # Configuration helpers
@@ -220,12 +223,12 @@ class ParallelDomainOrchestrator:
         return definitions
 
     # ------------------------------------------------------------------
-    def _integrate_tool_result(self, plan: List[Dict[str, Any]], result: DomainTaskResult) -> None:
+    def _integrate_tool_result(self, plan: List[Dict[str, Any]], result: DomainTaskResult) -> Optional[Dict[str, Any]]:
         if result.status == self.STATUS_SKIPPED:
-            return
+            return None
         tool_name = result.tool
         if not tool_name:
-            return
+            return None
         plan_item = None
         for item in plan:
             if not isinstance(item, dict):
@@ -259,6 +262,8 @@ class ParallelDomainOrchestrator:
             plan_item["last_result_excerpt"] = self._plan_summary(payload)
         else:
             plan_item.setdefault("last_result_excerpt", self._plan_summary(payload))
+
+        return dict(plan_item)
 
     def _plan_summary(self, payload: Dict[str, Any]) -> str:
         return self._plan_manager._summarize(payload.get("result") if isinstance(payload, dict) else None)

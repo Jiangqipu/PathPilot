@@ -50,6 +50,26 @@ class RulesRegistry:
             return {str(key): value for key, value in entry.items()}
         return {}
 
+    def relative_days(self) -> Dict[str, int]:
+        raw = self._get_dict("relative_days")
+        parsed: Dict[str, int] = {}
+        for key, value in raw.items():
+            try:
+                parsed[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        return parsed
+
+    def weekday_map(self) -> Dict[str, int]:
+        raw = self._get_dict("weekday_map")
+        parsed: Dict[str, int] = {}
+        for key, value in raw.items():
+            try:
+                parsed[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        return parsed
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -64,6 +84,13 @@ class RulesRegistry:
         if default is None:
             return tuple()
         return tuple(str(item) for item in default if item)
+
+    def _get_dict(self, key: str, default: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        self._ensure_fresh()
+        raw = self._payload.get(key)
+        if isinstance(raw, dict):
+            return {str(k): raw[k] for k in raw}
+        return dict(default or {})
 
     def _ensure_fresh(self) -> None:
         if not self._auto_reload:

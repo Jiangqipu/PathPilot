@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.rules_registry import get_rules_registry
 
-WEEKDAY_MAP = {
+DEFAULT_WEEKDAY_MAP = {
     "周一": 0,
     "周二": 1,
     "周三": 2,
@@ -26,7 +26,7 @@ WEEKDAY_MAP = {
     "星期日": 6,
 }
 
-RELATIVE_DAY = {
+DEFAULT_RELATIVE_DAY = {
     "今天": 0,
     "明天": 1,
     "后天": 2,
@@ -48,12 +48,26 @@ class SlotFiller:
 
     def __init__(self) -> None:
         self._rules = get_rules_registry()
+        relative_days = self._rules.relative_days()
+        weekday_map = self._rules.weekday_map()
+        self._relative_days = dict(DEFAULT_RELATIVE_DAY)
+        if relative_days:
+            self._relative_days.update(relative_days)
+        self._weekday_map = dict(DEFAULT_WEEKDAY_MAP)
+        if weekday_map:
+            self._weekday_map.update(weekday_map)
+        transit_keywords = self._rules.transit_triggers()
+        self._transit_keywords = transit_keywords if transit_keywords else ("公交", "地铁", "公共交通", "换乘")
 
     def _hotel_feature_list(self) -> Tuple[str, ...]:
         features = self._rules.hotel_features()
         if features:
             return features
         return ("游泳池", "泳池", "温泉", "亲子", "豪华", "早餐", "健身房", "spa")
+
+    @property
+    def transit_keywords(self) -> Tuple[str, ...]:
+        return self._transit_keywords
 
     def _city_suffixes(self) -> Tuple[str, ...]:
         suffixes = self._rules.city_suffixes()
@@ -187,7 +201,7 @@ class SlotFiller:
         today = datetime.today()
 
         # 明天/后天
-        for token, offset in RELATIVE_DAY.items():
+        for token, offset in self._relative_days.items():
             if token in query:
                 target = today + timedelta(days=offset)
                 slots["target_date"] = target.strftime("%Y-%m-%d")
@@ -196,7 +210,7 @@ class SlotFiller:
                 return slots
 
         # 周几
-        for token, weekday in WEEKDAY_MAP.items():
+        for token, weekday in self._weekday_map.items():
             if token in query:
                 days_ahead = (weekday - today.weekday()) % 7
                 if days_ahead == 0:
@@ -330,7 +344,7 @@ class SlotFiller:
             if not (origin_ready and destination_ready):
                 return plan
 
-            prefer_transit = any(kw in (analysis.original_query or '') for kw in ['公交', '地铁', '公共交通', '换乘'])
+            prefer_transit = any(kw in (analysis.original_query or '') for kw in self._transit_keywords)
             origin_city_for_route = self._sanitize_city_field(slots.get('origin_city') or self._extract_city(slots.get('origin_address', ''))) or ''
             destination_city_for_route = self._sanitize_city_field(slots.get('destination_city') or self._extract_city(slots.get('destination_address', ''))) or ''
             if prefer_transit:
