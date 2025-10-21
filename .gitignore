@@ -13,6 +13,7 @@ ecosystem.config.js
 logs/
 *.log
 pm2-*.log
+.DS_Store
 
 # Environment variables
 .env

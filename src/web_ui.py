@@ -3,6 +3,7 @@ import json
 import uuid
 from typing import Dict, List, Optional
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -16,6 +17,18 @@ from langchain_core.messages import BaseMessage
 # --- 应用设置 ---
 app = FastAPI()
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3100",
+        "http://127.0.0.1:3100",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # --- 全局管理器和状态 ---
 print("🔌 正在初始化全局管理器...")
@@ -119,4 +132,4 @@ app.add_event_handler("startup", startup_event)
 
 if __name__ == "__main__":
     print("请在浏览器中访问 http://127.0.0.1:8090")
-    uvicorn.run("src.web_ui:app", host="0.0.0.0", port=8090, reload=True)
+    uvicorn.run("src.web_ui:app", host="0.0.0.0", port=8090, reload=False)

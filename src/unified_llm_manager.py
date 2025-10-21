@@ -65,12 +65,22 @@ class UnifiedLLMManager:
         return self.current_model
     
     def set_model_by_name(self, name: str):
+        if name in {"", "auto", "default"}:
+            model = self.auto_select_default_model()
+            if model:
+                print(f"✅ Model switched to: {model.display_name}")
+            else:
+                print("⚠️ No available model could be selected automatically.")
+            return
         model = next((m for m in self.available_models if m.name == name), None)
         if model:
             self.current_model = model
             print(f"✅ Model switched to: {model.display_name}")
         else:
-            print(f"❌ Model '{name}' not found.")
+            print(f"❌ Model '{name}' not found. Will try automatic selection.")
+            fallback = self.auto_select_default_model()
+            if fallback:
+                print(f"▶️ Fallback to {fallback.display_name}")
             
     def display_model_menu(self) -> Optional[str]:
         print("\n🤖 可用的AI模型:")
