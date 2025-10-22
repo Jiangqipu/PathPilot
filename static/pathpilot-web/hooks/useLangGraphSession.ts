@@ -38,12 +38,6 @@ const progressStageMapping: Record<string, StageId> = {
   completed: "stagnation_check",
 }
 
-const buildStageSnapshot = (activeSnapshot?: Record<StageId, StageStatus>) =>
-  stageOrder.reduce((acc, id) => {
-    acc[id] = activeSnapshot?.[id] ?? "pending"
-    return acc
-  }, {} as Record<StageId, StageStatus>)
-
 const formatClock = (iso: string) => new Date(iso).toISOString()
 
 export interface UseLangGraphSessionOptions {
@@ -64,7 +58,7 @@ export interface UseLangGraphSessionResult {
   modelLoading: boolean
   currentDomains: string[]
   ensureSession: () => Promise<string>
-  startRun: (query: string, modelLabel: string) => Promise<void>
+  startRun: (query: string, modelLabel: string) => Promise<string>
   handleStreamPayload: (payload: StreamPayload) => void
   resetSession: () => void
   setCurrentModelName: (name: string) => void
@@ -261,10 +255,15 @@ export function useLangGraphSession({ apiBase = "http://127.0.0.1:8090" }: UseLa
           updateHistory((run) => ({ ...run, domains }))
         }
       }
+      const detail =
+        payload.detail && typeof payload.detail === "object" ? (payload.detail as Record<string, unknown>) : undefined
       appendTimeline({
         id: `${payload.stage}-${payload.timestamp}-${Math.random().toString(16).slice(2)}`,
+        stageId: mappedStage,
         stage: payload.label,
         event: payload.summary,
+        status: payload.status,
+        detail,
         timestamp: new Date(payload.timestamp * 1000).toISOString(),
       })
     },
@@ -285,28 +284,6 @@ export function useLangGraphSession({ apiBase = "http://127.0.0.1:8090" }: UseLa
           }
           break
         }
-        case "progress": {
-          if (typeof payload.data === "string") {
-            appendTimeline({
-              id: `progress-${Date.now()}`,
-              stage: "Progress",
-              event: payload.data,
-              timestamp: new Date().toISOString(),
-            })
-          }
-          break
-        }
-        case "log": {
-          if (typeof payload.data === "string") {
-            appendTimeline({
-              id: `log-${Date.now()}`,
-              stage: "Log",
-              event: payload.data,
-              timestamp: new Date().toISOString(),
-            })
-          }
-          break
-        }
         case "final_answer": {
           if (typeof payload.data === "string") {
             const stageSnapshot = stageOrder.reduce((acc, id) => {
@@ -323,24 +300,29 @@ export function useLangGraphSession({ apiBase = "http://127.0.0.1:8090" }: UseLa
               stageId: "tool_execution",
             }
             appendMessage(assistantMessage)
-            const outputs = [
-              {
-                id: `output-${Date.now()}`,
-                domain: "Aggregated Insight",
-                summary: payload.data.slice(0, 200),
-                detail: payload.data,
-                tools: currentDomains,
-                source: "LLM" as const,
-              },
-            ]
-            appendOutputs(outputs)
+            const outputs =
+              currentDomains.length > 0
+                ? [
+                    {
+                      id: `output-${Date.now()}`,
+                      domain: "Aggregated Insight",
+                      summary: payload.data.slice(0, 240),
+                      detail: payload.data,
+                      tools: currentDomains,
+                      source: "LLM" as const,
+                    },
+                  ]
+                : []
+            if (outputs.length > 0) {
+              appendOutputs(outputs)
+            }
             updateHistory((run) => ({
               ...run,
               status: "Success",
               timestamp: new Date().toISOString(),
               stageSnapshot,
               timeline: timelineRef.current,
-              outputs,
+              outputs: outputs.length > 0 ? outputs : run.outputs,
               messages: messagesRef.current,
             }))
             setStreaming(false)
@@ -386,24 +368,10 @@ export function useLangGraphSession({ apiBase = "http://127.0.0.1:8090" }: UseLa
       setLiveStageSnapshot(INITIAL_STAGE_STATE)
       setLiveOutputs([])
       setLiveMessages([userMessage])
-      setLiveTimeline([
-        {
-          id: `user-${runId}`,
-          stage: "User",
-          event: query,
-          timestamp,
-        },
-      ])
+      setLiveTimeline([])
       setCurrentDomains([])
       stageSnapshotRef.current = INITIAL_STAGE_STATE
-      timelineRef.current = [
-        {
-          id: `user-${runId}`,
-          stage: "User",
-          event: query,
-          timestamp,
-        },
-      ]
+      timelineRef.current = []
       outputsRef.current = []
       messagesRef.current = [userMessage]
       const newRun: HistoryItem = {
@@ -414,13 +382,14 @@ export function useLangGraphSession({ apiBase = "http://127.0.0.1:8090" }: UseLa
         model: modelLabel,
         domains: [],
         stageSnapshot: { ...INITIAL_STAGE_STATE },
-        timeline: timelineRef.current,
+        timeline: [],
         outputs: [],
         messages: [userMessage],
       }
       setHistory((prev) => [newRun, ...prev])
       setCurrentRunId(runId)
       currentRunIdRef.current = runId
+      return runId
     },
     [ensureSession],
   )

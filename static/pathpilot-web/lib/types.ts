@@ -20,9 +20,12 @@ export interface Message {
 
 export interface TimelineEvent {
   id: string
+  stageId?: StageId
   stage: string
   event: string
   timestamp: string
+  status?: string
+  detail?: Record<string, unknown>
 }
 
 export interface DomainOutput {

@@ -2521,16 +2521,3 @@ class LangGraphApp:
                 'validation_feedback': final_state.get('validation_feedback', []),
                 'progress': self.progress_reporter.snapshot(),
             }
-        # 路由日志：避免重复打印相同的 Human 内容
-        self._last_router_human_sig: Optional[str] = None
-        self._last_router_human_sig = None
-        # 抑制重复的 Human 日志：仅首轮展示，后续若内容未变则隐藏
-        latest_human = None
-        for _m in reversed(state[messages]):
-            if isinstance(_m, HumanMessage):
-                latest_human = _m
-                break
-        human_sig = (latest_human.content.strip() if isinstance(latest_human, HumanMessage) and isinstance(latest_human.content, str) else None)
-        if human_sig:
-            self._last_router_human_sig = human_sig
-        suppress_human = (not is_first_round and human_sig and self._last_router_human_sig == human_sig)

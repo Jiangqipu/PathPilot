@@ -3,33 +3,32 @@ import { StageDefinition } from "@/lib/types"
 export const STAGES: StageDefinition[] = [
   {
     id: "intent_analysis",
-    name: "Intent Analysis",
-    description: "Extracts user intent and classifies query type",
+    name: "意图解析",
+    description: "拆解用户问题，识别任务类型与关键要素",
   },
   {
     id: "context_resolver",
-    name: "Context Resolver",
-    description: "Resolves cached context and session state",
+    name: "上下文处理",
+    description: "恢复历史上下文，补全约束信息",
   },
   {
     id: "domain_orchestrator",
-    name: "Domain Orchestrator",
-    description: "Routes tasks into ParallelDomainOrchestrator for concurrent subgraphs",
+    name: "方案编排",
+    description: "选择领域子图并规划并行执行策略",
   },
   {
     id: "tool_execution",
-    name: "Tool Execution",
-    description: "Invokes domain-specific tools and APIs",
+    name: "工具执行",
+    description: "调用 MCP / API 工具获取实时数据",
   },
   {
     id: "validator",
-    name: "Validator",
-    description: "Validates responses and checks data integrity",
+    name: "结果验证",
+    description: "校验响应完整性并整理输出",
   },
   {
     id: "stagnation_check",
-    name: "Stagnation Check",
-    description: "Detects loops and ensures progress",
+    name: "停滞检测",
+    description: "监测循环风险并触发修复策略",
   },
 ]
-

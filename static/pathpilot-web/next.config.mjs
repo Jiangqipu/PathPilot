@@ -6,6 +6,9 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  output: "export",
+  assetPrefix: "/static",
+  trailingSlash: true,
 }
 
 export default nextConfig
