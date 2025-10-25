@@ -35,7 +35,7 @@ from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 from src.progress_reporter import ProgressReporter
-from src.command_registry import CommandRegistry
+from src.commands import CommandRegistry
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -791,32 +791,42 @@ class LangGraphApp:
                     continue
                 bias = self.strategy_store.tool_bias(full_name, category)
                 command_meta = self.command_registry.get(full_name)
-                description = command_meta.get('description') or info.get('description')
-                params_override = command_meta.get('parameters') if isinstance(command_meta, dict) else None
-                parameters = params_override if isinstance(params_override, dict) else info.get('schema')
+                description = command_meta.description or info.get('description')
+                parameters = command_meta.parameters if command_meta.parameters else info.get('schema')
+                function_entry: Dict[str, Any] = {
+                    'name': full_name,
+                    'description': description,
+                    'parameters': parameters,
+                }
+                label = self._tool_label(full_name)
+                if label:
+                    function_entry['label'] = label
+                if command_meta.examples:
+                    function_entry['examples'] = command_meta.examples
                 ranked_tools.append((bias, {
                     'type': 'function',
-                    'function': {
-                        'name': full_name,
-                        'description': description,
-                        'parameters': parameters,
-                        'label': self._tool_label(full_name),
-                    },
+                    'function': function_entry,
                 }))
         ranked_tools.sort(key=lambda item: item[0], reverse=True)
         return [spec for _, spec in ranked_tools]
 
-    def _tool_label(self, tool_name: str) -> Optional[str]:
-        normalized = self._normalize_tool_name(tool_name) or ""
-        if not normalized:
-            return None
-        if normalized in self.tool_action_overrides:
-            return self.tool_action_overrides[normalized]
-        registry_label = self.command_registry.label(normalized)
-        if registry_label:
-            return registry_label
-        dot_name = normalized.replace("__", ".")
-        return self.tool_action_overrides.get(dot_name) or self.command_registry.label(dot_name)
+    def _tool_label(self, tool_name: Optional[str]) -> Optional[str]:
+        candidates: List[str] = []
+        normalized = self._normalize_tool_name(tool_name)
+        if normalized:
+            candidates.append(normalized)
+            candidates.append(normalized.replace("__", "."))
+        if isinstance(tool_name, str) and tool_name:
+            candidates.append(tool_name)
+
+        for key in candidates:
+            if key in self.tool_action_overrides:
+                return self.tool_action_overrides[key]
+        for key in candidates:
+            label = self.command_registry.label(key)
+            if label:
+                return label
+        return None
 
     def _apply_strategy_bias(self, plan: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
         adjusted: List[Dict[str, Any]] = []

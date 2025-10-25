@@ -30,6 +30,152 @@ def _norm_city(value: Optional[str]) -> Optional[str]:
     return _normalize_city(value)
 
 
+def _normalize_string_set(values: Any) -> Set[str]:
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, Sequence):
+        return set()
+    normalized: Set[str] = set()
+    for item in values:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                normalized.add(cleaned)
+    return normalized
+
+
+def _select_plan_item(
+    plan_snapshot: Sequence[Dict[str, Any]],
+    plan_types: Set[str],
+    tools: Set[str],
+    allowed_status: Set[str],
+) -> Optional[Dict[str, Any]]:
+    best: Optional[Dict[str, Any]] = None
+    best_score = float("-inf")
+    for item in plan_snapshot or []:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status") or "pending"
+        if allowed_status and status not in allowed_status:
+            continue
+        tool_name = item.get("tool")
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+        if plan_types and plan_type not in plan_types:
+            continue
+        if tools and tool_name not in tools:
+            continue
+        priority = item.get("adjusted_priority", item.get("priority", 0.0))
+        try:
+            score = float(priority or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if best is None or score > best_score:
+            best = item
+            best_score = score
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Generic plan supervisor task
+# ---------------------------------------------------------------------------
+
+
+def build_plan_supervisor_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
+    plan_snapshot = ctx.plan_snapshot or []
+    static_cfg = ctx.static_config or {}
+    runtime_cfg = ctx.runtime_config or {}
+
+    plan_types = _normalize_string_set(runtime_cfg.get("plan_types") or static_cfg.get("plan_types"))
+    tools = _normalize_string_set(runtime_cfg.get("tools") or static_cfg.get("tools"))
+    if not plan_types and not tools:
+        return None
+
+    include_failed = bool(runtime_cfg.get("include_failed", static_cfg.get("include_failed", False)))
+    allowed_status = {ctx.plan_manager.STATUS_PENDING}
+    if include_failed:
+        allowed_status.add(ctx.plan_manager.STATUS_FAILED)
+
+    candidate = _select_plan_item(plan_snapshot, plan_types, tools, allowed_status)
+    if not candidate:
+        return None
+
+    tool_name = candidate.get("tool")
+    if not tool_name:
+        return None
+
+    args = dict(candidate.get("args") or {})
+    metadata = candidate.get("metadata") if isinstance(candidate.get("metadata"), dict) else {}
+    plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+    label = runtime_cfg.get("log_label") or static_cfg.get("log_label") or plan_type or ctx.name
+    session_keys = runtime_cfg.get("session_keys") or static_cfg.get("session_keys") or []
+
+    def _session_patch() -> Dict[str, Any]:
+        patch: Dict[str, Any] = {}
+        if not isinstance(session_keys, Sequence):
+            return patch
+        for key in session_keys:
+            if not isinstance(key, str):
+                continue
+            value = ctx.session_ctx.get(key)
+            if value is not None:
+                patch[key] = value
+        return patch
+
+    async def runner() -> DomainTaskResult:
+        logs: List[str] = [f"--- 🛰️ [子图] {label} ---"]
+        try:
+            server, tool = _split_tool_name(tool_name)
+            arg_preview = ctx.plan_manager._format_args(args)  # type: ignore[attr-defined]
+            logs.append(f"  -> 调用: {tool_name} {arg_preview}")
+            raw = await ctx.mcp_manager.call_tool(server, tool, args)
+            merged = await ctx.tool_runtime.post_process(
+                tool_name,
+                args,
+                raw,
+                ctx.session_ctx,
+                metadata if isinstance(metadata, dict) else {},
+            )
+            payload = merged if isinstance(merged, dict) else {}
+            success = bool(payload.get("success"))
+            logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+            result_metadata = {
+                "type": plan_type or static_cfg.get("result_type") or ctx.name,
+                "source": metadata.get("source") if isinstance(metadata, dict) else None,
+                "subgraph": ctx.name,
+                "priority": candidate.get("priority"),
+            }
+            return DomainTaskResult(
+                name=ctx.name,
+                status="succeeded" if success else "failed",
+                tool=tool_name,
+                args=args,
+                payload=payload,
+                metadata=result_metadata,
+                logs=logs,
+                session_patch=_session_patch(),
+            )
+        except Exception as exc:  # pragma: no cover
+            logs.append(f"  -> 调用失败: {exc!r}")
+            result_metadata = {
+                "type": plan_type or static_cfg.get("result_type") or ctx.name,
+                "source": metadata.get("source") if isinstance(metadata, dict) else None,
+                "subgraph": ctx.name,
+            }
+            return DomainTaskResult(
+                name=ctx.name,
+                status="failed",
+                tool=tool_name,
+                args=args,
+                payload={"success": False, "error": str(exc)},
+                metadata=result_metadata,
+                logs=logs,
+                session_patch=_session_patch(),
+            )
+
+    return runner()
+
+
 # ---------------------------------------------------------------------------
 # Transit task
 # ---------------------------------------------------------------------------

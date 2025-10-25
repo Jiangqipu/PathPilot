@@ -2,6 +2,8 @@ import asyncio
 import unittest
 
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
+from src.graph.task_factories import build_plan_supervisor_task
+from src.graph.task_types import TaskBuildContext
 from src.plan_manager import PlanManager
 
 
@@ -80,6 +82,56 @@ class ParallelDomainOrchestratorTests(unittest.TestCase):
         self.assertTrue(any(call[2]["fromStation"] == "ZZF" for call in self.mcp_manager.calls))
         self.assertTrue(any(call[2]["toStation"] == "QFK" for call in self.mcp_manager.calls))
         self.assertIn("last_success", result.session_patch.get("tickets_state", {}))
+
+    def test_plan_supervisor_executes_pending_plan_item(self):
+        dummy_plan_manager = PlanManager()
+
+        class _DummyMCP(DummyMCPManager):
+            async def call_tool(self, namespace, name, args):
+                await super().call_tool(namespace, name, args)
+                return {"success": True, "result": {"location": "113.0,34.0"}}
+
+        class _DummyRuntime(DummyToolRuntime):
+            async def post_process(self, tool_name, args, raw, session_ctx, metadata):
+                session_ctx.setdefault("geo_cache", {})[metadata.get("slot_key", "origin")] = {
+                    "location": raw["result"]["location"]
+                }
+                return {"success": True, "result": raw["result"]}
+
+        mcp = _DummyMCP()
+        runtime = _DummyRuntime()
+
+        plan_item = {
+            "tool": "amap__maps_geo",
+            "args": {"address": "郑州"},
+            "status": dummy_plan_manager.STATUS_PENDING,
+            "priority": 5.0,
+            "metadata": {"type": "geo", "slot_key": "origin"},
+        }
+
+        ctx = TaskBuildContext(
+            name="geo_plan",
+            analysis={},
+            session_ctx={"geo_cache": {}},
+            plan_snapshot=[plan_item],
+            static_config={
+                "plan_types": ["geo"],
+                "tools": ["amap__maps_geo"],
+                "session_keys": ["geo_cache"],
+                "log_label": "地理定位",
+            },
+            runtime_config={},
+            mcp_manager=mcp,
+            tool_runtime=runtime,
+            plan_manager=dummy_plan_manager,
+        )
+
+        task = build_plan_supervisor_task(ctx)
+        self.assertIsNotNone(task)
+        result = asyncio.run(task)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(len(mcp.calls), 1)
+        self.assertIn("geo_cache", result.session_patch)
 
 
 if __name__ == "__main__":

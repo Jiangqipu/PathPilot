@@ -76,6 +76,7 @@ class ParallelDomainOrchestrator:
                 name=spec.name,
                 analysis=analysis,
                 session_ctx=merged_session,
+                plan_snapshot=list(updated_plan),
                 static_config=spec.config,
                 runtime_config=runtime_config,
                 mcp_manager=self._mcp_manager,
@@ -125,6 +126,7 @@ class ParallelDomainOrchestrator:
         analysis: Dict[str, Any],
         session_ctx: Dict[str, Any],
         runtime_cfg: Optional[Dict[str, Any]] = None,
+        plan_snapshot: Optional[List[Dict[str, Any]]] = None,
     ):
         if spec is None or not spec.enabled:
             return None
@@ -133,6 +135,7 @@ class ParallelDomainOrchestrator:
             name=spec.name,
             analysis=analysis,
             session_ctx=session_ctx,
+            plan_snapshot=list(plan_snapshot or []),
             static_config=spec.config,
             runtime_config=runtime_config,
             mcp_manager=self._mcp_manager,
@@ -207,15 +210,23 @@ class ParallelDomainOrchestrator:
                 return True
 
         result_type = spec.config.get("result_type") or spec.config.get("type")
+        plan_types_cfg = spec.config.get("plan_types")
+        plan_types: set[str] = set()
+        if isinstance(plan_types_cfg, list):
+            plan_types.update(str(pt) for pt in plan_types_cfg if isinstance(pt, str))
         if isinstance(result_type, str):
-            for item in plan or []:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
-                    continue
-                metadata = item.get("metadata")
-                if isinstance(metadata, dict) and metadata.get("type") == result_type:
-                    return True
+            plan_types.add(result_type)
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
+                continue
+            metadata = item.get("metadata")
+            plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+            if plan_types and plan_type in plan_types:
+                return True
+
+        result_type = None  # avoid stale value usage if not matched
 
         if spec.config.get("always_on") is True:
             return True

@@ -11,12 +11,12 @@
 
 ## 优先级 P0
 
-### 任务1：并行子图重构与 Supervisor 编排
+### ✅ 任务1：并行子图重构与 Supervisor 编排
 - **涉及文件**：`src/langgraph_app.py`、`src/graph/domain_orchestrator.py`、`src/graph/subgraphs/*.py`（新增）
 - **目标**：将 Geo / Transit / Hotel / Weather 等域逻辑重构为可复用子图，使用 LangGraph 1.0 的并行调度与 Supervisor 能力，替换当前循环式执行，显著提升并发度与可维护性。
 - **风险点**：状态合并与依赖顺序需重新设计，注意避免数据覆盖和死循环。
 
-### 任务2：命令化工具协议与去硬编码
+### ✅ 任务2：命令化工具协议与去硬编码
 - **涉及文件**：`src/langgraph_app.py`、`src/tool_runtime_coordinator.py`、`config/tool_commands/*.json`（新增）
 - **目标**：采用 LangGraph `Command` / `InputSchema` 描述工具能力，将 `TOOL_ACTION_NAMES` 等文案迁移到配置，确保 LLM 通过结构化 schema 自动生成参数，彻底摆脱硬编码提示。
 - **风险点**：工具 schema 变更需兼容现有 MCP 输入，需完善校验与回退策略。
@@ -62,8 +62,8 @@
 ---
 
 ## 进度记录
-- [ ] 任务1
-- [ ] 任务2
+- [x] 任务1
+- [x] 任务2
 - [ ] 任务3
 - [ ] 任务4
 - [ ] 任务5
@@ -74,4 +74,3 @@
 ---
 
 > 本清单随迭代持续更新。如任务优先级或内容有调整，请在下一次提交前同步维护。
-

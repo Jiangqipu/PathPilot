@@ -46,22 +46,110 @@
   },
   "parallel_tasks": [
     {
-      "name": "transit",
+      "name": "geo_plan",
       "enabled": true,
-      "builder": "src.graph.task_factories.build_transit_task",
-      "config_key": "transit",
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "geo_plan",
       "config": {
-        "feature_keywords": [
-          "公交",
-          "地铁",
-          "公共交通"
+        "plan_types": [
+          "geo",
+          "poi_text"
         ],
-        "category_hints": [
-          "route",
-          "travel_itinerary",
+        "tools": [
+          "amap__maps_geo",
+          "amap__maps_text_search"
+        ],
+        "session_keys": [
+          "geo_cache"
+        ],
+        "log_label": "地理定位"
+      }
+    },
+    {
+      "name": "station_code_plan",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "station_code_plan",
+      "config": {
+        "plan_types": [
+          "station_code",
+          "station_code_by_name"
+        ],
+        "tools": [
+          "12306__get-stations-code-in-city",
+          "12306__get-station-code-by-names",
+          "12306__get-station-code-of-citys"
+        ],
+        "session_keys": [
+          "station_codes"
+        ],
+        "log_label": "站点编码"
+      }
+    },
+    {
+      "name": "hotel_plan",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "hotel_plan",
+      "config": {
+        "plan_types": [
+          "hotel_search"
+        ],
+        "tools": [
+          "amap__maps_text_search",
+          "amap__maps_around_search"
+        ],
+        "session_keys": [
+          "poi_candidates",
+          "poi_query",
+          "poi_anchor"
+        ],
+        "log_label": "地点详情"
+      }
+    },
+    {
+      "name": "weather_plan",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "weather_plan",
+      "config": {
+        "plan_types": [
+          "weather"
+        ],
+        "tools": [
+          "amap__maps_weather"
+        ],
+        "log_label": "天气信息"
+      }
+    },
+    {
+      "name": "routing_plan",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "routing_plan",
+      "config": {
+        "plan_types": [
+          "route"
+        ],
+        "tools": [
+          "amap__maps_direction_driving"
+        ],
+        "log_label": "路线规划"
+      }
+    },
+    {
+      "name": "transit_plan",
+      "enabled": true,
+      "builder": "src.graph.task_factories.build_plan_supervisor_task",
+      "config_key": "transit_plan",
+      "config": {
+        "plan_types": [
           "transit"
         ],
-        "tool": "amap__maps_direction_transit_integrated"
+        "tools": [
+          "amap__maps_direction_transit_integrated"
+        ],
+        "log_label": "公共交通"
       }
     },
     {
@@ -69,7 +157,12 @@
       "enabled": true,
       "builder": "src.graph.task_factories.build_tickets_task",
       "config_key": "tickets",
-      "config": {}
+      "config": {
+        "tools": [
+          "12306__get-tickets"
+        ],
+        "result_type": "tickets"
+      }
     }
   ]
 }
