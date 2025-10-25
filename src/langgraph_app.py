@@ -5,6 +5,7 @@ import asyncio
 import traceback
 import re
 import time
+from pathlib import Path
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -63,6 +64,8 @@ STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
     "finalizing": ("🧾", "整理输出"),
     "completed": ("🧾", "整理输出"),
 }
+
+LANGGRAPH_OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "config" / "langgraph_overrides.json"
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict):
@@ -128,6 +131,9 @@ class LangGraphApp:
         self.stage_groups = dict(STAGE_GROUPS)
         self.tool_action_names = dict(TOOL_ACTION_NAMES)
         self.plan_match_threshold = 0.6
+        # 默认并发上限（可通过配置覆盖）
+        self.max_parallel_tools: Optional[int] = 8
+        self.graph_recursion_limit = 80
 
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
@@ -140,8 +146,6 @@ class LangGraphApp:
         self._last_plan_overview_stage: Optional[str] = None
         self._last_hint_signature: Optional[str] = None
         self._last_domain_supp_sig: Optional[str] = None
-        # 默认并发上限（可通过实例属性覆盖）
-        self.max_parallel_tools: Optional[int] = 8
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None
         # 记录最近输出的宏阶段，避免重复打印
@@ -159,6 +163,9 @@ class LangGraphApp:
             # 出错时安全回退为禁用态（空配置）
             self.prefetch_cfg = {}
 
+        # 根据配置覆盖默认执行参数与标签设定
+        self._apply_overrides()
+
     def _load_progress_config(self) -> Dict[str, Any]:
         cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'progress_config.json'))
         if os.path.exists(cfg_path):
@@ -170,6 +177,79 @@ class LangGraphApp:
             except Exception:
                 pass
         return {}
+
+    @staticmethod
+    def _load_json_config(path: Path) -> Dict[str, Any]:
+        if not path.exists():
+            return {}
+        try:
+            with path.open('r', encoding='utf-8') as f:
+                payload = json.load(f) or {}
+            return payload if isinstance(payload, dict) else {}
+        except Exception:
+            return {}
+
+    def _apply_overrides(self) -> None:
+        overrides = self._load_json_config(LANGGRAPH_OVERRIDES_PATH)
+        if not overrides:
+            return
+
+        # 执行参数
+        exec_cfg = overrides.get('execution')
+        if isinstance(exec_cfg, dict):
+            plan_threshold = exec_cfg.get('plan_match_threshold')
+            if isinstance(plan_threshold, (int, float)):
+                self.plan_match_threshold = max(0.0, min(float(plan_threshold), 1.0))
+
+            max_parallel = exec_cfg.get('max_parallel_tools')
+            if isinstance(max_parallel, int):
+                self.max_parallel_tools = max(1, max_parallel)
+            elif max_parallel is None:
+                self.max_parallel_tools = None
+
+        graph_cfg = overrides.get('graph')
+        if isinstance(graph_cfg, dict):
+            rec_limit = graph_cfg.get('recursion_limit')
+            if isinstance(rec_limit, int) and rec_limit > 0:
+                self.graph_recursion_limit = rec_limit
+
+        tool_aliases = overrides.get('tool_action_names')
+        if isinstance(tool_aliases, dict):
+            merged = dict(self.tool_action_names)
+            for key, value in tool_aliases.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    merged[key] = value
+            self.tool_action_names = merged
+
+        stage_cfg = overrides.get('stage_groups')
+        if isinstance(stage_cfg, dict):
+            merged_stage = dict(self.stage_groups)
+            for key, value in stage_cfg.items():
+                icon = label = None
+                if isinstance(value, dict):
+                    icon = value.get('icon')
+                    label = value.get('label')
+                elif isinstance(value, (list, tuple)) and len(value) == 2:
+                    icon, label = value
+                if isinstance(key, str) and isinstance(icon, str) and isinstance(label, str):
+                    merged_stage[key] = (icon, label)
+            self.stage_groups = merged_stage
+
+        plan_labels = overrides.get('plan_progress_labels')
+        if isinstance(plan_labels, dict):
+            merged = dict(self.plan_type_labels)
+            for key, value in plan_labels.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    merged[key] = value
+            self.plan_type_labels = merged
+
+        plan_overrides = overrides.get('plan_type_overrides')
+        if isinstance(plan_overrides, dict):
+            merged = dict(self.plan_type_overrides)
+            for key, value in plan_overrides.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    merged[key] = value
+            self.plan_type_overrides = merged
     def clear_history(self):
         self.conversation_history = []
         self.last_run_telemetry = {}
@@ -2468,10 +2548,15 @@ class LangGraphApp:
             'cycle_count': 0,
             'progress_events': [],
         }
-        config = {"recursion_limit": 80}
-        if update_queue: config["configurable"] = {"update_queue": update_queue}
-        if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
-        final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        runner_config: Dict[str, Any] = {}
+        if isinstance(self.graph_recursion_limit, int) and self.graph_recursion_limit > 0:
+            runner_config["recursion_limit"] = self.graph_recursion_limit
+        if update_queue:
+            runner_config.setdefault("configurable", {})["update_queue"] = update_queue
+        if not update_queue:
+            await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
+        runner = self.graph.with_config(runner_config) if runner_config else self.graph
+        final_state = await runner.ainvoke(graph_input_state)
         final_state['progress_events'] = list(self.progress_reporter.events)
         total_duration = time.perf_counter() - run_started_at
         final_cycle_start = final_state.get('cycle_start_time', run_started_at)

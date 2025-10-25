@@ -1,0 +1,19 @@
+{
+  "graph": {
+    "recursion_limit": 100
+  },
+  "execution": {
+    "max_parallel_tools": 10,
+    "plan_match_threshold": 0.6
+  },
+  "stage_groups": {
+    "stagnation_check": {
+      "icon": "🧠",
+      "label": "运行诊断"
+    }
+  },
+  "tool_action_names": {
+    "amap__maps_direction_bicycling": "规划骑行路线",
+    "amap__maps_direction_walking": "规划步行路线"
+  }
+}
