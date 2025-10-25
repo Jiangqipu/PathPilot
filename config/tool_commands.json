@@ -1,0 +1,52 @@
+{
+  "commands": {
+    "12306__get-current-date": {
+      "label": "查询当前日期",
+      "description": "获取当前日期字符串，用于后续票务等时间计算"
+    },
+    "12306__get-station-code-of-citys": {
+      "label": "查询城市火车站代码",
+      "description": "根据城市名称查询主要火车站电报码"
+    },
+    "12306__get-stations-code-in-city": {
+      "label": "查询城市所有火车站",
+      "description": "列出指定城市所有火车站信息"
+    },
+    "12306__get-station-code-by-names": {
+      "label": "查询具体火车站代码",
+      "description": "根据车站名称获取电报码"
+    },
+    "12306__get-tickets": {
+      "label": "查询火车票",
+      "description": "根据出发和到达站及日期查询列车余票信息"
+    },
+    "amap__maps_weather": {
+      "label": "查询天气",
+      "description": "获取指定城市的天气预报"
+    },
+    "amap__maps_geo": {
+      "label": "解析地理位置",
+      "description": "将地址转换为经纬度坐标"
+    },
+    "amap__maps_text_search": {
+      "label": "搜索地点信息",
+      "description": "根据关键词搜索POI信息，可指定城市限制"
+    },
+    "amap__maps_around_search": {
+      "label": "搜索周边地点",
+      "description": "在指定坐标附近搜索相关POI"
+    },
+    "amap__maps_search_detail": {
+      "label": "获取地点详情",
+      "description": "根据POI id 获取详细信息"
+    },
+    "amap__maps_direction_driving": {
+      "label": "规划驾车路线",
+      "description": "规划两点之间的驾驶路线"
+    },
+    "amap__maps_direction_transit_integrated": {
+      "label": "规划公共交通路线",
+      "description": "规划公共交通组合路线，可同时返回多种方案"
+    }
+  }
+}

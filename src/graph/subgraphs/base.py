@@ -78,7 +78,7 @@ class TaskSubgraphRunner:
         context = state.get("context")
         logs = list(state.get("logs") or [])
         if context is None:
-            logs.append("  -> 缺少执行上下文，跳过子图")
+            logs.append(f"  -> 子图[{self._name}] 缺少执行上下文，跳过")
             return {"logs": logs, "skip_reason": "missing_context"}
 
         try:
@@ -100,7 +100,7 @@ class TaskSubgraphRunner:
             }
 
         if task_coroutine is None:
-            logs.append("  -> 条件不满足，跳过执行")
+            logs.append(f"  -> 子图[{self._name}] 条件不满足，跳过执行")
             return {"logs": logs, "skip_reason": "builder_returned_none"}
 
         return {

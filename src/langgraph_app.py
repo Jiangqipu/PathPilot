@@ -35,25 +35,11 @@ from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 from src.progress_reporter import ProgressReporter
+from src.command_registry import CommandRegistry
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
-
-TOOL_ACTION_NAMES = {
-    "12306__get-current-date": "查询当前日期",
-    "12306__get-station-code-of-citys": "查询城市火车站代码",
-    "12306__get-stations-code-in-city": "查询城市所有火车站",
-    "12306__get-station-code-by-names": "查询具体火车站代码",
-    "12306__get-tickets": "查询火车票",
-    "amap__maps_weather": "查询天气",
-    "amap__maps_geo": "解析地理位置",
-    "amap__maps_text_search": "搜索地点信息",
-    "amap__maps_around_search": "搜索周边地点",
-    "amap__maps_search_detail": "获取地点详情",
-    "amap__maps_direction_driving": "规划驾车路线",
-    "amap__maps_direction_transit_integrated": "规划公共交通路线",
-}
 
 STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
     "query_received": ("🧭", "理解需求"),
@@ -127,9 +113,10 @@ class LangGraphApp:
         self.plan_type_overrides = merged_overrides
         self.template_registry = template_registry
         self.progress_config = self._load_progress_config()
+        self.command_registry = CommandRegistry()
         self.progress_reporter = ProgressReporter(self.progress_config)
         self.stage_groups = dict(STAGE_GROUPS)
-        self.tool_action_names = dict(TOOL_ACTION_NAMES)
+        self.tool_action_overrides: Dict[str, str] = {}
         self.plan_match_threshold = 0.6
         # 默认并发上限（可通过配置覆盖）
         self.max_parallel_tools: Optional[int] = 8
@@ -215,11 +202,14 @@ class LangGraphApp:
 
         tool_aliases = overrides.get('tool_action_names')
         if isinstance(tool_aliases, dict):
-            merged = dict(self.tool_action_names)
+            merged = dict(self.tool_action_overrides)
             for key, value in tool_aliases.items():
                 if isinstance(key, str) and isinstance(value, str):
                     merged[key] = value
-            self.tool_action_names = merged
+            self.tool_action_overrides = merged
+
+        if overrides.get('refresh_command_registry') is True:
+            self.command_registry.refresh()
 
         stage_cfg = overrides.get('stage_groups')
         if isinstance(stage_cfg, dict):
@@ -509,9 +499,12 @@ class LangGraphApp:
             if isinstance(keyword, str) and keyword.strip():
                 return f"搜索周边的 {keyword.strip()}"
             return "搜索周边地点"
-        fallback = self.tool_action_names.get(normalized)
-        if fallback:
-            return fallback
+        override_label = self._tool_label(normalized)
+        if override_label:
+            return override_label
+        description = self.command_registry.description(normalized)
+        if description:
+            return description
         dot_name = normalized.replace('__', '.') if normalized else None
         plan_type = None
         if dot_name:
@@ -797,16 +790,33 @@ class LangGraphApp:
                 if self.tool_runtime.is_disabled(full_name):
                     continue
                 bias = self.strategy_store.tool_bias(full_name, category)
+                command_meta = self.command_registry.get(full_name)
+                description = command_meta.get('description') or info.get('description')
+                params_override = command_meta.get('parameters') if isinstance(command_meta, dict) else None
+                parameters = params_override if isinstance(params_override, dict) else info.get('schema')
                 ranked_tools.append((bias, {
                     'type': 'function',
                     'function': {
                         'name': full_name,
-                        'description': info.get('description'),
-                        'parameters': info.get('schema'),
+                        'description': description,
+                        'parameters': parameters,
+                        'label': self._tool_label(full_name),
                     },
                 }))
         ranked_tools.sort(key=lambda item: item[0], reverse=True)
         return [spec for _, spec in ranked_tools]
+
+    def _tool_label(self, tool_name: str) -> Optional[str]:
+        normalized = self._normalize_tool_name(tool_name) or ""
+        if not normalized:
+            return None
+        if normalized in self.tool_action_overrides:
+            return self.tool_action_overrides[normalized]
+        registry_label = self.command_registry.label(normalized)
+        if registry_label:
+            return registry_label
+        dot_name = normalized.replace("__", ".")
+        return self.tool_action_overrides.get(dot_name) or self.command_registry.label(dot_name)
 
     def _apply_strategy_bias(self, plan: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
         adjusted: List[Dict[str, Any]] = []
@@ -823,12 +833,13 @@ class LangGraphApp:
             return ''
         lines = ["⚙️ 规划摘要", f"- 用户需求: {query}"]
         for idx, item in enumerate(plan[:6], start=1):
-            tool_readable = item.get('tool', '').replace('__', '.')
+            tool_name = item.get('tool', '')
+            label = self._tool_label(self._normalize_tool_name(tool_name)) or tool_name.replace('__', '.')
             args_preview = json.dumps(item.get('args', {}), ensure_ascii=False)
             priority = item.get('adjusted_priority', item.get('priority', 0.0))
             status_key = item.get('status', self.plan_manager.STATUS_PENDING)
             status_text = self.plan_manager.status_label(status_key)
-            lines.append(f'- 步骤{idx}: {tool_readable} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
+            lines.append(f'- 步骤{idx}: {label} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
             if status_key == self.plan_manager.STATUS_FAILED and item.get('last_error'):
                 error = str(item['last_error'])
                 snippet = error if len(error) <= 60 else f"{error[:57]}..."

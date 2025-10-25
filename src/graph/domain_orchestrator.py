@@ -70,6 +70,8 @@ class ParallelDomainOrchestrator:
             runner = spec.runner
             if runner is None:
                 continue
+            if not self._should_run_subgraph(spec, updated_plan, analysis, merged_session):
+                continue
             context = TaskBuildContext(
                 name=spec.name,
                 analysis=analysis,
@@ -174,6 +176,51 @@ class ParallelDomainOrchestrator:
         for spec in self._task_definitions:
             if spec.runner is None:
                 spec.runner = TaskSubgraphRunner(spec.name, spec.builder)
+
+    def _should_run_subgraph(
+        self,
+        spec: TaskDefinition,
+        plan: List[Dict[str, Any]],
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+    ) -> bool:
+        pending_tools: set[str] = set()
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
+                continue
+            tool_name = item.get("tool")
+            if isinstance(tool_name, str):
+                pending_tools.add(tool_name)
+
+        config_tools: List[str] = []
+        tool_cfg = spec.config.get("tool")
+        if isinstance(tool_cfg, str):
+            config_tools.append(tool_cfg)
+        extra_tools = spec.config.get("tools")
+        if isinstance(extra_tools, list):
+            config_tools.extend(str(t) for t in extra_tools if isinstance(t, str))
+
+        for tool_name in config_tools:
+            if tool_name in pending_tools:
+                return True
+
+        result_type = spec.config.get("result_type") or spec.config.get("type")
+        if isinstance(result_type, str):
+            for item in plan or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
+                    continue
+                metadata = item.get("metadata")
+                if isinstance(metadata, dict) and metadata.get("type") == result_type:
+                    return True
+
+        if spec.config.get("always_on") is True:
+            return True
+
+        return False
 
     def _safe_load_config(self) -> Dict[str, Any]:
         if not self._CONFIG_PATH.exists():
