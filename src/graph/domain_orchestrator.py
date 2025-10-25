@@ -11,6 +11,7 @@ from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.multi_mcp_manager import MultiMCPManager
 from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskBuilder
+from src.graph.subgraphs import TaskSubgraphRunner, TaskSubgraphOutput
 
 
 @dataclass
@@ -20,6 +21,7 @@ class TaskDefinition:
     config: Dict[str, Any]
     cfg_key: str
     enabled: bool = True
+    runner: Optional[TaskSubgraphRunner] = None
 
 
 class ParallelDomainOrchestrator:
@@ -41,6 +43,7 @@ class ParallelDomainOrchestrator:
         self._tool_runtime = tool_runtime
         self._plan_manager = plan_manager
         self._task_definitions = self._load_task_definitions()
+        self._initialize_subgraphs()
 
     async def run(
         self,
@@ -56,7 +59,7 @@ class ParallelDomainOrchestrator:
         outputs: Dict[str, Any] = {}
         logs: List[str] = []
 
-        tasks: List[asyncio.Task[DomainTaskResult]] = []
+        subgraph_tasks: List[asyncio.Task[TaskSubgraphOutput]] = []
         for spec in self._task_definitions:
             if not spec.enabled:
                 continue
@@ -64,6 +67,9 @@ class ParallelDomainOrchestrator:
             if isinstance(runtime_entry, dict) and runtime_entry.get("enabled", True) is False:
                 continue
             runtime_config = runtime_entry if isinstance(runtime_entry, dict) else {}
+            runner = spec.runner
+            if runner is None:
+                continue
             context = TaskBuildContext(
                 name=spec.name,
                 analysis=analysis,
@@ -74,23 +80,25 @@ class ParallelDomainOrchestrator:
                 tool_runtime=self._tool_runtime,
                 plan_manager=self._plan_manager,
             )
-            coroutine = spec.builder(context)
-            if coroutine is None:
-                continue
-            tasks.append(asyncio.create_task(coroutine))
+            subgraph_tasks.append(asyncio.create_task(runner.run(context)))
 
-        if not tasks:
+        if not subgraph_tasks:
             return updated_plan, merged_session, outputs, logs
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*subgraph_tasks, return_exceptions=True)
 
-        for res in results:
-            if isinstance(res, Exception):
-                logs.append(f"  -> 子图执行异常: {res!r}")
+        for item in results:
+            if isinstance(item, Exception):
+                logs.append(f"  -> 子图执行异常: {item!r}")
                 continue
-            if res is None:
+            if not isinstance(item, TaskSubgraphOutput):
                 continue
-            logs.extend(res.logs)
+
+            logs.extend(item.logs)
+            if item.result is None:
+                continue
+
+            res = item.result
             if res.session_patch:
                 merged_session.update(res.session_patch)
             if res.payload:
@@ -161,6 +169,11 @@ class ParallelDomainOrchestrator:
         if not definitions:
             definitions = self._default_task_definitions()
         return definitions
+
+    def _initialize_subgraphs(self) -> None:
+        for spec in self._task_definitions:
+            if spec.runner is None:
+                spec.runner = TaskSubgraphRunner(spec.name, spec.builder)
 
     def _safe_load_config(self) -> Dict[str, Any]:
         if not self._CONFIG_PATH.exists():
