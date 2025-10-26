@@ -3,7 +3,7 @@
     "recursion_limit": 100
   },
   "execution": {
-    "max_parallel_tools": 10,
+    "max_parallel_tools": 6,
     "plan_match_threshold": 0.6
   },
   "plan_critic": {

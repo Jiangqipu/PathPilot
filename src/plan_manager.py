@@ -151,16 +151,30 @@ class PlanManager:
 
             item['attempts'] = int(item.get('attempts', 0)) + 1
             success = payload.get('success')
+            skip_error_types = {
+                "CROSS_CITY_DISTANCE_BLOCKED",
+                "TRANSIT_CROSS_CITY_BLOCKED",
+                "RESOURCE_NOT_FOUND",
+            }
+            error_type = payload.get("error_type")
+            metadata = item.get('metadata')
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item['metadata'] = metadata
+            if error_type in skip_error_types:
+                metadata['skipped_due_to'] = error_type
+                metadata['skipped'] = True
+                item['status'] = self.STATUS_SUCCEEDED
+                item['last_result_excerpt'] = payload.get('error') or payload.get('message') or error_type
+                item.pop('last_error', None)
+                item['last_error_type'] = error_type
+                continue
             if success is True:
                 item['status'] = self.STATUS_SUCCEEDED
                 item.pop('last_error', None)
                 item.pop('last_error_type', None)
                 item['last_result_excerpt'] = self._summarize(payload.get('result'))
             elif success is False:
-                metadata = item.get('metadata')
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                    item['metadata'] = metadata
                 item['status'] = self.STATUS_FAILED
                 item['last_error'] = payload.get('error') or payload.get('error_details') or payload.get('message')
                 item['last_error_type'] = payload.get('error_type')
@@ -182,6 +196,8 @@ class PlanManager:
             status = item.get("status", self.STATUS_PENDING)
             metadata = item.get("metadata", {})
             if metadata.get("suppress_hint"):
+                continue
+            if metadata.get("skipped"):
                 continue
             if status == self.STATUS_SUCCEEDED:
                 continue

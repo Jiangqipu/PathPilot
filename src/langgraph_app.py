@@ -879,7 +879,9 @@ class LangGraphApp:
         session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
         plan_snapshot = list(state.get("plan", []))
         cfg = getattr(self, "prefetch_cfg", {}) or {}
+        domain_started_at = time.perf_counter()
         updated_plan, merged_session, outputs, logs = await self.domain_runner.run(analysis, plan_snapshot, session_ctx, cfg)
+        domain_duration = time.perf_counter() - domain_started_at
         for line in logs:
             if line:
                 await self._log_update("log", line, queue)
@@ -888,6 +890,11 @@ class LangGraphApp:
             if value is not None:
                 subgraph_outputs[key] = value
         conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
+        self.telemetry_recorder.record_plan_state(
+            conversation_id,
+            "domain_runtime",
+            {"duration": round(domain_duration, 3), "pending": sum(1 for item in updated_plan if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING)},
+        )
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
         decision = None
@@ -897,16 +904,40 @@ class LangGraphApp:
                 and item.get("status") in {self.plan_manager.STATUS_PENDING, self.plan_manager.STATUS_FAILED}
                 for item in updated_plan
             )
+            pending_count = sum(
+                1
+                for item in updated_plan
+                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING
+            )
+            if pending_count <= 1:
+                needs_critic = False
+            elif (
+                self.max_parallel_tools is not None
+                and self.plan_critic.max_parallel_ceiling is not None
+                and self.max_parallel_tools >= self.plan_critic.max_parallel_ceiling
+                and pending_count <= 2
+            ):
+                needs_critic = False
             if needs_critic:
                 signature = self._plan_critic_signature(updated_plan)
                 if signature != self._last_plan_critic_signature:
                     try:
+                        critic_started_at = time.perf_counter()
                         decision = await self.plan_critic.evaluate(
                             query=self.last_query or analysis.get("original_query", ""),
                             plan=updated_plan,
                             analysis=analysis,
                             session=merged_session,
                             subgraph_outputs=subgraph_outputs,
+                        )
+                        critic_duration = time.perf_counter() - critic_started_at
+                        self.telemetry_recorder.record_plan_state(
+                            conversation_id,
+                            "plan_critic_runtime",
+                            {
+                                "duration": round(critic_duration, 3),
+                                "pending": pending_count,
+                            },
                         )
                     except Exception as exc:
                         await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
@@ -2590,6 +2621,8 @@ class LangGraphApp:
         for item in plan or []:
             try:
                 md = (item.get('metadata') or {})
+                if md.get('skipped') and md.get('skipped_due_to'):
+                    continue
                 if md.get('type') == 'hotel_search':
                     q = self.last_query or ''
                     if not re.search('酒店|住宿|宾馆', q):
