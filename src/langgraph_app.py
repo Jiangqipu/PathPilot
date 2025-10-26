@@ -835,6 +835,7 @@ class LangGraphApp:
         for key, value in outputs.items():
             if value is not None:
                 subgraph_outputs[key] = value
+        conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
         decision = None
@@ -859,17 +860,17 @@ class LangGraphApp:
                         await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
                         decision = None
                     if decision:
+                        previous_parallel = self.max_parallel_tools
                         plan_changed = bool(decision.plan and decision.plan != updated_plan)
                         target_parallel = decision.max_parallel
                         baseline_limit = self._baseline_max_parallel
                         if target_parallel is not None and baseline_limit is not None:
                             target_parallel = max(target_parallel, baseline_limit)
                         concurrency_changed = False
-                        if target_parallel is not None and target_parallel != self.max_parallel_tools:
-                            previous = self.max_parallel_tools
+                        if target_parallel is not None and target_parallel != previous_parallel:
                             self.max_parallel_tools = target_parallel
                             critic_detail["max_parallel"] = {
-                                "previous": previous,
+                                "previous": previous_parallel,
                                 "current": target_parallel,
                             }
                             concurrency_changed = True
@@ -909,6 +910,36 @@ class LangGraphApp:
                                 detail={**critic_detail, "next_step": "模型路由"},
                                 queue=queue,
                             )
+                            telemetry_payload: Dict[str, Any] = {
+                                "plan_changed": plan_changed,
+                                "concurrency_changed": concurrency_changed,
+                                "promoted": decision.adjustments.get("promoted"),
+                                "deferred": decision.adjustments.get("deferred"),
+                                "notes": critic_notes or None,
+                                "signature": self._plan_critic_signature(updated_plan),
+                            }
+                            if concurrency_changed and "max_parallel" in critic_detail:
+                                telemetry_payload["max_parallel"] = critic_detail["max_parallel"]
+                            pending_tools = [
+                                item.get("tool")
+                                for item in updated_plan
+                                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING
+                            ]
+                            if pending_tools:
+                                telemetry_payload["pending_tools"] = pending_tools
+                            failed_tools = [
+                                item.get("tool")
+                                for item in updated_plan
+                                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_FAILED
+                            ]
+                            if failed_tools:
+                                telemetry_payload["failed_tools"] = failed_tools
+                            cleaned_payload = {
+                                k: v
+                                for k, v in telemetry_payload.items()
+                                if v not in (None, [], {})
+                            }
+                            self.telemetry_recorder.record_plan_critic(conversation_id, cleaned_payload)
                             for note in critic_notes:
                                 await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
                         self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)

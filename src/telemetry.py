@@ -19,6 +19,7 @@ class TelemetryRecorder:
             "tool_usage": {},
             "runs": [],
             "plan_trace": [],
+            "plan_critic": [],
         }
         self._load()
 
@@ -29,6 +30,10 @@ class TelemetryRecorder:
                     payload = json.load(handle)
                 if isinstance(payload, dict):
                     self.data.update(payload)
+                    self.data.setdefault("tool_usage", {})
+                    self.data.setdefault("runs", [])
+                    self.data.setdefault("plan_trace", [])
+                    self.data.setdefault("plan_critic", [])
             except json.JSONDecodeError:
                 pass
 
@@ -65,6 +70,15 @@ class TelemetryRecorder:
             'items': [ {'tool': it.get('tool'), 'type': (it.get('metadata') or {}).get('type')} for it in (items or []) ],
         }
         self.data.setdefault('plan_trace', []).append(entry)
+        self._flush()
+
+    def record_plan_critic(self, conversation_id: str, detail: Dict[str, Any]) -> None:
+        entry = {
+            "conversation_id": conversation_id,
+            "timestamp": datetime.utcnow().isoformat(),
+            "detail": detail,
+        }
+        self.data.setdefault("plan_critic", []).append(entry)
         self._flush()
 
     def record_execution(self, results: Iterable[Dict[str, Any]]) -> None:
@@ -127,4 +141,5 @@ class TelemetryRecorder:
             "tool_usage": self.data.get("tool_usage", {}),
             "runs_recorded": len(self.data.get("runs", [])),
             "plan_trace_records": len(self.data.get("plan_trace", [])),
+            "plan_critic_records": len(self.data.get("plan_critic", [])),
         }
