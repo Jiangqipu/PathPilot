@@ -46,6 +46,7 @@
 - **涉及文件**：`src/config/config_loader.py`（新增）、`config/langgraph_overrides.json`
 - **目标**：统一管理递归深度、并发上限、工具别名、模型策略等参数，支持运行期间热更新，进一步降低硬编码风险。
 - **风险点**：配置刷新需原子化，避免图运行时读到不一致状态。
+- **目前进度**：已实现 `ConfigLoader` 热加载能力，并在 LangGraphApp 的 `intent_analysis` / `subgraph_orchestrator` 节点前自动刷新；后续可逐步接入更多配置项。
 
 ---
 
