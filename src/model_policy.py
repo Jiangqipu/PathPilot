@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Any
 
 from src.unified_llm_manager import UnifiedLLMManager
 
@@ -17,6 +17,8 @@ class ModelPolicy:
         self.data: Dict[str, Dict[str, str]] = self._load()
         self.default_model = self.data.get("default_model")
         self.task_models: Dict[str, str] = self.data.get("task_models", {})
+        self._base_default_model = self.default_model
+        self._base_task_models = dict(self.task_models)
 
     def _load(self) -> Dict[str, Dict[str, str]]:
         if not self.path.exists():
@@ -50,3 +52,20 @@ class ModelPolicy:
             return
         if any(model.name == self.default_model for model in llm_manager.available_models):
             llm_manager.set_model_by_name(self.default_model)
+
+    def apply_overrides(self, overrides: Optional[Dict[str, Any]]) -> None:
+        self.default_model = self._base_default_model
+        self.task_models = dict(self._base_task_models)
+        if not isinstance(overrides, dict):
+            return
+        default_model = overrides.get("default_model")
+        if isinstance(default_model, str) and default_model:
+            self.default_model = default_model
+        fallback = overrides.get("fallback")
+        if isinstance(fallback, dict):
+            updated: Dict[str, str] = {}
+            for category, model in fallback.items():
+                if isinstance(category, str) and isinstance(model, str) and model:
+                    updated[category] = model
+            if updated:
+                self.task_models.update(updated)

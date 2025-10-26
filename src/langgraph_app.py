@@ -260,6 +260,9 @@ class LangGraphApp:
                 if isinstance(key, str) and isinstance(value, str):
                     self.plan_type_overrides[key] = value
 
+        self.domain_planner.apply_overrides(payload.get('domains'))
+        self.model_policy.apply_overrides(payload.get('model_policy'))
+
     def _config_signature(self, payload: Optional[Dict[str, Any]]) -> Optional[str]:
         if not payload:
             return None

@@ -15,7 +15,29 @@
 ## 使用建议
 1. 保持配置小而精，避免在 JSON 文件中写入硬编码映射；如需扩展，请利用 schema 或动态推理结果。
 2. 删除某项配置后，基线会自动恢复默认；若需显式禁用，可设定字段为 `null`。
-3. 与遥测结合：可在 `TelemetryRecorder` 中追加当前配置快照，用于排查运行状态。
+3. 域优先级可通过 `domains.default_priority` 与 `domains.overrides` 覆盖；例如：
+
+```json
+{
+  "domains": {
+    "default_priority": {
+      "hotel": 90,
+      "transit": 95
+    },
+    "overrides": {
+      "hotel": {"priority": 95, "enabled": true}
+    }
+  },
+  "model_policy": {
+    "fallback": {
+      "travel_itinerary": "deepseek-reasoner"
+    }
+  }
+}
+```
+
+LangGraph 会在每轮 `intent_analysis` / `subgraph_orchestrator` 前自动刷新，Plan Critic 的并发/权重调整也会基于最新配置执行。
+4. 与遥测结合：可在 `TelemetryRecorder` 中追加当前配置快照，用于排查运行状态。
 
 ## 常见问题
 - **刷新频率**：默认 2 秒，可通过 `refresh_interval` 调整；对实时性要求高的配置可设置更小值。

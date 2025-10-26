@@ -15,5 +15,32 @@
   "tool_action_names": {
     "amap__maps_direction_bicycling": "规划骑行路线",
     "amap__maps_direction_walking": "规划步行路线"
+  },
+  "domains": {
+    "default_priority": {
+      "location": 115,
+      "geo": 110,
+      "routing": 100,
+      "transit": 95,
+      "hotel": 130,
+      "tickets": 80,
+      "weather": 70
+    },
+    "overrides": {
+      "hotel": {
+        "priority": 95,
+        "enabled": true
+      }
+    }
+  },
+  "model_policy": {
+    "fallback": {
+      "weather": "qwen-plus",
+      "travel_itinerary": "deepseek-reasoner",
+      "geo": "gpt-4o-mini"
+    }
+  },
+  "domain_priority": {
+    "geo": 5
   }
 }
