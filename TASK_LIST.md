@@ -38,8 +38,9 @@
 ### 任务5：LangGraph Studio / SDK 遥测集成
 - **涉及文件**：`src/progress_reporter.py`、`src/telemetry.py`、`config/langgraph_sdk.json`（新增）
 - **目标**：接入官方 SDK 与 Studio，将阶段事件、并发指标、Plan Critic 结果推送到可视化平台，支持 AGENTS.md 中的三维评分与并发度评估。
+- **目前进度**：已在 `logs/telemetry.json` 暴露 Plan Critic 审校指标（并发调整、提升/延后列表等），等待对接 SDK。
 - **风险点**：需处理网络访问限制与数据脱敏。
-- **下一步**：规划指标字段（plan_critic 并发调整、工具批次耗时）并补充 `telemetry` 模块骨架。
+- **下一步**：规划指标字段（plan_critic 并发调整、工具批次耗时）并补充 SDK 上传脚手架。
 
 ### 任务6：配置中心热加载
 - **涉及文件**：`src/config/config_loader.py`（新增）、`config/langgraph_overrides.json`
