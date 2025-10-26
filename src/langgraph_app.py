@@ -2602,6 +2602,24 @@ class LangGraphApp:
             count += 1
         return count
 
+    def _append_transit_notes(self, response: str, session_ctx: Optional[Dict[str, Any]]) -> str:
+        notes: List[str] = []
+        if isinstance(session_ctx, dict):
+            raw_notes = session_ctx.get('transit_notes')
+            if isinstance(raw_notes, list):
+                for note in raw_notes:
+                    if isinstance(note, str):
+                        cleaned = note.strip()
+                        if cleaned:
+                            notes.append(cleaned)
+        if not notes:
+            return response
+        bullet_lines = "\n".join(f"- {note}" for note in notes)
+        prefix = "🚧 公交提醒：\n" + bullet_lines
+        if response.strip():
+            return response.rstrip() + "\n\n" + prefix
+        return prefix
+
     async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
         """专门负责记录停滞状态的日志。"""
         log_lines = []
@@ -2937,12 +2955,17 @@ class LangGraphApp:
         last_message = final_state["messages"][-1]
         final_response_content = "处理已结束。"
         self.runtime_tool_cache = {}
-        
+
         stagnation_reason = final_state.get('stagnation_reason')
         if stagnation_reason:
             final_response_content = f"抱歉，我在处理您的请求时似乎陷入了一个低效的循环，已提前终止。请尝试缩小范围或换一种方式提问。\n(技术细节: {stagnation_reason})"
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
+
+        final_response_content = self._append_transit_notes(
+            final_response_content,
+            final_state.get('session_ctx')
+        )
 
         if final_cycle_index >= 1:
             await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
