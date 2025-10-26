@@ -2255,6 +2255,20 @@ class LangGraphApp:
         plan_updates: List[Dict[str, Any]] = []
         new_hints: List[str] = []
         if should_batch and pattern:
+            known_detail_ids = self._collect_known_detail_ids(state.get('plan', []), state_session_ctx)
+            detail_cfg = None
+            try:
+                prefetch_cfg = getattr(self, 'prefetch_cfg', {}) or {}
+                if isinstance(prefetch_cfg, dict):
+                    detail_cfg = prefetch_cfg.get('detail')
+            except Exception:
+                detail_cfg = None
+            try:
+                configured_limit = int((detail_cfg or {}).get('top_n', pattern.max_batch_size) or pattern.max_batch_size)
+            except Exception:
+                configured_limit = pattern.max_batch_size
+            detail_limit = max(1, min(pattern.max_batch_size, configured_limit))
+            existing_details = self._count_pending_details(state.get('plan', []))
             generated_calls = self.batch_enhancer.generate_batch_tool_calls(pattern, batch_data, user_query=self.last_query)
             if generated_calls:
                 normalized: List[Tuple[Optional[str], Dict[str, Any]]] = []
@@ -2265,15 +2279,27 @@ class LangGraphApp:
                         call_name = call.get('name')
                     if call_args is None:
                         call_args = call.get('args', {}) if isinstance(call, dict) else {}
+                    if not isinstance(call_args, dict):
+                        call_args = {}
+                    if existing_details + len(normalized) >= detail_limit:
+                        break
+                    identifier_value = call_args.get(pattern.identifier_field)
+                    if identifier_value is not None:
+                        identifier_key = str(identifier_value)
+                        if identifier_key in known_detail_ids:
+                            continue
+                        known_detail_ids.add(identifier_key)
                     normalized.append((call_name or pattern.detail_tool, call_args))
-                    plan_updates.append({
-                        'tool': call_name or pattern.detail_tool,
-                        'args': call_args,
-                        'priority': 3.5,
-                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': False, 'required': True},
-                    })
-                readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
-                new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
+                if normalized:
+                    for resolved_name, call_args in normalized:
+                        plan_updates.append({
+                            'tool': resolved_name,
+                            'args': call_args,
+                            'priority': 3.5,
+                            'metadata': {'source': 'batch_enhancer', 'suppress_hint': False, 'required': True},
+                        })
+                    readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
+                    new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
         if plan_updates and category:
@@ -2439,6 +2465,18 @@ class LangGraphApp:
             return []
         station_map = self.session_context.get('station_codes', {}) or {}
         geo_cache = self.session_context.get('geo_cache', {}) or {}
+        detail_cache = self.session_context.get('detail_cache', {}) or {}
+        detail_limit = None
+        try:
+            prefetch_cfg = getattr(self, 'prefetch_cfg', {}) or {}
+            if isinstance(prefetch_cfg, dict):
+                detail_cfg = prefetch_cfg.get('detail') or {}
+                if isinstance(detail_cfg, dict):
+                    raw_limit = detail_cfg.get('top_n')
+                    if raw_limit is not None:
+                        detail_limit = max(1, int(raw_limit))
+        except Exception:
+            detail_limit = None
         # Helper: quick resolvers
         def has_geo_for_address(addr: str) -> bool:
             if not addr:
@@ -2453,6 +2491,11 @@ class LangGraphApp:
         def has_station_for_city(city: str) -> bool:
             return bool(station_map.get(city))
 
+        def has_detail_for_id(detail_id: str) -> bool:
+            if not detail_id:
+                return False
+            return str(detail_id) in detail_cache
+
         resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
         resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
         pruned: List[Dict[str, Any]] = []
@@ -2461,6 +2504,7 @@ class LangGraphApp:
             (isinstance(item, dict) and item.get('tool') == 'amap__maps_search_detail' and item.get('status') == PLAN_STATUS_COMPLETED)
             for item in (plan or [])
         )
+        pending_detail_count = 0
         for item in plan or []:
             try:
                 md = (item.get('metadata') or {})
@@ -2498,11 +2542,65 @@ class LangGraphApp:
                 kw = (item.get('args') or {}).get('keywords')
                 if isinstance(kw, str) and has_geo_for_address(kw):
                     continue
-            # 酒店详情：已有一个成功的detail，其他detail标记为可裁剪
-            if any_detail_succeeded and tool == 'amap__maps_search_detail':
-                continue
+            # 酒店详情：已有成功结果或缓存命中时裁剪
+            if tool == 'amap__maps_search_detail':
+                if any_detail_succeeded:
+                    continue
+                args = item.get('args') or {}
+                detail_id = args.get('id')
+                if isinstance(detail_id, str) and has_detail_for_id(detail_id):
+                    continue
+                if detail_limit is not None and pending_detail_count >= detail_limit:
+                    continue
+                pending_detail_count += 1
             pruned.append(item)
         return pruned
+
+    def _collect_known_detail_ids(
+        self,
+        plan: List[Dict[str, Any]] | None,
+        session_ctx: Optional[Dict[str, Any]],
+    ) -> set[str]:
+        known: set[str] = set()
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get('tool') != 'amap__maps_search_detail':
+                continue
+            args = item.get('args') or {}
+            detail_id = args.get('id')
+            if detail_id:
+                known.add(str(detail_id))
+        if isinstance(session_ctx, dict):
+            cache = session_ctx.get('detail_cache')
+            if isinstance(cache, dict):
+                for key in cache.keys():
+                    if key:
+                        known.add(str(key))
+            history = session_ctx.get('detail_history')
+            if isinstance(history, dict):
+                for key in history.keys():
+                    if key:
+                        known.add(str(key))
+            elif isinstance(history, (list, set, tuple)):
+                for value in history:
+                    if value:
+                        known.add(str(value))
+        return known
+
+    def _count_pending_details(self, plan: List[Dict[str, Any]] | None) -> int:
+        if not plan:
+            return 0
+        count = 0
+        for item in plan:
+            if not isinstance(item, dict):
+                continue
+            if item.get('tool') != 'amap__maps_search_detail':
+                continue
+            if item.get('status') == PLAN_STATUS_COMPLETED:
+                continue
+            count += 1
+        return count
 
     async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
         """专门负责记录停滞状态的日志。"""

@@ -78,6 +78,11 @@
       "context_handlers": [
         "store_around_pois"
       ]
+    },
+    "amap__maps_search_detail": {
+      "context_handlers": [
+        "store_detail_snapshot"
+      ]
     }
   }
 }

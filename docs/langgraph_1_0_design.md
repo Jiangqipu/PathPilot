@@ -10,6 +10,17 @@
 - 消除硬编码和预置映射，使 LLM 能基于结构化 schema 自适应决策。  
 - 为长流程提供断点恢复与可视化观测能力，支撑 AGENTS.md 中的三维指标评估。
 
+## 1.1 LangGraph 0.6 vs 1.0 能力矩阵
+
+| 能力 | LangGraph 0.6 | LangGraph 1.0 (当前分支) | PathPilot 应用方式 |
+| ---- | -------------- | ------------------------ | ------------------- |
+| 命令化工具接口 | 需手写 prompt 与函数映射 | `Command`/`InputSchema` 原生支持，自动参数校验 | `config/tool_commands.json` + `ToolArgumentBinder`，LLM 直接消费 schema，杜绝硬编码 |
+| 并行执行模型 | 线性循环 + 手动并发 | `Supervisor` + 子图编排，并发上限可调 | `ParallelDomainOrchestrator` + `PlanCritic` 协同，动态调整 `max_parallel_tools` |
+| Checkpoint 能力 | 实验性，需要自管状态 | Checkpoint 3.0，提供恢复/回放 API | `CheckpointManager` 挂载 SQLite/Postgres Saver，长流程不中断 |
+| 配置热更新 | 仅初始化读取 | `ConfigLoader` + Overrides 支持运行时刷新 | `langgraph_overrides.json` 热加载阶段标签、并发参数 |
+| Telemetry & SDK | 基础日志 | 原生 Telemetry + SDK 上传 | `TelemetryRecorder` + `scripts/eval_langgraph.py` 输出并发、失败率、工具排名 |
+| 策略调度 | 基于 prompt 的启发式 | 计划分析 + Critic 协作 | `PlanManager` 结构化计划 + `PlanCritic` 做并发/优先级调整 |
+
 ## 2. 子图与并行架构
 
 ### 2.1 子图划分
@@ -75,4 +86,3 @@
 3. **阶段C（P2）**：自动化评估与模型策略可视化。
 
 以上设计在后续开发中可根据反馈持续修正。
-

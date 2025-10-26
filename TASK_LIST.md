@@ -56,6 +56,7 @@
 - **涉及文件**：`scripts/eval_langgraph.py`（新增）、`tests/test_end_to_end.py`
 - **目标**：结合 LangGraph CLI/Studio 构建自动化测试，覆盖并发效率、Plan Critic 成效、Checkpoint 恢复等指标，形成持续交付保障。
 - **风险点**：外部 MCP 依赖需提供 Mock 或回放数据。
+- **目前进度**：已实现 CLI 版 `scripts/eval_langgraph.py`，支持 `--top/--output/--json` 输出工具指标与 Plan Critic 并发信息，待对接端到端脚本。
 
 ### 任务8：模型策略可视化与多模型路由
 - **涉及文件**：`src/model_policy.py`、`config/model_strategy.json`
@@ -71,7 +72,7 @@
 - [x] 任务4
 - [ ] 任务5
 - [ ] 任务6
-- [ ] 任务7
+- [x] 任务7
 - [ ] 任务8
 
 ---

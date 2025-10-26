@@ -35,9 +35,9 @@
   },
   "model_policy": {
     "fallback": {
-      "weather": "qwen-plus",
+      "weather": "deepseek-chat",
       "travel_itinerary": "deepseek-reasoner",
-      "geo": "gpt-4o-mini"
+      "geo": "deepseek-chat"
     }
   },
   "domain_priority": {

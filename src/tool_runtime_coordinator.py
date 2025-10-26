@@ -1256,6 +1256,46 @@ class ToolRuntimeCoordinator:
             session_context["poi_query"] = tool_args.get("keywords")
         if tool_args.get("location"):
             session_context["poi_anchor"] = tool_args.get("location")
+
+    def _context_store_detail_snapshot(
+        self,
+        tool_full_name: str,
+        tool_args: Dict[str, Any],
+        result: Dict[str, Any],
+        session_context: Dict[str, Dict[str, Any]],
+        plan_metadata: Dict[str, Any],
+    ) -> None:
+        if not result.get("success"):
+            return
+        payload = result.get("result")
+        if not isinstance(payload, dict):
+            return
+        detail_id = payload.get("id") or payload.get("poiId") or payload.get("poiid")
+        if not detail_id:
+            return
+        cache = session_context.setdefault("detail_cache", {})
+        if not isinstance(cache, dict):
+            cache = {}
+            session_context["detail_cache"] = cache
+        plan_city = plan_metadata.get("city") if isinstance(plan_metadata, dict) else None
+        snapshot = {
+            "id": str(detail_id),
+            "name": payload.get("name"),
+            "address": payload.get("formatted_address") or payload.get("address"),
+            "location": payload.get("location"),
+            "city": payload.get("city") or payload.get("pname") or plan_city,
+            "timestamp": result.get("timestamp"),
+        }
+        cache[str(detail_id)] = {k: v for k, v in snapshot.items() if v}
+        history = session_context.get("detail_history")
+        if not isinstance(history, dict):
+            history = {}
+            session_context["detail_history"] = history
+        history[str(detail_id)] = {
+            "last_seen": result.get("timestamp"),
+            "source": plan_metadata.get("source") if isinstance(plan_metadata, dict) else None,
+        }
+
     def _should_replace_geo_entry(self, existing: Optional[Dict[str, Any]], candidate: Dict[str, Any]) -> bool:
         def _rank(entry: Optional[Dict[str, Any]]) -> int:
             if not entry:
