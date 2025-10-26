@@ -151,6 +151,8 @@ class LangGraphApp:
         self._last_router_human_sig: Optional[str] = None
         # 记录最近输出的宏阶段，避免重复打印
         self._last_progress_macro: Optional[str] = None
+        # 记录上一次 Plan Critic 评估的计划签名，避免重复执行
+        self._last_plan_critic_signature: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -300,6 +302,7 @@ class LangGraphApp:
         self._last_progress_macro = None
         self.last_checkpoint_token = None
         self.max_parallel_tools = getattr(self, "_baseline_max_parallel", self.max_parallel_tools)
+        self._last_plan_critic_signature = None
 
     def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
         try:
@@ -832,71 +835,89 @@ class LangGraphApp:
         for key, value in outputs.items():
             if value is not None:
                 subgraph_outputs[key] = value
-        critic_notes: List[str] = []
+        critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
+        decision = None
         if self.plan_critic and updated_plan:
-            try:
-                decision = await self.plan_critic.evaluate(
-                    query=self.last_query or analysis.get("original_query", ""),
-                    plan=updated_plan,
-                    analysis=analysis,
-                    session=merged_session,
-                    subgraph_outputs=subgraph_outputs,
-                )
-            except Exception as exc:
-                await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
-                decision = None
-            if decision:
-                plan_changed = decision.plan and decision.plan != updated_plan
-                concurrency_changed = (
-                    decision.max_parallel is not None
-                    and decision.max_parallel != self.max_parallel_tools
-                )
-                if plan_changed:
-                    updated_plan = decision.plan
-                if concurrency_changed:
-                    previous = self.max_parallel_tools
-                    self.max_parallel_tools = decision.max_parallel
-                    critic_detail["max_parallel"] = {
-                        "previous": previous,
-                        "current": decision.max_parallel,
-                    }
-                critic_notes = list(decision.notes)
-                if decision.adjustments.get("promoted"):
-                    critic_detail["promoted"] = decision.adjustments["promoted"]
-                if decision.adjustments.get("deferred"):
-                    critic_detail["deferred"] = decision.adjustments["deferred"]
-                if critic_notes:
-                    critic_detail["notes"] = critic_notes
-                if plan_changed or concurrency_changed or critic_notes:
-                    summary_parts: List[str] = []
-                    if concurrency_changed:
-                        summary_parts.append(
-                            f"并行上限调整为 {decision.max_parallel}"
+            needs_critic = any(
+                isinstance(item, dict)
+                and item.get("status") in {self.plan_manager.STATUS_PENDING, self.plan_manager.STATUS_FAILED}
+                for item in updated_plan
+            )
+            if needs_critic:
+                signature = self._plan_critic_signature(updated_plan)
+                if signature != self._last_plan_critic_signature:
+                    try:
+                        decision = await self.plan_critic.evaluate(
+                            query=self.last_query or analysis.get("original_query", ""),
+                            plan=updated_plan,
+                            analysis=analysis,
+                            session=merged_session,
+                            subgraph_outputs=subgraph_outputs,
                         )
-                    if decision.adjustments.get("promoted"):
-                        summary_parts.append(
-                            "提升优先级: "
-                            + ", ".join(decision.adjustments["promoted"])
-                        )
-                    if decision.adjustments.get("deferred"):
-                        summary_parts.append(
-                            "延后任务: "
-                            + ", ".join(decision.adjustments["deferred"])
-                        )
-                    if not summary_parts and critic_notes:
-                        summary_parts.append("复核计划权重")
-                    summary = "；".join(summary_parts) if summary_parts else "计划审校完成"
-                    await self._record_progress_event(
-                        state,
-                        "plan_critique",
-                        summary,
-                        status="completed",
-                        detail={**critic_detail, "next_step": "模型路由"},
-                        queue=queue,
-                    )
-                    for note in critic_notes:
-                        await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
+                    except Exception as exc:
+                        await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
+                        decision = None
+                    if decision:
+                        plan_changed = bool(decision.plan and decision.plan != updated_plan)
+                        target_parallel = decision.max_parallel
+                        baseline_limit = self._baseline_max_parallel
+                        if target_parallel is not None and baseline_limit is not None:
+                            target_parallel = max(target_parallel, baseline_limit)
+                        concurrency_changed = False
+                        if target_parallel is not None and target_parallel != self.max_parallel_tools:
+                            previous = self.max_parallel_tools
+                            self.max_parallel_tools = target_parallel
+                            critic_detail["max_parallel"] = {
+                                "previous": previous,
+                                "current": target_parallel,
+                            }
+                            concurrency_changed = True
+                        if plan_changed:
+                            updated_plan = decision.plan
+                        critic_notes = list(decision.notes)
+                        if decision.adjustments.get("promoted"):
+                            critic_detail["promoted"] = decision.adjustments["promoted"]
+                        if decision.adjustments.get("deferred"):
+                            critic_detail["deferred"] = decision.adjustments["deferred"]
+                        if critic_notes:
+                            critic_detail["notes"] = critic_notes
+                        if plan_changed or concurrency_changed or critic_notes:
+                            summary_parts: List[str] = []
+                            if concurrency_changed:
+                                summary_parts.append(
+                                    f"并行上限调整为 {self.max_parallel_tools}"
+                                )
+                            if decision.adjustments.get("promoted"):
+                                summary_parts.append(
+                                    "提升优先级: "
+                                    + ", ".join(decision.adjustments["promoted"])
+                                )
+                            if decision.adjustments.get("deferred"):
+                                summary_parts.append(
+                                    "延后任务: "
+                                    + ", ".join(decision.adjustments["deferred"])
+                                )
+                            if not summary_parts and critic_notes:
+                                summary_parts.append("复核计划权重")
+                            summary = "；".join(summary_parts) if summary_parts else "计划审校完成"
+                            await self._record_progress_event(
+                                state,
+                                "plan_critique",
+                                summary,
+                                status="completed",
+                                detail={**critic_detail, "next_step": "模型路由"},
+                                queue=queue,
+                            )
+                            for note in critic_notes:
+                                await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
+                        self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)
+                    else:
+                        self._last_plan_critic_signature = signature
+                else:
+                    decision = None
+            else:
+                self._last_plan_critic_signature = None
         if session_ctx is self.session_context:
             self.session_context = merged_session
         return {
@@ -1007,6 +1028,33 @@ class LangGraphApp:
                 else:
                     serialized.append(str(item))
             return json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+
+    def _plan_critic_signature(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        if not plan:
+            return None
+        snapshot: List[Dict[str, Any]] = []
+        try:
+            for item in plan:
+                if not isinstance(item, dict):
+                    continue
+                tool = item.get("tool")
+                status = item.get("status")
+                priority = item.get("adjusted_priority", item.get("priority", 0.0))
+                attempts = item.get("attempts", 0)
+                error_type = item.get("last_error_type") or item.get("last_error")
+                snapshot.append(
+                    {
+                        "tool": tool,
+                        "status": status,
+                        "priority": round(float(priority or 0.0), 4),
+                        "attempts": int(attempts or 0),
+                        "error": error_type,
+                    }
+                )
+            snapshot.sort(key=lambda x: (str(x.get("tool")), str(x.get("status"))))
+            return json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            return None
 
     def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
         metadata = item.get("metadata") or {}
