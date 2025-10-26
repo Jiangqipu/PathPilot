@@ -37,6 +37,7 @@ from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 from src.graph.critics import PlanCritic
 from src.progress_reporter import ProgressReporter
+from src.configuration import get_config_loader
 from src.commands import CommandRegistry
 from src.persistence import CheckpointManager
 
@@ -129,6 +130,9 @@ class LangGraphApp:
         self.max_parallel_tools: Optional[int] = 8
         self.graph_recursion_limit = 80
 
+        self.config_loader = get_config_loader()
+        self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
+
         self.checkpoint_manager = CheckpointManager()
         self.current_thread_id: str = self._new_thread_id()
         self.checkpoint_namespace: Optional[str] = (
@@ -166,8 +170,17 @@ class LangGraphApp:
             # 出错时安全回退为禁用态（空配置）
             self.prefetch_cfg = {}
 
+        # 记录覆盖前的基线
+        self._baseline_stage_groups = dict(self.stage_groups)
+        self._baseline_plan_type_labels = dict(self.plan_type_labels)
+        self._baseline_plan_type_overrides = dict(self.plan_type_overrides)
+        self._baseline_tool_action_overrides = dict(self.tool_action_overrides)
+        self._base_plan_match_threshold = self.plan_match_threshold
+
         # 根据配置覆盖默认执行参数与标签设定
-        self._apply_overrides()
+        initial_overrides = self.config_loader.get("langgraph_overrides")
+        self._apply_overrides(initial_overrides)
+        self._overrides_signature = self._config_signature(initial_overrides)
         self._baseline_max_parallel = self.max_parallel_tools
 
     def _load_progress_config(self) -> Dict[str, Any]:
@@ -182,55 +195,49 @@ class LangGraphApp:
                 pass
         return {}
 
-    @staticmethod
-    def _load_json_config(path: Path) -> Dict[str, Any]:
-        if not path.exists():
-            return {}
-        try:
-            with path.open('r', encoding='utf-8') as f:
-                payload = json.load(f) or {}
-            return payload if isinstance(payload, dict) else {}
-        except Exception:
-            return {}
+    def _apply_overrides(self, overrides: Optional[Dict[str, Any]]) -> None:
+        payload = overrides if isinstance(overrides, dict) else {}
 
-    def _apply_overrides(self) -> None:
-        overrides = self._load_json_config(LANGGRAPH_OVERRIDES_PATH)
-        if not overrides:
-            return
+        # Reset to baselines before应用
+        self.stage_groups = dict(self._baseline_stage_groups)
+        self.plan_type_labels = dict(self._baseline_plan_type_labels)
+        self.plan_type_overrides = dict(self._baseline_plan_type_overrides)
+        self.tool_action_overrides = dict(self._baseline_tool_action_overrides)
+        self.plan_match_threshold = self._base_plan_match_threshold
 
         # 执行参数
-        exec_cfg = overrides.get('execution')
+        exec_cfg = payload.get('execution') if isinstance(payload.get('execution'), dict) else None
         if isinstance(exec_cfg, dict):
             plan_threshold = exec_cfg.get('plan_match_threshold')
             if isinstance(plan_threshold, (int, float)):
                 self.plan_match_threshold = max(0.0, min(float(plan_threshold), 1.0))
 
-            max_parallel = exec_cfg.get('max_parallel_tools')
-            if isinstance(max_parallel, int):
-                self.max_parallel_tools = max(1, max_parallel)
-            elif max_parallel is None:
-                self.max_parallel_tools = None
+            if 'max_parallel_tools' in exec_cfg:
+                max_parallel = exec_cfg.get('max_parallel_tools')
+                if isinstance(max_parallel, int):
+                    self.max_parallel_tools = max(1, max_parallel)
+                    self._baseline_max_parallel = self.max_parallel_tools
+                elif max_parallel is None:
+                    self.max_parallel_tools = None
+                    self._baseline_max_parallel = None
 
-        graph_cfg = overrides.get('graph')
+        graph_cfg = payload.get('graph') if isinstance(payload.get('graph'), dict) else None
         if isinstance(graph_cfg, dict):
             rec_limit = graph_cfg.get('recursion_limit')
             if isinstance(rec_limit, int) and rec_limit > 0:
                 self.graph_recursion_limit = rec_limit
 
-        tool_aliases = overrides.get('tool_action_names')
+        tool_aliases = payload.get('tool_action_names') if isinstance(payload.get('tool_action_names'), dict) else None
         if isinstance(tool_aliases, dict):
-            merged = dict(self.tool_action_overrides)
             for key, value in tool_aliases.items():
                 if isinstance(key, str) and isinstance(value, str):
-                    merged[key] = value
-            self.tool_action_overrides = merged
+                    self.tool_action_overrides[key] = value
 
-        if overrides.get('refresh_command_registry') is True:
+        if payload.get('refresh_command_registry') is True:
             self.command_registry.refresh()
 
-        stage_cfg = overrides.get('stage_groups')
+        stage_cfg = payload.get('stage_groups') if isinstance(payload.get('stage_groups'), dict) else None
         if isinstance(stage_cfg, dict):
-            merged_stage = dict(self.stage_groups)
             for key, value in stage_cfg.items():
                 icon = label = None
                 if isinstance(value, dict):
@@ -239,24 +246,34 @@ class LangGraphApp:
                 elif isinstance(value, (list, tuple)) and len(value) == 2:
                     icon, label = value
                 if isinstance(key, str) and isinstance(icon, str) and isinstance(label, str):
-                    merged_stage[key] = (icon, label)
-            self.stage_groups = merged_stage
+                    self.stage_groups[key] = (icon, label)
 
-        plan_labels = overrides.get('plan_progress_labels')
+        plan_labels = payload.get('plan_progress_labels') if isinstance(payload.get('plan_progress_labels'), dict) else None
         if isinstance(plan_labels, dict):
-            merged = dict(self.plan_type_labels)
             for key, value in plan_labels.items():
                 if isinstance(key, str) and isinstance(value, str):
-                    merged[key] = value
-            self.plan_type_labels = merged
+                    self.plan_type_labels[key] = value
 
-        plan_overrides = overrides.get('plan_type_overrides')
+        plan_overrides = payload.get('plan_type_overrides') if isinstance(payload.get('plan_type_overrides'), dict) else None
         if isinstance(plan_overrides, dict):
-            merged = dict(self.plan_type_overrides)
             for key, value in plan_overrides.items():
                 if isinstance(key, str) and isinstance(value, str):
-                    merged[key] = value
-            self.plan_type_overrides = merged
+                    self.plan_type_overrides[key] = value
+
+    def _config_signature(self, payload: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not payload:
+            return None
+        try:
+            return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        except TypeError:
+            return None
+
+    def _maybe_refresh_overrides(self) -> None:
+        overrides = self.config_loader.get("langgraph_overrides")
+        signature = self._config_signature(overrides)
+        if signature != self._overrides_signature:
+            self._apply_overrides(overrides)
+            self._overrides_signature = signature
 
     def _apply_llm_overlay(self, analysis: SlotAnalysis, overlay: Dict[str, Any]) -> SlotAnalysis:
         if not isinstance(overlay, dict):
@@ -639,6 +656,7 @@ class LangGraphApp:
 
 
     async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
         if state.get('analysis') and state.get('plan_shared'):
             return {}
         queue = config.get('configurable', {}).get('update_queue') if config else None
@@ -820,6 +838,7 @@ class LangGraphApp:
         }
 
     async def subgraph_orchestrator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
         queue = config.get("configurable", {}).get("update_queue") if config else None
         analysis = state.get("analysis") or {}
         if not isinstance(analysis, dict):
