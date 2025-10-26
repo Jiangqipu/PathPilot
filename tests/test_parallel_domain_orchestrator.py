@@ -2,7 +2,7 @@ import asyncio
 import unittest
 
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
-from src.graph.task_factories import build_plan_supervisor_task
+from src.graph.task_factories import build_plan_supervisor_task, build_transit_task
 from src.graph.task_types import TaskBuildContext
 from src.plan_manager import PlanManager
 
@@ -132,6 +132,42 @@ class ParallelDomainOrchestratorTests(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(len(mcp.calls), 1)
         self.assertIn("geo_cache", result.session_patch)
+
+    def test_transit_task_skips_cross_city_query(self):
+        analysis = {
+            "original_query": "从郑州到曲阜坐公交怎么走",
+            "features": ["公交出行"],
+            "slots": {
+                "origin_city": "郑州",
+                "destination_city": "曲阜",
+            },
+        }
+        session_ctx = {
+            "geo_cache": {
+                "origin": {"location": "113.696194,34.787462", "city": "郑州市"},
+                "destination": {"location": "116.994196,35.608196", "city": "曲阜市"},
+            }
+        }
+        ctx = TaskBuildContext(
+            name="transit",
+            analysis=analysis,
+            session_ctx=session_ctx,
+            plan_snapshot=[],
+            static_config={
+                "feature_keywords": ["公交", "地铁"],
+                "category_hints": ["route", "travel_itinerary", "transit"],
+                "tool": "amap__maps_direction_transit_integrated",
+            },
+            runtime_config={},
+            mcp_manager=self.mcp_manager,
+            tool_runtime=self.tool_runtime,
+            plan_manager=self.plan_manager,
+        )
+
+        task = build_transit_task(ctx)
+        self.assertIsNone(task)
+        notes = session_ctx.get("transit_notes", [])
+        self.assertTrue(any("跨城市公交规划已跳过" in note for note in notes))
 
 
 if __name__ == "__main__":

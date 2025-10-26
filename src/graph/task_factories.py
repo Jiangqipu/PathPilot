@@ -204,8 +204,10 @@ def build_transit_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
         signal = category in category_hints
 
     geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
-    origin_loc = (geo_cache.get("origin") or {}).get("location") if isinstance(geo_cache, dict) else None
-    dest_loc = (geo_cache.get("destination") or {}).get("location") if isinstance(geo_cache, dict) else None
+    origin_entry = geo_cache.get("origin") if isinstance(geo_cache, dict) else {}
+    dest_entry = geo_cache.get("destination") if isinstance(geo_cache, dict) else {}
+    origin_loc = origin_entry.get("location") if isinstance(origin_entry, dict) else None
+    dest_loc = dest_entry.get("location") if isinstance(dest_entry, dict) else None
 
     if not (signal and origin_loc and dest_loc):
         return None
@@ -217,10 +219,27 @@ def build_transit_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
     }
     origin_city = slots.get("origin_city") or slots.get("city")
     dest_city = slots.get("destination_city")
-    if origin_city:
-        args["city"] = _normalize_city(origin_city)
-    if dest_city:
-        args["cityd"] = _normalize_city(dest_city)
+    if not origin_city and isinstance(origin_entry, dict):
+        origin_city = origin_entry.get("city")
+    if not dest_city and isinstance(dest_entry, dict):
+        dest_city = dest_entry.get("city")
+
+    origin_city_norm = _normalize_city(origin_city)
+    dest_city_norm = _normalize_city(dest_city)
+    if origin_city_norm and dest_city_norm and origin_city_norm != dest_city_norm:
+        try:
+            notes = session_ctx.setdefault("transit_notes", []) if isinstance(session_ctx, dict) else None
+            if isinstance(notes, list):
+                message = f"跨城市公交规划已跳过：{origin_city_norm} → {dest_city_norm}"
+                if message not in notes:
+                    notes.append(message)
+        except Exception:
+            pass
+        return None
+    if origin_city_norm:
+        args["city"] = origin_city_norm
+    if dest_city_norm:
+        args["cityd"] = dest_city_norm
 
     tool_name = static_cfg.get("tool") or "amap__maps_direction_transit_integrated"
     server, tool = _split_tool_name(tool_name)
