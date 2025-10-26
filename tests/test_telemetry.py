@@ -22,3 +22,39 @@ def test_record_plan_critic(tmp_path):
     entry = stored["plan_critic"][0]
     assert entry["conversation_id"] == "conv-1"
     assert entry["detail"]["max_parallel"]["current"] == 6
+
+
+def test_store_mode_puts_event(tmp_path):
+    log_path = tmp_path / "telemetry.json"
+
+    class StubStore:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def put_item(self, namespace, key, value, index=None, ttl=None, headers=None, params=None):
+            self.calls.append((namespace, key, value, index))
+
+    class StubClient:
+        def __init__(self, store: StubStore) -> None:
+            self.store = store
+
+    store = StubStore()
+    recorder = TelemetryRecorder(path=log_path, sdk_client_factory=lambda: StubClient(store))
+    recorder.sdk_config.update(
+        {
+            "enabled": True,
+            "mode": "store",
+            "namespace": ["unit", "telemetry"],
+            "index_fields": ["event.type"],
+            "environment": "test",
+        }
+    )
+
+    recorder.record_plan("conv-store", [{"tool": "demo"}])
+
+    assert store.calls, "store.put_item should be invoked once"
+    namespace, key, value, index = store.calls[0]
+    assert namespace == ["unit", "telemetry"]
+    assert "plan_created" in key
+    assert value["event"]["type"] == "plan_created"
+    assert value["environment"] == "test"

@@ -35,10 +35,10 @@
 - **目标**：构建 Plan Critic 子图，依据执行轨迹自动调整计划优先级与并发批次，充分利用 `parallel_bundle` 与 `with_config` 提供的反馈，强化 LLM 主动纠偏能力。
 - **风险点**：增加 LLM 回合可能延长响应时间，需要设定超时与切换门限。
 
-### 任务5：LangGraph Studio / SDK 遥测集成
+### ✅ 任务5：LangGraph Studio / SDK 遥测集成
 - **涉及文件**：`src/progress_reporter.py`、`src/telemetry.py`、`config/langgraph_sdk.json`（新增）
 - **目标**：接入官方 SDK 与 Studio，将阶段事件、并发指标、Plan Critic 结果推送到可视化平台，支持 AGENTS.md 中的三维评分与并发度评估。
-- **目前进度**：已在 `logs/telemetry.json` 暴露 Plan Critic 审校指标（并发调整、提升/延后列表等），等待对接 SDK。
+- **目前进度**：完成 `TelemetryRecorder` SDK 模式，支持 `mode=store` 通过 LangGraph SDK `store.put_item` 上传事件，并扩展配置项（namespace/index/environment）。本地仍保留 `http` fallback。
 - **风险点**：需处理网络访问限制与数据脱敏。
 - **下一步**：规划指标字段（plan_critic 并发调整、工具批次耗时）并补充 SDK 上传脚手架。
 
@@ -70,7 +70,7 @@
 - [x] 任务2
 - [x] 任务3
 - [x] 任务4
-- [ ] 任务5
+- [x] 任务5
 - [ ] 任务6
 - [x] 任务7
 - [ ] 任务8

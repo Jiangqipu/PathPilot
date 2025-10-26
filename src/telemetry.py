@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import statistics
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 import os
 import httpx
-from datetime import datetime
+from datetime import UTC, datetime
 
 
 class TelemetryRecorder:
@@ -14,7 +14,11 @@ class TelemetryRecorder:
 
     DEFAULT_PATH = Path("logs/telemetry.json")
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        sdk_client_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
         self.path = path or self.DEFAULT_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.data: Dict[str, Any] = {
@@ -24,6 +28,8 @@ class TelemetryRecorder:
             "plan_critic": [],
         }
         self.sdk_config = self._load_sdk_config()
+        self._sdk_client_factory = sdk_client_factory
+        self._sdk_client: Any = None
         self._load()
 
     def _load(self) -> None:
@@ -47,7 +53,12 @@ class TelemetryRecorder:
         try:
             with cfg_path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle) or {}
-            return payload if isinstance(payload, dict) else {}
+            if not isinstance(payload, dict):
+                return {}
+            payload.setdefault("mode", "http")
+            payload.setdefault("namespace", ["pathpilot", "telemetry"])
+            payload.setdefault("index_fields", ["event.type", "event.conversation_id"])
+            return payload
         except json.JSONDecodeError:
             return {}
 
@@ -67,6 +78,15 @@ class TelemetryRecorder:
             return endpoint
         return None
 
+    def _sdk_url(self) -> Optional[str]:
+        url = self.sdk_config.get("url")
+        if isinstance(url, str) and url:
+            return url
+        endpoint = self._sdk_endpoint()
+        if endpoint:
+            return endpoint.rsplit("/telemetry", 1)[0]
+        return None
+
     def _flush(self) -> None:
         with self.path.open("w", encoding="utf-8") as handle:
             json.dump(self.data, handle, ensure_ascii=False, indent=2)
@@ -75,7 +95,7 @@ class TelemetryRecorder:
         plan_list = list(plan)
         run_entry = {
             "conversation_id": conversation_id,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "planned_tools": [item.get("tool") for item in plan_list],
         }
         self.data.setdefault("runs", []).append(run_entry)
@@ -86,7 +106,7 @@ class TelemetryRecorder:
         entry = {
             "conversation_id": conversation_id,
             "stage": stage,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "payload": payload,
         }
         self.data.setdefault("plan_trace", []).append(entry)
@@ -97,7 +117,7 @@ class TelemetryRecorder:
         entry = {
             'conversation_id': conversation_id,
             'stage': 'domain_plan',
-            'timestamp': datetime.utcnow().isoformat(),
+            'timestamp': datetime.now(UTC).isoformat(),
             'matches': [ {'name': n, 'score': sc, 'reason': rs} for (n, sc, rs) in (matches or []) ],
             'items': [ {'tool': it.get('tool'), 'type': (it.get('metadata') or {}).get('type')} for it in (items or []) ],
         }
@@ -107,7 +127,7 @@ class TelemetryRecorder:
     def record_plan_critic(self, conversation_id: str, detail: Dict[str, Any]) -> None:
         entry = {
             "conversation_id": conversation_id,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "detail": detail,
         }
         self.data.setdefault("plan_critic", []).append(entry)
@@ -136,7 +156,7 @@ class TelemetryRecorder:
 
     def record_evaluation(self, evaluation: Dict[str, Any]) -> None:
         self.data.setdefault("runs", []).append({
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "evaluation": evaluation,
         })
         self._flush()
@@ -182,6 +202,13 @@ class TelemetryRecorder:
     def _maybe_send_sdk(self, event: Dict[str, Any]) -> None:
         if not self.sdk_enabled:
             return
+        mode = str(self.sdk_config.get("mode") or "http").lower()
+        if mode == "store":
+            self._send_via_store(event)
+        else:
+            self._send_via_http(event)
+
+    def _send_via_http(self, event: Dict[str, Any]) -> None:
         endpoint = self._sdk_endpoint()
         api_key = self._sdk_api_key()
         if not endpoint or not api_key:
@@ -194,5 +221,65 @@ class TelemetryRecorder:
             timeout = float(self.sdk_config.get("timeout", 5.0))
             with httpx.Client(timeout=timeout) as client:
                 client.post(endpoint, json=event, headers=headers)
+        except Exception:
+            pass
+
+    def _get_sdk_client(self):
+        if self._sdk_client is not None:
+            return self._sdk_client
+        factory = self._sdk_client_factory
+        if factory is not None:
+            try:
+                self._sdk_client = factory()
+                return self._sdk_client
+            except Exception:
+                return None
+        try:
+            from langgraph_sdk import get_sync_client
+        except Exception:
+            return None
+
+        url = self._sdk_url()
+        api_key = self._sdk_api_key()
+        timeout = self.sdk_config.get("timeout")
+        timeout_val = None
+        if isinstance(timeout, (int, float)):
+            timeout_val = timeout
+        try:
+            client = get_sync_client(url=url, api_key=api_key, timeout=timeout_val)
+            self._sdk_client = client
+            return client
+        except Exception:
+            return None
+
+    def _send_via_store(self, event: Dict[str, Any]) -> None:
+        client = self._get_sdk_client()
+        if client is None:
+            return
+        namespace_raw = self.sdk_config.get("namespace") or ["pathpilot", "telemetry"]
+        if isinstance(namespace_raw, str):
+            namespace: Sequence[str] = [namespace_raw]
+        elif isinstance(namespace_raw, Sequence):
+            namespace = [str(label) for label in namespace_raw]
+        else:
+            namespace = ["pathpilot", "telemetry"]
+
+        timestamp = datetime.now(UTC).isoformat()
+        conversation_id = event.get("conversation_id") or "generic"
+        key = f"{event.get('type', 'event')}:{conversation_id}:{timestamp}"
+        record = {
+            "event": event,
+            "recorded_at": timestamp,
+        }
+        environment = self.sdk_config.get("environment")
+        if isinstance(environment, str) and environment:
+            record["environment"] = environment
+        try:
+            index_fields = self.sdk_config.get("index_fields")
+            if isinstance(index_fields, list):
+                index = [str(f) for f in index_fields]
+            else:
+                index = None
+            client.store.put_item(namespace, key=key, value=record, index=index)
         except Exception:
             pass
