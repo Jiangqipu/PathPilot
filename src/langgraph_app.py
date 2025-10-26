@@ -132,6 +132,13 @@ class LangGraphApp:
 
         self.config_loader = get_config_loader()
         self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
+        self.plan_critic_enabled = True
+        self._baseline_plan_critic_enabled = True
+        self._baseline_plan_critic_config = {
+            "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
+            "priority_boost": self.plan_critic.priority_boost,
+            "llm_temperature": self.plan_critic.llm_temperature,
+        }
 
         self.checkpoint_manager = CheckpointManager()
         self.current_thread_id: str = self._new_thread_id()
@@ -205,6 +212,13 @@ class LangGraphApp:
         self.tool_action_overrides = dict(self._baseline_tool_action_overrides)
         self.plan_match_threshold = self._base_plan_match_threshold
 
+        # 重置 Plan Critic 状态至基线
+        self.plan_critic_enabled = self._baseline_plan_critic_enabled
+        self.plan_critic.apply_overrides(
+            None,
+            defaults=self._baseline_plan_critic_config,
+        )
+
         # 执行参数
         exec_cfg = payload.get('execution') if isinstance(payload.get('execution'), dict) else None
         if isinstance(exec_cfg, dict):
@@ -220,6 +234,8 @@ class LangGraphApp:
                 elif max_parallel is None:
                     self.max_parallel_tools = None
                     self._baseline_max_parallel = None
+            if 'plan_critic_enabled' in exec_cfg:
+                self.plan_critic_enabled = bool(exec_cfg.get('plan_critic_enabled'))
 
         graph_cfg = payload.get('graph') if isinstance(payload.get('graph'), dict) else None
         if isinstance(graph_cfg, dict):
@@ -259,6 +275,20 @@ class LangGraphApp:
             for key, value in plan_overrides.items():
                 if isinstance(key, str) and isinstance(value, str):
                     self.plan_type_overrides[key] = value
+
+        plan_critic_cfg = payload.get('plan_critic') if isinstance(payload.get('plan_critic'), dict) else None
+        self.plan_critic.apply_overrides(
+            plan_critic_cfg,
+            defaults=self._baseline_plan_critic_config,
+        )
+        if isinstance(plan_critic_cfg, dict) and "enabled" in plan_critic_cfg:
+            self.plan_critic_enabled = bool(plan_critic_cfg["enabled"])
+        self._baseline_plan_critic_config = {
+            "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
+            "priority_boost": self.plan_critic.priority_boost,
+            "llm_temperature": self.plan_critic.llm_temperature,
+        }
+        self._baseline_plan_critic_enabled = self.plan_critic_enabled
 
         self.domain_planner.apply_overrides(payload.get('domains'))
         self.model_policy.apply_overrides(payload.get('model_policy'))
@@ -861,7 +891,7 @@ class LangGraphApp:
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
         decision = None
-        if self.plan_critic and updated_plan:
+        if self.plan_critic_enabled and self.plan_critic and updated_plan:
             needs_critic = any(
                 isinstance(item, dict)
                 and item.get("status") in {self.plan_manager.STATUS_PENDING, self.plan_manager.STATUS_FAILED}

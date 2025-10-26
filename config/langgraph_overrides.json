@@ -6,6 +6,12 @@
     "max_parallel_tools": 10,
     "plan_match_threshold": 0.6
   },
+  "plan_critic": {
+    "enabled": true,
+    "max_parallel_ceiling": 6,
+    "priority_boost": 1.8,
+    "llm_temperature": 0.15
+  },
   "stage_groups": {
     "stagnation_check": {
       "icon": "🧠",

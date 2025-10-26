@@ -37,7 +37,23 @@
 ```
 
 LangGraph 会在每轮 `intent_analysis` / `subgraph_orchestrator` 前自动刷新，Plan Critic 的并发/权重调整也会基于最新配置执行。
-4. 与遥测结合：可在 `TelemetryRecorder` 中追加当前配置快照，用于排查运行状态。
+4. Plan Critic 可通过 `execution.plan_critic_enabled` 快速开关，通过 `plan_critic` 节点调整 `max_parallel_ceiling`、`priority_boost` 与 `llm_temperature`；例如：
+
+```json
+{
+  "execution": {
+    "plan_critic_enabled": false
+  },
+  "plan_critic": {
+    "enabled": true,
+    "max_parallel_ceiling": 5,
+    "priority_boost": 1.6,
+    "llm_temperature": 0.15
+  }
+}
+```
+
+5. 与遥测结合：可在 `TelemetryRecorder` 中追加当前配置快照，用于排查运行状态。
 
 ## 常见问题
 - **刷新频率**：默认 2 秒，可通过 `refresh_interval` 调整；对实时性要求高的配置可设置更小值。

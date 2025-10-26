@@ -118,3 +118,26 @@ def test_plan_critic_fallback_parallel_hint():
     # Fallback heuristics should suggest increasing parallelism when multiple pending tasks exist
     assert decision.max_parallel is not None
     assert decision.max_parallel >= 3
+
+
+def test_plan_critic_apply_overrides_updates_ceiling_and_temperature():
+    plan_manager = PlanManager()
+    registry = CommandRegistry()
+    llm = DummyLLM(None)
+    critic = PlanCritic(llm, plan_manager, registry)
+
+    assert critic.max_parallel_ceiling == 8
+    assert critic.priority_boost == 1.4
+
+    critic.apply_overrides(
+        {"max_parallel_ceiling": 5, "priority_boost": 2.1, "llm_temperature": 0.05},
+        defaults={"max_parallel_ceiling": 6, "priority_boost": 1.2, "llm_temperature": 0.25},
+    )
+    assert critic.max_parallel_ceiling == 5
+    assert critic.priority_boost == 2.1
+    assert critic.llm_temperature == 0.05
+
+    critic.apply_overrides(None, defaults={"max_parallel_ceiling": 9, "priority_boost": 1.0, "llm_temperature": 0.3})
+    assert critic.max_parallel_ceiling == 9
+    assert critic.priority_boost == 1.0
+    assert critic.llm_temperature == 0.3

@@ -27,12 +27,17 @@ class PlanCritic:
         *,
         max_parallel_ceiling: int = 8,
         priority_boost: float = 1.4,
+        llm_temperature: float = 0.2,
     ) -> None:
         self._llm = llm_manager
         self._plan_manager = plan_manager
         self._commands = command_registry
         self._ceiling = max(1, max_parallel_ceiling)
         self._priority_boost = float(priority_boost)
+        self._llm_temperature = float(llm_temperature)
+        self._default_ceiling = self._ceiling
+        self._default_priority_boost = self._priority_boost
+        self._default_llm_temperature = self._llm_temperature
 
     async def evaluate(
         self,
@@ -136,7 +141,11 @@ class PlanCritic:
         )
         user_content = json.dumps(summary_payload, ensure_ascii=False)
         try:
-            result = await self._llm.structured_decision(system_prompt, user_content, temperature=0.2)
+            result = await self._llm.structured_decision(
+                system_prompt,
+                user_content,
+                temperature=self._llm_temperature,
+            )
             if isinstance(result, dict):
                 return result
         except Exception:
@@ -171,6 +180,65 @@ class PlanCritic:
             "notes": notes,
             "max_parallel": max_parallel,
         }
+
+    @property
+    def max_parallel_ceiling(self) -> int:
+        return self._ceiling
+
+    @property
+    def priority_boost(self) -> float:
+        return self._priority_boost
+
+    @property
+    def llm_temperature(self) -> float:
+        return self._llm_temperature
+
+    def apply_overrides(
+        self,
+        config: Optional[Dict[str, Any]],
+        *,
+        defaults: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        def _coerce_int(value: Any, minimum: int = 1) -> Optional[int]:
+            if isinstance(value, int) and value >= minimum:
+                return value
+            return None
+
+        def _coerce_positive_float(value: Any) -> Optional[float]:
+            if isinstance(value, (int, float)) and float(value) > 0:
+                return float(value)
+            return None
+
+        def _coerce_temperature(value: Any) -> Optional[float]:
+            if isinstance(value, (int, float)):
+                return max(0.0, min(1.0, float(value)))
+            return None
+
+        if isinstance(defaults, dict):
+            base_ceiling = _coerce_int(defaults.get("max_parallel_ceiling"), 1)
+            base_boost = _coerce_positive_float(defaults.get("priority_boost"))
+            base_temp = _coerce_temperature(defaults.get("llm_temperature"))
+            self._ceiling = base_ceiling or self._default_ceiling
+            self._priority_boost = base_boost or self._default_priority_boost
+            self._llm_temperature = base_temp if base_temp is not None else self._default_llm_temperature
+        else:
+            self._ceiling = self._default_ceiling
+            self._priority_boost = self._default_priority_boost
+            self._llm_temperature = self._default_llm_temperature
+
+        if not isinstance(config, dict):
+            return
+
+        override_ceiling = _coerce_int(config.get("max_parallel_ceiling"), 1)
+        if override_ceiling is not None:
+            self._ceiling = override_ceiling
+        override_boost = _coerce_positive_float(config.get("priority_boost"))
+        if override_boost is not None:
+            self._priority_boost = override_boost
+        if "llm_temperature" in config:
+            override_temp = _coerce_temperature(config.get("llm_temperature"))
+            if override_temp is not None:
+                self._llm_temperature = override_temp
 
     def _heuristic_adjustments(
         self,
