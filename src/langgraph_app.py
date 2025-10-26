@@ -1649,6 +1649,36 @@ class LangGraphApp:
                         label = {'driving':'驾车','walking':'步行','bicycling':'骑行','transit':'公交/地铁'}.get(mode, '路线')
                         msg = f'{label}距离约{dist_km:.1f}km，超过阈值{max_km:.0f}km。请改用跨城交通或确认是否需要长距离{label}规划。'
                         result = {"success": False, "error": msg, "error_type": "CROSS_CITY_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
+                        if mode == 'transit' and isinstance(self.session_context, dict):
+                            try:
+                                def _lookup_city_by_location(loc: Optional[str]) -> Optional[str]:
+                                    if not isinstance(loc, str):
+                                        return None
+                                    cache = self.session_context.get('geo_cache')
+                                    if not isinstance(cache, dict):
+                                        return None
+                                    for entry in cache.values():
+                                        if isinstance(entry, dict) and entry.get('location') == loc:
+                                            candidate = entry.get('city') or entry.get('alias') or entry.get('name')
+                                            normalized = self._normalize_city_value(candidate)
+                                            if normalized:
+                                                return normalized
+                                    return None
+
+                                origin_city = self._normalize_city_value(tool_args.get('city')) if tool_args.get('city') else None
+                                dest_city = self._normalize_city_value(tool_args.get('cityd')) if tool_args.get('cityd') else None
+                                if not origin_city:
+                                    origin_city = _lookup_city_by_location(tool_args.get('origin')) or origin_city
+                                if not dest_city:
+                                    dest_city = _lookup_city_by_location(tool_args.get('destination')) or dest_city
+                                origin_city = origin_city or "起点"
+                                dest_city = dest_city or "终点"
+                                note = f"跨城市公交规划已跳过：{origin_city} → {dest_city}（约{dist_km:.1f}km 超过阈值{max_km:.0f}km）"
+                                notes = self.session_context.setdefault('transit_notes', [])
+                                if isinstance(notes, list) and note not in notes:
+                                    notes.append(note)
+                            except Exception:
+                                pass
                         payload = json.dumps(result, ensure_ascii=False)
                         log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "CROSS_CITY_DISTANCE_BLOCKED"}}
                         from langchain_core.messages import ToolMessage as _TM

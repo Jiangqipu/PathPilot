@@ -30,6 +30,17 @@ def _norm_city(value: Optional[str]) -> Optional[str]:
     return _normalize_city(value)
 
 
+def _extract_city(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(entry, dict):
+        return None
+    for key in ("city", "cityname", "district", "adname", "pname"):
+        raw = entry.get(key)
+        norm = _normalize_city(raw) if raw else None
+        if norm:
+            return norm
+    return None
+
+
 def _normalize_string_set(values: Any) -> Set[str]:
     if isinstance(values, str):
         values = [values]
@@ -204,37 +215,123 @@ def build_transit_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
         signal = category in category_hints
 
     geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
-    origin_entry = geo_cache.get("origin") if isinstance(geo_cache, dict) else {}
-    dest_entry = geo_cache.get("destination") if isinstance(geo_cache, dict) else {}
-    origin_loc = origin_entry.get("location") if isinstance(origin_entry, dict) else None
-    dest_loc = dest_entry.get("location") if isinstance(dest_entry, dict) else None
 
-    if not (signal and origin_loc and dest_loc):
+    def _match_entry(*keys: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not isinstance(geo_cache, dict):
+            return None
+        for key in keys:
+            if isinstance(key, str) and key in geo_cache:
+                entry = geo_cache.get(key)
+                if isinstance(entry, dict):
+                    return entry
         return None
 
-    slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
-    args: Dict[str, Any] = {
-        "origin": origin_loc,
-        "destination": dest_loc,
-    }
-    origin_city = slots.get("origin_city") or slots.get("city")
-    dest_city = slots.get("destination_city")
-    if not origin_city and isinstance(origin_entry, dict):
-        origin_city = origin_entry.get("city")
-    if not dest_city and isinstance(dest_entry, dict):
-        dest_city = dest_entry.get("city")
+    def _city_by_location(loc: Optional[str]) -> Optional[str]:
+        if not loc or not isinstance(geo_cache, dict):
+            return None
+        for value in geo_cache.values():
+            if isinstance(value, dict) and value.get("location") == loc:
+                city = value.get("city")
+                if city:
+                    return city
+        return None
 
-    origin_city_norm = _normalize_city(origin_city)
-    dest_city_norm = _normalize_city(dest_city)
+    origin_entry = geo_cache.get("origin") if isinstance(geo_cache, dict) else {}
+    dest_entry = geo_cache.get("destination") if isinstance(geo_cache, dict) else {}
+    slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
+    origin_loc = origin_entry.get("location") if isinstance(origin_entry, dict) else None
+    dest_loc = dest_entry.get("location") if isinstance(dest_entry, dict) else None
+    if not origin_entry:
+        origin_entry = _match_entry(slots.get("origin"), slots.get("origin_address"), slots.get("origin_poi"))
+    if not dest_entry:
+        dest_entry = _match_entry(slots.get("destination"), slots.get("destination_address"), slots.get("destination_poi"))
+    if not origin_loc and isinstance(origin_entry, dict):
+        origin_loc = origin_entry.get("location")
+    if not dest_loc and isinstance(dest_entry, dict):
+        dest_loc = dest_entry.get("location")
+    if not origin_loc:
+        origin_loc = slots.get("origin_location") if isinstance(slots.get("origin_location"), str) else None
+    if not dest_loc:
+        dest_loc = slots.get("destination_location") if isinstance(slots.get("destination_location"), str) else None
+
+    if not signal:
+        return None
+
+    origin_city_norm = _normalize_city(slots.get("origin_city") or slots.get("city"))
+    dest_city_norm = _normalize_city(slots.get("destination_city"))
+
+    if not origin_city_norm:
+        origin_city_norm = _extract_city(origin_entry)
+    if not dest_city_norm:
+        dest_city_norm = _extract_city(dest_entry)
+
+    city_candidates: List[tuple[str, str, str, Dict[str, Any]]] = []
+    if isinstance(geo_cache, dict):
+        for key, value in geo_cache.items():
+            if not isinstance(value, dict):
+                continue
+            loc = value.get("location")
+            city_norm = _extract_city(value)
+            if loc and city_norm:
+                city_candidates.append((str(key), city_norm, loc, value))
+
+    if not origin_entry and city_candidates:
+        for key, city_norm, loc, entry in city_candidates:
+            if key in {"origin", "start", "from"}:
+                origin_entry = entry
+                origin_loc = origin_loc or loc
+                origin_city_norm = origin_city_norm or city_norm
+                break
+        if not origin_entry and city_candidates:
+            key, city_norm, loc, entry = city_candidates[0]
+            origin_entry = entry
+            origin_loc = origin_loc or loc
+            origin_city_norm = origin_city_norm or city_norm
+
+    if not dest_entry and city_candidates:
+        for key, city_norm, loc, entry in city_candidates:
+            if key in {"destination", "dest", "to"}:
+                dest_entry = entry
+                dest_loc = dest_loc or loc
+                dest_city_norm = dest_city_norm or city_norm
+                break
+    if not dest_entry and len(city_candidates) >= 2:
+        for key, city_norm, loc, entry in city_candidates:
+            if entry is origin_entry:
+                continue
+            dest_entry = entry
+            dest_loc = dest_loc or loc
+            dest_city_norm = dest_city_norm or city_norm
+            break
+
+    if not origin_city_norm:
+        origin_city_norm = _extract_city(origin_entry)
+    if not dest_city_norm:
+        dest_city_norm = _extract_city(dest_entry)
+
+    if not origin_city_norm and origin_loc:
+        origin_city_norm = _normalize_city(_city_by_location(origin_loc))
+    if not dest_city_norm and dest_loc:
+        dest_city_norm = _normalize_city(_city_by_location(dest_loc))
+
     if origin_city_norm and dest_city_norm and origin_city_norm != dest_city_norm:
         try:
-            notes = session_ctx.setdefault("transit_notes", []) if isinstance(session_ctx, dict) else None
-            if isinstance(notes, list):
-                message = f"跨城市公交规划已跳过：{origin_city_norm} → {dest_city_norm}"
-                if message not in notes:
-                    notes.append(message)
+            if isinstance(session_ctx, dict):
+                notes = session_ctx.setdefault("transit_notes", [])
+                if isinstance(notes, list):
+                    message = f"跨城市公交规划已跳过：{origin_city_norm} → {dest_city_norm}"
+                    if message not in notes:
+                        notes.append(message)
         except Exception:
             pass
+        return None
+
+    args: Dict[str, Any] = {}
+    if origin_loc:
+        args["origin"] = origin_loc
+    if dest_loc:
+        args["destination"] = dest_loc
+    if not (args.get("origin") and args.get("destination")):
         return None
     if origin_city_norm:
         args["city"] = origin_city_norm

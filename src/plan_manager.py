@@ -112,8 +112,9 @@ class PlanManager:
             call_args = call.get('args', {})
             if not isinstance(call_args, dict):
                 call_args = {}
-            canonical = self._canonical_tool(tool_name)
-            results_by_tool.setdefault(canonical, []).append((call_args, payload))
+            canonical_tool = self._canonical_tool(tool_name)
+            normalized_args = self._canonicalize_args(tool_name, call_args)
+            results_by_tool.setdefault(canonical_tool, []).append((normalized_args, payload))
 
         parsed_completed: List[Tuple[str, Dict[str, Any]]] = []
         for signature in completed_signatures or []:
@@ -123,9 +124,10 @@ class PlanManager:
 
         for item in normalized:
             tool_name = item.get('tool')
-            plan_args = item.get('args', {}) or {}
-            if not isinstance(plan_args, dict):
-                plan_args = {}
+            plan_args_raw = item.get('args', {}) or {}
+            if not isinstance(plan_args_raw, dict):
+                plan_args_raw = {}
+            plan_args = self._canonicalize_args(tool_name, plan_args_raw)
             payload = None
             canonical = self._canonical_tool(tool_name)
             match_list = results_by_tool.get(canonical, [])
@@ -254,12 +256,13 @@ class PlanManager:
             args = item.get("args", {})
             if not isinstance(args, dict):
                 args = {}
-            signature = self._signature(tool, args)
+            canonical_args = self._canonicalize_args(tool, args)
+            signature = self._signature(tool, canonical_args)
             if signature in seen:
                 continue
             entry = deepcopy(item)
             entry["tool"] = tool
-            entry["args"] = deepcopy(args)
+            entry["args"] = deepcopy(canonical_args)
             entry.setdefault("metadata", {})
             entry.setdefault("priority", float(entry.get("priority", 0.0)))
             entry.setdefault("adjusted_priority", float(entry.get("adjusted_priority", entry.get("priority", 0.0))))
@@ -282,10 +285,11 @@ class PlanManager:
     def _signature(self, tool: str | None, args: Dict[str, Any]) -> str:
         if not tool:
             return ""
+        canonical_args = self._canonicalize_args(tool, args)
         try:
-            args_payload = json.dumps(args, sort_keys=True, ensure_ascii=False)
+            args_payload = json.dumps(canonical_args, sort_keys=True, ensure_ascii=False)
         except TypeError:
-            args_payload = str(args)
+            args_payload = str(canonical_args)
         return f"{tool}|{args_payload}"
 
     def _args_match(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> bool:
@@ -338,14 +342,35 @@ class PlanManager:
             return ""
         return self._equivalence.get(tool_name, tool_name)
 
+    def _canonicalize_args(self, tool: Optional[str], args: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(args, dict):
+            return {}
+        canonical_tool = self._canonical_tool(tool)
+        if canonical_tool == "amap__maps_search_detail":
+            normalized = dict(args)
+            identifier = None
+            for key in ("id", "poiId", "poiid"):
+                value = normalized.get(key)
+                if value:
+                    identifier = str(value)
+                    break
+            if identifier:
+                for key in ("id", "poiId", "poiid"):
+                    if key in normalized:
+                        del normalized[key]
+                normalized["id"] = identifier
+            return normalized
+        return dict(args)
+
     def _strip_ignored(self, tool_name: str, args: dict) -> dict:
         if not isinstance(args, dict):
             return {}
+        normalized = self._canonicalize_args(tool_name, args)
         ignore = set(self._args_ignore.get(tool_name, [])) | set(self._args_ignore.get(self._canonical_tool(tool_name), []))
         if not ignore:
-            return args
+            return normalized
         out = {}
-        for k, v in args.items():
+        for k, v in normalized.items():
             if k in ignore:
                 continue
             out[k] = v
