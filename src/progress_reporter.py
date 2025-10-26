@@ -37,6 +37,7 @@ class ProgressReporter:
         {"id": "query_received", "label": "收到请求"},
         {"id": "intent_analysis", "label": "意图剖析"},
         {"id": "plan_ready", "label": "计划编排"},
+        {"id": "plan_critique", "label": "计划审校"},
         {"id": "tool_execution", "label": "并行调用"},
         {"id": "validation", "label": "结果审核"},
         {"id": "finalizing", "label": "生成答复"},

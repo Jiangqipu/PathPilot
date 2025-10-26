@@ -27,7 +27,7 @@ async def main_loop(app: LangGraphApp):
             
             # 清空历史记录的指令
             if user_query.lower() in ['new', 'clear', '重置', '新对话']:
-                app.clear_history()
+                await app.clear_history()
                 continue
 
             if not user_query:

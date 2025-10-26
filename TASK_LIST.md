@@ -21,7 +21,7 @@
 - **目标**：采用 LangGraph `Command` / `InputSchema` 描述工具能力，将 `TOOL_ACTION_NAMES` 等文案迁移到配置，确保 LLM 通过结构化 schema 自动生成参数，彻底摆脱硬编码提示。
 - **风险点**：工具 schema 变更需兼容现有 MCP 输入，需完善校验与回退策略。
 
-### 任务3：Checkpoint 3.0 持久化接入
+### ✅ 任务3：Checkpoint 3.0 持久化接入
 - **涉及文件**：`src/langgraph_app.py`、`src/main.py`、`src/persistence/checkpoint_manager.py`（新增）、`config/checkpoint.json`
 - **目标**：集成 `langgraph-checkpoint` 3.0，实现 AgentState / session / progress 的断点续跑、回放与加密存储，保障长任务稳定性。
 - **风险点**：自定义对象的序列化与回滚流程需详细测试。
@@ -64,8 +64,8 @@
 ## 进度记录
 - [x] 任务1
 - [x] 任务2
-- [ ] 任务3
-- [ ] 任务4
+- [x] 任务3
+- [x] 任务4
 - [ ] 任务5
 - [ ] 任务6
 - [ ] 任务7

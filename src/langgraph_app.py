@@ -5,6 +5,7 @@ import asyncio
 import traceback
 import re
 import time
+import uuid
 from pathlib import Path
 from collections import Counter
 from dataclasses import asdict
@@ -20,7 +21,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
-from src.slot_filler import SlotFiller
+from src.slot_filler import SlotFiller, SlotAnalysis
 from src.strategy_store import StrategyStore
 from src.telemetry import TelemetryRecorder
 from src.batch_processing_enhancer import BatchProcessingEnhancer
@@ -34,8 +35,10 @@ from src.domain_template_registry import get_domain_template_registry
 from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
+from src.graph.critics import PlanCritic
 from src.progress_reporter import ProgressReporter
 from src.commands import CommandRegistry
+from src.persistence import CheckpointManager
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
@@ -45,6 +48,7 @@ STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
     "query_received": ("🧭", "理解需求"),
     "intent_analysis": ("🧭", "理解需求"),
     "plan_ready": ("🛠️", "构建计划"),
+    "plan_critique": ("🛠️", "构建计划"),
     "tool_execution": ("⚡", "执行验证"),
     "validation": ("⚡", "执行验证"),
     "finalizing": ("🧾", "整理输出"),
@@ -54,7 +58,7 @@ STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
 LANGGRAPH_OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "config" / "langgraph_overrides.json"
 
 # 状态定义增加一个字段用于传递停滞原因
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     messages: Annotated[list, add_messages]
     last_tool_signature: Optional[str]
     consecutive_failures: int
@@ -72,6 +76,8 @@ class AgentState(TypedDict):
     cycle_start_time: Optional[float]
     cycle_count: int
     progress_events: List[Dict[str, Any]]
+    checkpoint_token: Optional[str]
+    plan_critic_notes: List[str]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -114,6 +120,7 @@ class LangGraphApp:
         self.template_registry = template_registry
         self.progress_config = self._load_progress_config()
         self.command_registry = CommandRegistry()
+        self.plan_critic = PlanCritic(self.llm_manager, self.plan_manager, self.command_registry)
         self.progress_reporter = ProgressReporter(self.progress_config)
         self.stage_groups = dict(STAGE_GROUPS)
         self.tool_action_overrides: Dict[str, str] = {}
@@ -122,9 +129,16 @@ class LangGraphApp:
         self.max_parallel_tools: Optional[int] = 8
         self.graph_recursion_limit = 80
 
+        self.checkpoint_manager = CheckpointManager()
+        self.current_thread_id: str = self._new_thread_id()
+        self.checkpoint_namespace: Optional[str] = (
+            self.checkpoint_manager.namespace if self.checkpoint_manager.enabled else None
+        )
+        self.last_checkpoint_token: Optional[str] = None
+
         self.plugins_initialized = False
         self.session_context: Dict[str, Dict[str, Any]] = {"geo_cache": {}, "station_codes": {}}
-        self.graph = self._build_graph()
+        self.graph = None
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
         self.last_run_telemetry: Dict[str, Any] = {}
@@ -152,6 +166,7 @@ class LangGraphApp:
 
         # 根据配置覆盖默认执行参数与标签设定
         self._apply_overrides()
+        self._baseline_max_parallel = self.max_parallel_tools
 
     def _load_progress_config(self) -> Dict[str, Any]:
         cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'progress_config.json'))
@@ -240,7 +255,40 @@ class LangGraphApp:
                 if isinstance(key, str) and isinstance(value, str):
                     merged[key] = value
             self.plan_type_overrides = merged
-    def clear_history(self):
+
+    def _apply_llm_overlay(self, analysis: SlotAnalysis, overlay: Dict[str, Any]) -> SlotAnalysis:
+        if not isinstance(overlay, dict):
+            return analysis
+        category = overlay.get("category")
+        if isinstance(category, str) and category:
+            analysis.category = category
+        slots = overlay.get("slots")
+        if isinstance(slots, dict):
+            for key, value in slots.items():
+                if key and value is not None:
+                    analysis.slots[key] = value
+        confidence = overlay.get("confidence")
+        if isinstance(confidence, (int, float)):
+            analysis.slots["llm_confidence"] = float(confidence)
+        tasks = overlay.get("tasks")
+        if isinstance(tasks, list) and tasks:
+            analysis.slots["llm_tasks"] = tasks
+        features = overlay.get("features")
+        if isinstance(features, list):
+            existing = {str(item) for item in analysis.features}
+            for feature in features:
+                text = str(feature)
+                if text and text not in existing:
+                    analysis.features.append(text)
+                    existing.add(text)
+        return analysis
+    async def clear_history(self):
+        if self.checkpoint_manager.enabled:
+            try:
+                await self.checkpoint_manager.areset_thread(self.current_thread_id)
+            except Exception:
+                pass
+        self.current_thread_id = self._new_thread_id()
         self.conversation_history = []
         self.last_run_telemetry = {}
         self.runtime_tool_cache = {}
@@ -250,6 +298,8 @@ class LangGraphApp:
         self._last_router_human_sig = None
         self.progress_reporter.reset("")
         self._last_progress_macro = None
+        self.last_checkpoint_token = None
+        self.max_parallel_tools = getattr(self, "_baseline_max_parallel", self.max_parallel_tools)
 
     def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
         try:
@@ -308,7 +358,19 @@ class LangGraphApp:
     def reset_progress_log_context(self) -> None:
         self._last_progress_macro = None
 
-    
+    def _new_thread_id(self) -> str:
+        return uuid.uuid4().hex
+
+    async def shutdown(self) -> None:
+        await self.checkpoint_manager.aclose()
+
+    async def _ensure_graph(self):
+        if self.graph is None:
+            await self.checkpoint_manager.setup()
+            self.graph = self._build_graph()
+        return self.graph
+
+
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("intent_analysis", self.intent_analysis_node)
@@ -328,7 +390,8 @@ class LangGraphApp:
         workflow.add_edge("executor", "validator")
         workflow.add_edge("validator", "stagnation_check")
         workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "subgraph_orchestrator", "stagnate": END})
-        return workflow.compile()
+        checkpointer = self.checkpoint_manager.saver if self.checkpoint_manager.enabled else None
+        return workflow.compile(checkpointer=checkpointer)
 
     
     async def _record_progress_event(
@@ -769,9 +832,79 @@ class LangGraphApp:
         for key, value in outputs.items():
             if value is not None:
                 subgraph_outputs[key] = value
+        critic_notes: List[str] = []
+        critic_detail: Dict[str, Any] = {}
+        if self.plan_critic and updated_plan:
+            try:
+                decision = await self.plan_critic.evaluate(
+                    query=self.last_query or analysis.get("original_query", ""),
+                    plan=updated_plan,
+                    analysis=analysis,
+                    session=merged_session,
+                    subgraph_outputs=subgraph_outputs,
+                )
+            except Exception as exc:
+                await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
+                decision = None
+            if decision:
+                plan_changed = decision.plan and decision.plan != updated_plan
+                concurrency_changed = (
+                    decision.max_parallel is not None
+                    and decision.max_parallel != self.max_parallel_tools
+                )
+                if plan_changed:
+                    updated_plan = decision.plan
+                if concurrency_changed:
+                    previous = self.max_parallel_tools
+                    self.max_parallel_tools = decision.max_parallel
+                    critic_detail["max_parallel"] = {
+                        "previous": previous,
+                        "current": decision.max_parallel,
+                    }
+                critic_notes = list(decision.notes)
+                if decision.adjustments.get("promoted"):
+                    critic_detail["promoted"] = decision.adjustments["promoted"]
+                if decision.adjustments.get("deferred"):
+                    critic_detail["deferred"] = decision.adjustments["deferred"]
+                if critic_notes:
+                    critic_detail["notes"] = critic_notes
+                if plan_changed or concurrency_changed or critic_notes:
+                    summary_parts: List[str] = []
+                    if concurrency_changed:
+                        summary_parts.append(
+                            f"并行上限调整为 {decision.max_parallel}"
+                        )
+                    if decision.adjustments.get("promoted"):
+                        summary_parts.append(
+                            "提升优先级: "
+                            + ", ".join(decision.adjustments["promoted"])
+                        )
+                    if decision.adjustments.get("deferred"):
+                        summary_parts.append(
+                            "延后任务: "
+                            + ", ".join(decision.adjustments["deferred"])
+                        )
+                    if not summary_parts and critic_notes:
+                        summary_parts.append("复核计划权重")
+                    summary = "；".join(summary_parts) if summary_parts else "计划审校完成"
+                    await self._record_progress_event(
+                        state,
+                        "plan_critique",
+                        summary,
+                        status="completed",
+                        detail={**critic_detail, "next_step": "模型路由"},
+                        queue=queue,
+                    )
+                    for note in critic_notes:
+                        await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
         if session_ctx is self.session_context:
             self.session_context = merged_session
-        return {"plan": updated_plan, "session_ctx": merged_session, "subgraph_outputs": subgraph_outputs}
+        return {
+            "plan": updated_plan,
+            "session_ctx": merged_session,
+            "subgraph_outputs": subgraph_outputs,
+            "plan_critic_notes": critic_notes,
+        }
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         analysis = state.get("analysis") or {}
@@ -2568,15 +2701,29 @@ class LangGraphApp:
             'cycle_start_time': run_started_at,
             'cycle_count': 0,
             'progress_events': [],
+            'checkpoint_token': None,
         }
+        await self._ensure_graph()
+        if self.graph is None:
+            raise RuntimeError("Graph compilation failed")
         runner_config: Dict[str, Any] = {}
         if isinstance(self.graph_recursion_limit, int) and self.graph_recursion_limit > 0:
             runner_config["recursion_limit"] = self.graph_recursion_limit
+        if self.checkpoint_manager.enabled:
+            checkpoint_cfg = self.checkpoint_manager.make_config(
+                self.current_thread_id,
+                namespace=self.checkpoint_namespace,
+            )
+            if checkpoint_cfg:
+                runner_config.setdefault("configurable", {}).update(checkpoint_cfg)
         if update_queue:
             runner_config.setdefault("configurable", {})["update_queue"] = update_queue
         if not update_queue:
             await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
-        runner = self.graph.with_config(runner_config) if runner_config else self.graph
+        graph = self.graph
+        if graph is None:
+            raise RuntimeError("Graph is not initialised")
+        runner = graph.with_config(runner_config) if runner_config else graph
         final_state = await runner.ainvoke(graph_input_state)
         final_state['progress_events'] = list(self.progress_reporter.events)
         total_duration = time.perf_counter() - run_started_at
@@ -2584,6 +2731,7 @@ class LangGraphApp:
         final_cycle_index = int(final_state.get('cycle_count', 0))
         completion_timestamp = run_started_at + total_duration
         final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
+        self.last_checkpoint_token = final_state.get('checkpoint_token')
         self.session_context = final_state.get('session_ctx', self.session_context)
         self.conversation_history = final_state["messages"]
         self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []})

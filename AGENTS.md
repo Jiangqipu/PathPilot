@@ -25,10 +25,10 @@
 cd ~/projects/pathpilot/main
 ```
 
-**步骤2：激活虚拟环境**
+**步骤2：激活虚拟环境**（新的共享虚拟环境位于 `~/projects/pathpilot/venv-lg1`）
 
 ```bash
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 ```
 
 **步骤3：启动程序**
@@ -42,7 +42,7 @@ python src/main.py
 ```bash
 ssh mcp2
 cd ~/projects/pathpilot/main
-../venv/bin/python src/main.py
+../venv-lg1/bin/python src/main.py
 # 或使用便捷脚本
 ~/projects/pathpilot/run-main.sh src/main.py
 ```
@@ -207,7 +207,7 @@ cd ~/projects/pathpilot/pp-cdx
 **激活虚拟环境**：
 
 ```bash
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 ```
 
 **启动程序**：
@@ -270,7 +270,7 @@ script logs/test_sessions/test_$(date +%Y%m%d_%H%M%S).log
 
 # 然后进行正常的测试流程
 cd ~/projects/pathpilot/pp-cdx
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 python src/main.py
 
 # 输入测试用例...

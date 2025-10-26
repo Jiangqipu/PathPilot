@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "backend": "sqlite",
+  "namespace": "pathpilot",
+  "sqlite": {
+    "path": "storage/checkpoints/pathpilot.sqlite3",
+    "pragmas": {
+      "journal_mode": "WAL",
+      "synchronous": "NORMAL"
+    }
+  }
+}

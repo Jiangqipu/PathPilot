@@ -17,7 +17,7 @@ class CommandMetadata:
 class CommandRegistry:
     """Centralised registry for command metadata loaded from configuration."""
 
-    _CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "tool_commands.json"
+    _CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "tool_commands.json"
 
     def __init__(self) -> None:
         self._commands: Dict[str, CommandMetadata] = {}

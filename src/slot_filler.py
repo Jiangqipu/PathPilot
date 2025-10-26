@@ -241,6 +241,7 @@ class SlotFiller:
                 self._coerce_station_slot(station_codes, key)
 
         plan: List[Dict[str, Any]] = []
+        plan_defaults = self._rules.plan_defaults()
 
         if slots.get('origin_city'):
             sanitized_origin = self._sanitize_city_field(slots['origin_city'])
@@ -267,10 +268,19 @@ class SlotFiller:
         if category == 'weather':
             city = slots.get('city') or slots.get('location') or slots.get('destination_city')
             if city:
+                weather_cfg = plan_defaults.get('weather') if isinstance(plan_defaults, dict) else {}
+                tool = weather_cfg.get('tool') if isinstance(weather_cfg, dict) else None
+                priority = weather_cfg.get('priority') if isinstance(weather_cfg, dict) else None
+                tool_name = tool if isinstance(tool, str) and tool else 'amap__maps_weather'
+                try:
+                    priority_value = float(priority)
+                except (TypeError, ValueError):
+                    priority_value = 5.0
                 plan.append(self._plan_item(
-                    tool='amap__maps_weather',
+                    tool=tool_name,
                     args={'city': city},
-                    priority=5.0,
+                    priority=priority_value,
+                    metadata={'type': 'weather'}
                 ))
             return plan
 
