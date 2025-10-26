@@ -58,3 +58,15 @@ def test_store_mode_puts_event(tmp_path):
     assert "plan_created" in key
     assert value["event"]["type"] == "plan_created"
     assert value["environment"] == "test"
+
+
+def test_record_model_decision(tmp_path):
+    log_path = tmp_path / "telemetry.json"
+    recorder = TelemetryRecorder(path=log_path)
+    recorder.record_model_decision(
+        "conv-2",
+        {"applied": True, "previous": "deepseek-chat", "current": "deepseek-reasoner"},
+    )
+    stored = json.loads(log_path.read_text(encoding="utf-8"))
+    assert "model_decisions" in stored
+    assert stored["model_decisions"][0]["detail"]["current"] == "deepseek-reasoner"

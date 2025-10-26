@@ -17,9 +17,19 @@
   - `plan_changed`/`concurrency_changed`
   - `max_parallel`：并发上限调整 `{"previous":8,"current":8}`
   - `promoted`/`deferred`：优先级调整的工具列表
-  - `notes`：LLM 给出的提示
+- `notes`：LLM 给出的提示
   - `signature`：用于节流的计划签名
   - `pending_tools`、`failed_tools`
+
+### model_decisions
+
+- `conversation_id`：对话标识
+- `timestamp`：UTC 时间戳（ISO8601）
+- `detail`：
+  - `applied`：是否触发模型切换
+  - `previous` / `current`：切换前后模型名称
+  - `reason`：切换说明（规则命中、默认回退等）
+  - `category` / `features`：对应意图分类与特征，便于后续分析
 
 ### runs / plan_trace / tool_usage
 

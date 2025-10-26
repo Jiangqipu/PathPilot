@@ -54,6 +54,24 @@ LangGraph 会在每轮 `intent_analysis` / `subgraph_orchestrator` 前自动刷�
 ```
 
 5. 与遥测结合：可在 `TelemetryRecorder` 中追加当前配置快照，用于排查运行状态。
+6. 模型策略可通过 `model_policy.rules` 配置；例如将含 `transit` 特征的 `travel_itinerary` 切换到 `deepseek-reasoner`：
+
+```json
+{
+  "model_policy": {
+    "rules": [
+      {
+        "category": "travel_itinerary",
+        "features": ["transit"],
+        "model": "deepseek-reasoner",
+        "reason": "跨城出行启用推理模型"
+      }
+    ]
+  }
+}
+```
+
+`model_selection_node` 会在切换时输出 `[模型路由]` 日志，并将决策写入遥测 `model_decisions`。
 
 ## 常见问题
 - **刷新频率**：默认 2 秒，可通过 `refresh_interval` 调整；对实时性要求高的配置可设置更小值。

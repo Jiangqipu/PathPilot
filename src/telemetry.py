@@ -26,6 +26,7 @@ class TelemetryRecorder:
             "runs": [],
             "plan_trace": [],
             "plan_critic": [],
+            "model_decisions": [],
         }
         self.sdk_config = self._load_sdk_config()
         self._sdk_client_factory = sdk_client_factory
@@ -43,6 +44,7 @@ class TelemetryRecorder:
                     self.data.setdefault("runs", [])
                     self.data.setdefault("plan_trace", [])
                     self.data.setdefault("plan_critic", [])
+                    self.data.setdefault("model_decisions", [])
             except json.JSONDecodeError:
                 pass
 
@@ -134,6 +136,16 @@ class TelemetryRecorder:
         self._flush()
         self._maybe_send_sdk({"type": "plan_critic", "conversation_id": conversation_id, "payload": entry})
 
+    def record_model_decision(self, conversation_id: str, detail: Dict[str, Any]) -> None:
+        entry = {
+            "conversation_id": conversation_id,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "detail": detail,
+        }
+        self.data.setdefault("model_decisions", []).append(entry)
+        self._flush()
+        self._maybe_send_sdk({"type": "model_decision", "conversation_id": conversation_id, "payload": entry})
+
     def record_execution(self, results: Iterable[Dict[str, Any]]) -> None:
         for result in results:
             tool_name = result.get("tool")
@@ -197,6 +209,7 @@ class TelemetryRecorder:
             "runs_recorded": len(self.data.get("runs", [])),
             "plan_trace_records": len(self.data.get("plan_trace", [])),
             "plan_critic_records": len(self.data.get("plan_critic", [])),
+            "model_decision_records": len(self.data.get("model_decisions", [])),
         }
 
     def _maybe_send_sdk(self, event: Dict[str, Any]) -> None:

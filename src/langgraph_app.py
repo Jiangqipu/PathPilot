@@ -1011,12 +1011,34 @@ class LangGraphApp:
         }
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
+        queue = config.get("configurable", {}).get("update_queue") if config else None
         analysis = state.get("analysis") or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
+        features = []
+        if isinstance(analysis, dict):
+            raw_features = analysis.get("features")
+            if isinstance(raw_features, list):
+                features = [str(item) for item in raw_features if isinstance(item, str)]
+        decision = self.model_policy.select_model(category, features, self.llm_manager)
         if category:
-            self.model_policy.apply(category, self.llm_manager)
+            reason = decision.reason or f"类别 {category} 使用 {decision.new_model}"
         else:
-            self.model_policy.ensure_default(self.llm_manager)
+            reason = decision.reason or "保持默认模型"
+        conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
+        if decision.applied and reason:
+            await self._log_update("log", f"  -> [模型路由] {reason}", queue)
+        self.telemetry_recorder.record_model_decision(
+            conversation_id,
+            {
+                "applied": decision.applied,
+                "previous": decision.previous_model,
+                "current": decision.new_model,
+                "reason": reason,
+                "category": category,
+                "features": features or None,
+            },
+        )
         return {}
 
     def _sorted_tools_for_llm(self, category: Optional[str]) -> List[Dict[str, Any]]:
