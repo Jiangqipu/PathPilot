@@ -11,7 +11,7 @@
   },
   "detail": {
     "enabled": true,
-    "top_n": 3
+    "top_n": 2
   },
   "direction": {
     "precheck": {

@@ -1,0 +1,15 @@
+{
+  "default_model": "deepseek-chat",
+  "task_models": {
+    "travel_itinerary": "deepseek-reasoner",
+    "route": "deepseek-chat"
+  },
+  "rules": [
+    {
+      "category": "travel_itinerary",
+      "features": ["transit", "tickets"],
+      "model": "deepseek-reasoner",
+      "reason": "复杂跨城出行启用推理模型"
+    }
+  ]
+}

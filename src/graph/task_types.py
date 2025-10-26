@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, List, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.multi_mcp_manager import MultiMCPManager
@@ -38,6 +38,7 @@ class TaskBuildContext:
     name: str
     analysis: Dict[str, Any]
     session_ctx: Dict[str, Any]
+    plan_snapshot: List[Dict[str, Any]]
     static_config: Dict[str, Any]
     runtime_config: Dict[str, Any]
     mcp_manager: "MultiMCPManager"

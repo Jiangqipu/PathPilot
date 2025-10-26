@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "mode": "http",
+  "api_key_env": "LANGGRAPH_SDK_API_KEY",
+  "endpoint": "https://studio.langgraph.ai/api/v1/telemetry",
+  "url": "https://studio.langgraph.ai/api/v1",
+  "namespace": ["pathpilot", "telemetry"],
+  "index_fields": ["event.type", "event.conversation_id"],
+  "environment": "dev",
+  "timeout": 5.0
+}

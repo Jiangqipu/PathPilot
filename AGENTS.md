@@ -25,10 +25,10 @@
 cd ~/projects/pathpilot/main
 ```
 
-**步骤2：激活虚拟环境**
+**步骤2：激活虚拟环境**（新的共享虚拟环境位于 `~/projects/pathpilot/venv-lg1`）
 
 ```bash
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 ```
 
 **步骤3：启动程序**
@@ -42,7 +42,7 @@ python src/main.py
 ```bash
 ssh mcp2
 cd ~/projects/pathpilot/main
-../venv/bin/python src/main.py
+../venv-lg1/bin/python src/main.py
 # 或使用便捷脚本
 ~/projects/pathpilot/run-main.sh src/main.py
 ```
@@ -207,7 +207,7 @@ cd ~/projects/pathpilot/pp-cdx
 **激活虚拟环境**：
 
 ```bash
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 ```
 
 **启动程序**：
@@ -230,6 +230,8 @@ python src/main.py
 - 观察系统返回的答案
 - 输入 `new` 重置对话上下文（开始新测试）
 - 输入 `quit` 退出程序
+- 若需观察 Plan Critic 与并行调度情况，可在日志中查找 `plan_critique` 阶段输出；若无该阶段说明当前计划无需额外审校。
+- 计划审校结果会同步写入 `logs/telemetry.json` 的 `plan_critic` 节点，可用于后续性能分析或遥测上报。
 
 **测试示例**：
 
@@ -270,7 +272,7 @@ script logs/test_sessions/test_$(date +%Y%m%d_%H%M%S).log
 
 # 然后进行正常的测试流程
 cd ~/projects/pathpilot/pp-cdx
-source ../venv/bin/activate
+source ../venv-lg1/bin/activate
 python src/main.py
 
 # 输入测试用例...
@@ -288,6 +290,8 @@ exit
 - 保存位置：`logs/test_sessions/`
 - 文件名格式：`test_YYYYMMDD_HHMMSS.log`
 - 示例：`test_20250115_143022.log` （2025年1月15日 14:30:22 开始的测试）
+- 遥测日志位于 `logs/telemetry.json`，每次执行结束后会追加工具调用统计与 Plan Critic 结果。
+  - Plan Critic 相关指标记录在 `plan_critic` 节点，包含并发调整、提升/延后任务列表和摘要说明。
 
 **查看测试记录**：
 

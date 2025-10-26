@@ -11,6 +11,7 @@ from src.plan_manager import PlanManager
 from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.multi_mcp_manager import MultiMCPManager
 from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskBuilder
+from src.graph.subgraphs import TaskSubgraphRunner, TaskSubgraphOutput
 
 
 @dataclass
@@ -20,6 +21,7 @@ class TaskDefinition:
     config: Dict[str, Any]
     cfg_key: str
     enabled: bool = True
+    runner: Optional[TaskSubgraphRunner] = None
 
 
 class ParallelDomainOrchestrator:
@@ -41,6 +43,7 @@ class ParallelDomainOrchestrator:
         self._tool_runtime = tool_runtime
         self._plan_manager = plan_manager
         self._task_definitions = self._load_task_definitions()
+        self._initialize_subgraphs()
 
     async def run(
         self,
@@ -57,7 +60,7 @@ class ParallelDomainOrchestrator:
         logs: List[str] = []
         plan_contributions: List[Dict[str, Any]] = []
 
-        tasks: List[asyncio.Task[DomainTaskResult]] = []
+        subgraph_tasks: List[asyncio.Task[TaskSubgraphOutput]] = []
         for spec in self._task_definitions:
             if not spec.enabled:
                 continue
@@ -65,33 +68,41 @@ class ParallelDomainOrchestrator:
             if isinstance(runtime_entry, dict) and runtime_entry.get("enabled", True) is False:
                 continue
             runtime_config = runtime_entry if isinstance(runtime_entry, dict) else {}
+            runner = spec.runner
+            if runner is None:
+                continue
+            if not self._should_run_subgraph(spec, updated_plan, analysis, merged_session):
+                continue
             context = TaskBuildContext(
                 name=spec.name,
                 analysis=analysis,
                 session_ctx=merged_session,
+                plan_snapshot=list(updated_plan),
                 static_config=spec.config,
                 runtime_config=runtime_config,
                 mcp_manager=self._mcp_manager,
                 tool_runtime=self._tool_runtime,
                 plan_manager=self._plan_manager,
             )
-            coroutine = spec.builder(context)
-            if coroutine is None:
-                continue
-            tasks.append(asyncio.create_task(coroutine))
+            subgraph_tasks.append(asyncio.create_task(runner.run(context)))
 
-        if not tasks:
+        if not subgraph_tasks:
             return updated_plan, merged_session, outputs, logs, plan_contributions
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*subgraph_tasks, return_exceptions=True)
 
-        for res in results:
-            if isinstance(res, Exception):
-                logs.append(f"  -> 子图执行异常: {res!r}")
+        for item in results:
+            if isinstance(item, Exception):
+                logs.append(f"  -> 子图执行异常: {item!r}")
                 continue
-            if res is None:
+            if not isinstance(item, TaskSubgraphOutput):
                 continue
-            logs.extend(res.logs)
+
+            logs.extend(item.logs)
+            if item.result is None:
+                continue
+
+            res = item.result
             if res.session_patch:
                 merged_session.update(res.session_patch)
             if res.payload:
@@ -118,6 +129,7 @@ class ParallelDomainOrchestrator:
         analysis: Dict[str, Any],
         session_ctx: Dict[str, Any],
         runtime_cfg: Optional[Dict[str, Any]] = None,
+        plan_snapshot: Optional[List[Dict[str, Any]]] = None,
     ):
         if spec is None or not spec.enabled:
             return None
@@ -126,6 +138,7 @@ class ParallelDomainOrchestrator:
             name=spec.name,
             analysis=analysis,
             session_ctx=session_ctx,
+            plan_snapshot=list(plan_snapshot or []),
             static_config=spec.config,
             runtime_config=runtime_config,
             mcp_manager=self._mcp_manager,
@@ -164,6 +177,64 @@ class ParallelDomainOrchestrator:
         if not definitions:
             definitions = self._default_task_definitions()
         return definitions
+
+    def _initialize_subgraphs(self) -> None:
+        for spec in self._task_definitions:
+            if spec.runner is None:
+                spec.runner = TaskSubgraphRunner(spec.name, spec.builder)
+
+    def _should_run_subgraph(
+        self,
+        spec: TaskDefinition,
+        plan: List[Dict[str, Any]],
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+    ) -> bool:
+        pending_tools: set[str] = set()
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
+                continue
+            tool_name = item.get("tool")
+            if isinstance(tool_name, str):
+                pending_tools.add(tool_name)
+
+        config_tools: List[str] = []
+        tool_cfg = spec.config.get("tool")
+        if isinstance(tool_cfg, str):
+            config_tools.append(tool_cfg)
+        extra_tools = spec.config.get("tools")
+        if isinstance(extra_tools, list):
+            config_tools.extend(str(t) for t in extra_tools if isinstance(t, str))
+
+        for tool_name in config_tools:
+            if tool_name in pending_tools:
+                return True
+
+        result_type = spec.config.get("result_type") or spec.config.get("type")
+        plan_types_cfg = spec.config.get("plan_types")
+        plan_types: set[str] = set()
+        if isinstance(plan_types_cfg, list):
+            plan_types.update(str(pt) for pt in plan_types_cfg if isinstance(pt, str))
+        if isinstance(result_type, str):
+            plan_types.add(result_type)
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == self._plan_manager.STATUS_SUCCEEDED:
+                continue
+            metadata = item.get("metadata")
+            plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+            if plan_types and plan_type in plan_types:
+                return True
+
+        result_type = None  # avoid stale value usage if not matched
+
+        if spec.config.get("always_on") is True:
+            return True
+
+        return False
 
     def _safe_load_config(self) -> Dict[str, Any]:
         if not self._CONFIG_PATH.exists():

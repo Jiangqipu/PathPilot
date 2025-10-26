@@ -30,6 +30,163 @@ def _norm_city(value: Optional[str]) -> Optional[str]:
     return _normalize_city(value)
 
 
+def _extract_city(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(entry, dict):
+        return None
+    for key in ("city", "cityname", "district", "adname", "pname"):
+        raw = entry.get(key)
+        norm = _normalize_city(raw) if raw else None
+        if norm:
+            return norm
+    return None
+
+
+def _normalize_string_set(values: Any) -> Set[str]:
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, Sequence):
+        return set()
+    normalized: Set[str] = set()
+    for item in values:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                normalized.add(cleaned)
+    return normalized
+
+
+def _select_plan_item(
+    plan_snapshot: Sequence[Dict[str, Any]],
+    plan_types: Set[str],
+    tools: Set[str],
+    allowed_status: Set[str],
+) -> Optional[Dict[str, Any]]:
+    best: Optional[Dict[str, Any]] = None
+    best_score = float("-inf")
+    for item in plan_snapshot or []:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status") or "pending"
+        if allowed_status and status not in allowed_status:
+            continue
+        tool_name = item.get("tool")
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+        if plan_types and plan_type not in plan_types:
+            continue
+        if tools and tool_name not in tools:
+            continue
+        priority = item.get("adjusted_priority", item.get("priority", 0.0))
+        try:
+            score = float(priority or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if best is None or score > best_score:
+            best = item
+            best_score = score
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Generic plan supervisor task
+# ---------------------------------------------------------------------------
+
+
+def build_plan_supervisor_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
+    plan_snapshot = ctx.plan_snapshot or []
+    static_cfg = ctx.static_config or {}
+    runtime_cfg = ctx.runtime_config or {}
+
+    plan_types = _normalize_string_set(runtime_cfg.get("plan_types") or static_cfg.get("plan_types"))
+    tools = _normalize_string_set(runtime_cfg.get("tools") or static_cfg.get("tools"))
+    if not plan_types and not tools:
+        return None
+
+    include_failed = bool(runtime_cfg.get("include_failed", static_cfg.get("include_failed", False)))
+    allowed_status = {ctx.plan_manager.STATUS_PENDING}
+    if include_failed:
+        allowed_status.add(ctx.plan_manager.STATUS_FAILED)
+
+    candidate = _select_plan_item(plan_snapshot, plan_types, tools, allowed_status)
+    if not candidate:
+        return None
+
+    tool_name = candidate.get("tool")
+    if not tool_name:
+        return None
+
+    args = dict(candidate.get("args") or {})
+    metadata = candidate.get("metadata") if isinstance(candidate.get("metadata"), dict) else {}
+    plan_type = metadata.get("type") if isinstance(metadata, dict) else None
+    label = runtime_cfg.get("log_label") or static_cfg.get("log_label") or plan_type or ctx.name
+    session_keys = runtime_cfg.get("session_keys") or static_cfg.get("session_keys") or []
+
+    def _session_patch() -> Dict[str, Any]:
+        patch: Dict[str, Any] = {}
+        if not isinstance(session_keys, Sequence):
+            return patch
+        for key in session_keys:
+            if not isinstance(key, str):
+                continue
+            value = ctx.session_ctx.get(key)
+            if value is not None:
+                patch[key] = value
+        return patch
+
+    async def runner() -> DomainTaskResult:
+        logs: List[str] = [f"--- 🛰️ [子图] {label} ---"]
+        try:
+            server, tool = _split_tool_name(tool_name)
+            arg_preview = ctx.plan_manager._format_args(args)  # type: ignore[attr-defined]
+            logs.append(f"  -> 调用: {tool_name} {arg_preview}")
+            raw = await ctx.mcp_manager.call_tool(server, tool, args)
+            merged = await ctx.tool_runtime.post_process(
+                tool_name,
+                args,
+                raw,
+                ctx.session_ctx,
+                metadata if isinstance(metadata, dict) else {},
+            )
+            payload = merged if isinstance(merged, dict) else {}
+            success = bool(payload.get("success"))
+            logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+            result_metadata = {
+                "type": plan_type or static_cfg.get("result_type") or ctx.name,
+                "source": metadata.get("source") if isinstance(metadata, dict) else None,
+                "subgraph": ctx.name,
+                "priority": candidate.get("priority"),
+            }
+            return DomainTaskResult(
+                name=ctx.name,
+                status="succeeded" if success else "failed",
+                tool=tool_name,
+                args=args,
+                payload=payload,
+                metadata=result_metadata,
+                logs=logs,
+                session_patch=_session_patch(),
+            )
+        except Exception as exc:  # pragma: no cover
+            logs.append(f"  -> 调用失败: {exc!r}")
+            result_metadata = {
+                "type": plan_type or static_cfg.get("result_type") or ctx.name,
+                "source": metadata.get("source") if isinstance(metadata, dict) else None,
+                "subgraph": ctx.name,
+            }
+            return DomainTaskResult(
+                name=ctx.name,
+                status="failed",
+                tool=tool_name,
+                args=args,
+                payload={"success": False, "error": str(exc)},
+                metadata=result_metadata,
+                logs=logs,
+                session_patch=_session_patch(),
+            )
+
+    return runner()
+
+
 # ---------------------------------------------------------------------------
 # Transit task
 # ---------------------------------------------------------------------------
@@ -58,23 +215,128 @@ def build_transit_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
         signal = category in category_hints
 
     geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
-    origin_loc = (geo_cache.get("origin") or {}).get("location") if isinstance(geo_cache, dict) else None
-    dest_loc = (geo_cache.get("destination") or {}).get("location") if isinstance(geo_cache, dict) else None
 
-    if not (signal and origin_loc and dest_loc):
+    def _match_entry(*keys: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not isinstance(geo_cache, dict):
+            return None
+        for key in keys:
+            if isinstance(key, str) and key in geo_cache:
+                entry = geo_cache.get(key)
+                if isinstance(entry, dict):
+                    return entry
         return None
 
+    def _city_by_location(loc: Optional[str]) -> Optional[str]:
+        if not loc or not isinstance(geo_cache, dict):
+            return None
+        for value in geo_cache.values():
+            if isinstance(value, dict) and value.get("location") == loc:
+                city = value.get("city")
+                if city:
+                    return city
+        return None
+
+    origin_entry = geo_cache.get("origin") if isinstance(geo_cache, dict) else {}
+    dest_entry = geo_cache.get("destination") if isinstance(geo_cache, dict) else {}
     slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
-    args: Dict[str, Any] = {
-        "origin": origin_loc,
-        "destination": dest_loc,
-    }
-    origin_city = slots.get("origin_city") or slots.get("city")
-    dest_city = slots.get("destination_city")
-    if origin_city:
-        args["city"] = _normalize_city(origin_city)
-    if dest_city:
-        args["cityd"] = _normalize_city(dest_city)
+    origin_loc = origin_entry.get("location") if isinstance(origin_entry, dict) else None
+    dest_loc = dest_entry.get("location") if isinstance(dest_entry, dict) else None
+    if not origin_entry:
+        origin_entry = _match_entry(slots.get("origin"), slots.get("origin_address"), slots.get("origin_poi"))
+    if not dest_entry:
+        dest_entry = _match_entry(slots.get("destination"), slots.get("destination_address"), slots.get("destination_poi"))
+    if not origin_loc and isinstance(origin_entry, dict):
+        origin_loc = origin_entry.get("location")
+    if not dest_loc and isinstance(dest_entry, dict):
+        dest_loc = dest_entry.get("location")
+    if not origin_loc:
+        origin_loc = slots.get("origin_location") if isinstance(slots.get("origin_location"), str) else None
+    if not dest_loc:
+        dest_loc = slots.get("destination_location") if isinstance(slots.get("destination_location"), str) else None
+
+    if not signal:
+        return None
+
+    origin_city_norm = _normalize_city(slots.get("origin_city") or slots.get("city"))
+    dest_city_norm = _normalize_city(slots.get("destination_city"))
+
+    if not origin_city_norm:
+        origin_city_norm = _extract_city(origin_entry)
+    if not dest_city_norm:
+        dest_city_norm = _extract_city(dest_entry)
+
+    city_candidates: List[tuple[str, str, str, Dict[str, Any]]] = []
+    if isinstance(geo_cache, dict):
+        for key, value in geo_cache.items():
+            if not isinstance(value, dict):
+                continue
+            loc = value.get("location")
+            city_norm = _extract_city(value)
+            if loc and city_norm:
+                city_candidates.append((str(key), city_norm, loc, value))
+
+    if not origin_entry and city_candidates:
+        for key, city_norm, loc, entry in city_candidates:
+            if key in {"origin", "start", "from"}:
+                origin_entry = entry
+                origin_loc = origin_loc or loc
+                origin_city_norm = origin_city_norm or city_norm
+                break
+        if not origin_entry and city_candidates:
+            key, city_norm, loc, entry = city_candidates[0]
+            origin_entry = entry
+            origin_loc = origin_loc or loc
+            origin_city_norm = origin_city_norm or city_norm
+
+    if not dest_entry and city_candidates:
+        for key, city_norm, loc, entry in city_candidates:
+            if key in {"destination", "dest", "to"}:
+                dest_entry = entry
+                dest_loc = dest_loc or loc
+                dest_city_norm = dest_city_norm or city_norm
+                break
+    if not dest_entry and len(city_candidates) >= 2:
+        for key, city_norm, loc, entry in city_candidates:
+            if entry is origin_entry:
+                continue
+            dest_entry = entry
+            dest_loc = dest_loc or loc
+            dest_city_norm = dest_city_norm or city_norm
+            break
+
+    if not origin_city_norm:
+        origin_city_norm = _extract_city(origin_entry)
+    if not dest_city_norm:
+        dest_city_norm = _extract_city(dest_entry)
+
+    if not origin_city_norm and origin_loc:
+        origin_city_norm = _normalize_city(_city_by_location(origin_loc))
+    if not dest_city_norm and dest_loc:
+        dest_city_norm = _normalize_city(_city_by_location(dest_loc))
+
+    if origin_city_norm and dest_city_norm and origin_city_norm != dest_city_norm:
+        try:
+            if isinstance(session_ctx, dict):
+                notes = session_ctx.setdefault("transit_notes", [])
+                if isinstance(notes, list):
+                    message = f"跨城市公交规划已跳过：{origin_city_norm} → {dest_city_norm}"
+                    if message not in notes:
+                        notes.append(message)
+        except Exception:
+            pass
+        return None
+
+    args: Dict[str, Any] = {}
+    if origin_loc:
+        args["origin"] = origin_loc
+    if dest_loc:
+        args["destination"] = dest_loc
+    if not (args.get("origin") and args.get("destination")):
+        return None
+    if origin_city_norm:
+        args["city"] = origin_city_norm
+    if dest_city_norm:
+        args["cityd"] = dest_city_norm
 
     tool_name = static_cfg.get("tool") or "amap__maps_direction_transit_integrated"
     server, tool = _split_tool_name(tool_name)

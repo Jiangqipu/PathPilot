@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from dataclasses import dataclass
+from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from src.domains.base.subgraph import PlanProvider
@@ -29,16 +30,19 @@ class DomainPlanner:
         self._cfg: Dict[str, Any] = {}
         self._domain_specs: Dict[str, _DomainSpec] = {}
         self._template_registry: DomainTemplateRegistry = get_domain_template_registry()
-        self._load_config()
+        base_cfg = self._safe_load_config()
+        if not isinstance(base_cfg.get("domains"), dict) or not base_cfg.get("domains"):
+            base_cfg["domains"] = self._default_domains()
+        self._base_cfg = deepcopy(base_cfg)
+        self._apply_config(deepcopy(self._base_cfg))
 
     # ------------------------------------------------------------------
-    def _load_config(self) -> None:
-        self._cfg = self._safe_load_config()
-        domains_cfg = self._cfg.get("domains")
-        if not isinstance(domains_cfg, dict) or not domains_cfg:
+    def _apply_config(self, cfg: Dict[str, Any]) -> None:
+        self._cfg = cfg
+        domains_cfg = cfg.get("domains") if isinstance(cfg.get("domains"), dict) else {}
+        if not domains_cfg:
             domains_cfg = self._default_domains()
             self._cfg["domains"] = domains_cfg
-
         self._registry.clear()
         self._domain_specs.clear()
         for name, meta in domains_cfg.items():
@@ -50,6 +54,35 @@ class DomainPlanner:
                 continue
             self._domain_specs[name] = spec
             self._registry[name] = provider
+
+    def apply_overrides(self, overrides: Optional[Dict[str, Any]]) -> None:
+        cfg = deepcopy(self._base_cfg)
+        domains_section = cfg.setdefault("domains", {})
+        if not isinstance(domains_section, dict):
+            domains_section = self._default_domains()
+            cfg["domains"] = domains_section
+
+        if overrides and isinstance(overrides, dict):
+            default_priority = overrides.get("default_priority")
+            if isinstance(default_priority, dict):
+                for name, value in default_priority.items():
+                    if name in domains_section and isinstance(value, (int, float)):
+                        domains_section[name]["priority"] = int(value)
+
+            specific = overrides.get("overrides")
+            if isinstance(specific, dict):
+                for name, meta in specific.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    target = domains_section.setdefault(name, {"enabled": True, "priority": 0})
+                    for key, value in meta.items():
+                        target[key] = value
+
+            min_score = overrides.get("min_score")
+            if isinstance(min_score, (int, float)):
+                cfg["min_score"] = float(min_score)
+
+        self._apply_config(cfg)
 
     # ------------------------------------------------------------------
     def _safe_load_config(self) -> Dict[str, Any]:
@@ -211,4 +244,3 @@ class DomainPlanner:
                 entry["metadata"] = metadata
                 plan_items.append(entry)
         return plan_items
-

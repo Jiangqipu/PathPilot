@@ -18,3 +18,5 @@ pm2-*.log
 # Environment variables
 .env
 chroma_db/
+storage/
+!storage/.gitkeep

@@ -28,7 +28,7 @@ async def main_loop(app: LangGraphApp):
             
             # 清空历史记录的指令
             if user_query.lower() in ['new', 'clear', '重置', '新对话']:
-                app.clear_history()
+                await app.clear_history()
                 continue
 
             if not user_query:
@@ -72,6 +72,7 @@ async def main():
         
         llm_manager = None
         mcp_manager = None
+        app: LangGraphApp | None = None
         
         try:
             llm_manager = UnifiedLLMManager()
@@ -99,6 +100,8 @@ async def main():
             traceback.print_exc()
         finally:
             print("\n👋 再见！正在清理所有资源...")
+            if app is not None:
+                await app.shutdown()
             if mcp_manager:
                 await mcp_manager.disconnect_all()
             await asyncio.sleep(0.5)

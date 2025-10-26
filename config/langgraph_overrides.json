@@ -1,0 +1,52 @@
+{
+  "graph": {
+    "recursion_limit": 100
+  },
+  "execution": {
+    "max_parallel_tools": 6,
+    "plan_match_threshold": 0.6
+  },
+  "plan_critic": {
+    "enabled": true,
+    "max_parallel_ceiling": 6,
+    "priority_boost": 1.8,
+    "llm_temperature": 0.15
+  },
+  "stage_groups": {
+    "stagnation_check": {
+      "icon": "🧠",
+      "label": "运行诊断"
+    }
+  },
+  "tool_action_names": {
+    "amap__maps_direction_bicycling": "规划骑行路线",
+    "amap__maps_direction_walking": "规划步行路线"
+  },
+  "domains": {
+    "default_priority": {
+      "location": 115,
+      "geo": 110,
+      "routing": 100,
+      "transit": 95,
+      "hotel": 130,
+      "tickets": 80,
+      "weather": 70
+    },
+    "overrides": {
+      "hotel": {
+        "priority": 95,
+        "enabled": true
+      }
+    }
+  },
+  "model_policy": {
+    "fallback": {
+      "weather": "deepseek-chat",
+      "travel_itinerary": "deepseek-reasoner",
+      "geo": "deepseek-chat"
+    }
+  },
+  "domain_priority": {
+    "geo": 5
+  }
+}

@@ -1,0 +1,359 @@
+{
+  "commands": {
+    "12306__get-current-date": {
+      "label": "查询当前日期",
+      "description": "获取当前日期字符串，用于后续票务等时间计算",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "current_date",
+          "arguments": {}
+        }
+      ]
+    },
+    "12306__get-station-code-of-citys": {
+      "label": "查询城市火车站代码",
+      "description": "根据城市名称查询主要火车站电报码",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "citys": {
+            "type": "string",
+            "description": "城市名称，支持使用 '|' 分隔的多个城市"
+          },
+          "format": {
+            "type": "string",
+            "description": "响应格式，默认 text，可选 text、json"
+          }
+        },
+        "required": ["citys"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "lookup_zz",
+          "arguments": {
+            "citys": "郑州"
+          }
+        }
+      ]
+    },
+    "12306__get-stations-code-in-city": {
+      "label": "查询城市所有火车站",
+      "description": "列出指定城市所有火车站信息",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "目标城市名称"
+          }
+        },
+        "required": ["city"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "list_qf",
+          "arguments": {
+            "city": "曲阜"
+          }
+        }
+      ]
+    },
+    "12306__get-station-code-by-names": {
+      "label": "查询具体火车站代码",
+      "description": "根据车站名称获取电报码",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stationNames": {
+            "type": "string",
+            "description": "车站名称，支持使用 '|' 分隔的多个名称"
+          }
+        },
+        "required": ["stationNames"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "lookup_qf_station",
+          "arguments": {
+            "stationNames": "曲阜"
+          }
+        }
+      ]
+    },
+    "12306__get-tickets": {
+      "label": "查询火车票",
+      "description": "根据出发和到达站及日期查询列车余票信息",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "出发日期，格式 yyyy-MM-dd"
+          },
+          "fromStation": {
+            "type": "string",
+            "description": "出发站电报码"
+          },
+          "toStation": {
+            "type": "string",
+            "description": "到达站电报码"
+          },
+          "earliestStartTime": {
+            "type": "number",
+            "description": "最早出发时间 (0-24)"
+          },
+          "latestStartTime": {
+            "type": "number",
+            "description": "最晚出发时间 (0-24)"
+          },
+          "limitedNum": {
+            "type": "integer",
+            "description": "返回的列车数量上限"
+          },
+          "sortFlag": {
+            "type": "string",
+            "description": "排序方式，可选 startTime、arriveTime、duration"
+          },
+          "sortReverse": {
+            "type": "boolean",
+            "description": "是否逆序排列"
+          },
+          "trainFilterFlags": {
+            "type": "string",
+            "description": "车次类型筛选，组合使用如 G|D"
+          },
+          "format": {
+            "type": "string",
+            "description": "响应格式，默认 text，可选 text、csv、json"
+          }
+        },
+        "required": ["date", "fromStation", "toStation"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "tickets_qf",
+          "arguments": {
+            "date": "2025-10-27",
+            "fromStation": "ZAF",
+            "toStation": "QAK"
+          }
+        }
+      ]
+    },
+    "amap__maps_weather": {
+      "label": "查询天气",
+      "description": "获取指定城市的天气预报",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "城市名称，可使用区县名"
+          }
+        },
+        "required": ["city"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "weather_qf",
+          "arguments": {
+            "city": "曲阜"
+          }
+        }
+      ]
+    },
+    "amap__maps_geo": {
+      "label": "解析地理位置",
+      "description": "将地址转换为经纬度坐标",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "完整的地址或地点名称"
+          },
+          "city": {
+            "type": "string",
+            "description": "可选的城市限定，用于提高精度"
+          }
+        },
+        "required": ["address"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "geo_press",
+          "arguments": {
+            "address": "河南日报报业大厦",
+            "city": "郑州"
+          }
+        }
+      ]
+    },
+    "amap__maps_text_search": {
+      "label": "搜索地点信息",
+      "description": "根据关键词搜索POI信息，可指定城市限制",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "keywords": {
+            "type": "string",
+            "description": "搜索关键词或地点名称"
+          },
+          "city": {
+            "type": "string",
+            "description": "可选的城市限定"
+          },
+          "citylimit": {
+            "type": "boolean",
+            "description": "是否限制在指定城市内搜索"
+          }
+        },
+        "required": ["keywords"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "search_poi",
+          "arguments": {
+            "keywords": "曲阜三孔景区",
+            "city": "曲阜",
+            "citylimit": true
+          }
+        }
+      ]
+    },
+    "amap__maps_around_search": {
+      "label": "搜索周边地点",
+      "description": "在指定坐标附近搜索相关POI",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "keywords": {
+            "type": "string",
+            "description": "目标设施关键词"
+          },
+          "location": {
+            "type": "string",
+            "description": "圆心坐标，经纬度格式 'lon,lat'"
+          },
+          "radius": {
+            "type": "string",
+            "description": "搜索半径，单位米"
+          }
+        },
+        "required": ["keywords"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "search_pool_hotels",
+          "arguments": {
+            "keywords": "酒店 游泳池",
+            "location": "116.994196,35.608196",
+            "radius": "2500"
+          }
+        }
+      ]
+    },
+    "amap__maps_search_detail": {
+      "label": "获取地点详情",
+      "description": "根据POI id 获取详细信息",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "POI 唯一标识"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "detail_jw",
+          "arguments": {
+            "id": "B0FFKIV63J"
+          }
+        }
+      ]
+    },
+    "amap__maps_direction_driving": {
+      "label": "规划驾车路线",
+      "description": "规划两点之间的驾驶路线",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "origin": {
+            "type": "string",
+            "description": "起点坐标，经纬度格式 'lon,lat'"
+          },
+          "destination": {
+            "type": "string",
+            "description": "终点坐标，经纬度格式 'lon,lat'"
+          }
+        },
+        "required": ["origin", "destination"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "drive_route",
+          "arguments": {
+            "origin": "113.696194,34.787462",
+            "destination": "113.771800,34.758600"
+          }
+        }
+      ]
+    },
+    "amap__maps_direction_transit_integrated": {
+      "label": "规划公共交通路线",
+      "description": "规划公共交通组合路线，可同时返回多种方案",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "origin": {
+            "type": "string",
+            "description": "起点坐标，经纬度格式 'lon,lat'"
+          },
+          "destination": {
+            "type": "string",
+            "description": "终点坐标，经纬度格式 'lon,lat'"
+          },
+          "city": {
+            "type": "string",
+            "description": "起点所在城市"
+          },
+          "cityd": {
+            "type": "string",
+            "description": "目的地所在城市"
+          }
+        },
+        "required": ["origin", "destination", "city", "cityd"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "transit_route",
+          "arguments": {
+            "origin": "113.696194,34.787462",
+            "destination": "113.771800,34.758600",
+            "city": "郑州",
+            "cityd": "郑州"
+          }
+        }
+      ]
+    }
+  }
+}

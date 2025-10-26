@@ -5,6 +5,8 @@ import asyncio
 import traceback
 import re
 import time
+import uuid
+from pathlib import Path
 from collections import Counter
 from dataclasses import asdict
 from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
@@ -19,7 +21,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
-from src.slot_filler import SlotFiller
+from src.slot_filler import SlotFiller, SlotAnalysis
 from src.strategy_store import StrategyStore
 from src.telemetry import TelemetryRecorder
 from src.batch_processing_enhancer import BatchProcessingEnhancer
@@ -33,19 +35,47 @@ from src.domain_template_registry import get_domain_template_registry
 from src.tool_strategy_registry import get_tool_strategy_registry
 from src.context_resolver import ContextResolver
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
+from src.graph.critics import PlanCritic
 from src.progress_reporter import ProgressReporter
+from src.configuration import get_config_loader
+from src.commands import CommandRegistry
+from src.persistence import CheckpointManager
 from src.state_models import SessionContext
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
 
-TOOL_ACTION_NAMES: Dict[str, str] = {}
+DEFAULT_TOOL_ACTION_NAMES: Dict[str, str] = {
+    "12306__get-current-date": "查询当前日期",
+    "12306__get-station-code-of-citys": "查询城市火车站代码",
+    "12306__get-stations-code-in-city": "查询城市所有火车站",
+    "12306__get-station-code-by-names": "查询具体火车站代码",
+    "12306__get-tickets": "查询火车票",
+    "amap__maps_weather": "查询天气",
+    "amap__maps_geo": "解析地理位置",
+    "amap__maps_text_search": "搜索地点信息",
+    "amap__maps_around_search": "搜索周边地点",
+    "amap__maps_search_detail": "获取地点详情",
+    "amap__maps_direction_driving": "规划驾车路线",
+    "amap__maps_direction_transit_integrated": "规划公共交通路线",
+}
 
-STAGE_GROUPS: Dict[str, Tuple[str, str]] = {}
+STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
+    "query_received": ("🧭", "理解需求"),
+    "intent_analysis": ("🧭", "理解需求"),
+    "plan_ready": ("🛠️", "构建计划"),
+    "plan_critique": ("🛠️", "构建计划"),
+    "tool_execution": ("⚡", "执行验证"),
+    "validation": ("⚡", "执行验证"),
+    "finalizing": ("🧾", "整理输出"),
+    "completed": ("🧾", "整理输出"),
+}
+
+LANGGRAPH_OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "config" / "langgraph_overrides.json"
 
 # 状态定义增加一个字段用于传递停滞原因
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     messages: Annotated[list, add_messages]
     last_tool_signature: Optional[str]
     consecutive_failures: int
@@ -64,6 +94,9 @@ class AgentState(TypedDict):
     subgraph_outputs: Dict[str, Any]
     cycle_start_time: Optional[float]
     cycle_count: int
+    progress_events: List[Dict[str, Any]]
+    checkpoint_token: Optional[str]
+    plan_critic_notes: List[str]
 
 class LangGraphApp:
     PLAN_PROGRESS_LABELS = {
@@ -105,10 +138,32 @@ class LangGraphApp:
         self.plan_type_overrides = merged_overrides
         self.template_registry = template_registry
         self.progress_config = self._load_progress_config()
+        self.command_registry = CommandRegistry()
+        self.plan_critic = PlanCritic(self.llm_manager, self.plan_manager, self.command_registry)
         self.progress_reporter = ProgressReporter(self.progress_config)
         self.stage_groups = dict(STAGE_GROUPS)
-        self.tool_action_names = dict(TOOL_ACTION_NAMES)
+        self.tool_action_overrides: Dict[str, str] = dict(DEFAULT_TOOL_ACTION_NAMES)
         self.plan_match_threshold = 0.6
+        # 默认并发上限（可通过配置覆盖）
+        self.max_parallel_tools: Optional[int] = 8
+        self.graph_recursion_limit = 80
+
+        self.config_loader = get_config_loader()
+        self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
+        self.plan_critic_enabled = True
+        self._baseline_plan_critic_enabled = True
+        self._baseline_plan_critic_config = {
+            "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
+            "priority_boost": self.plan_critic.priority_boost,
+            "llm_temperature": self.plan_critic.llm_temperature,
+        }
+
+        self.checkpoint_manager = CheckpointManager()
+        self.current_thread_id: str = self._new_thread_id()
+        self.checkpoint_namespace: Optional[str] = (
+            self.checkpoint_manager.namespace if self.checkpoint_manager.enabled else None
+        )
+        self.last_checkpoint_token: Optional[str] = None
 
         stage_overrides = self.progress_config.get("stage_groups")
         if isinstance(stage_overrides, dict):
@@ -124,12 +179,13 @@ class LangGraphApp:
         tool_overrides = self.progress_config.get("tool_action_names")
         if isinstance(tool_overrides, dict):
             for key, value in tool_overrides.items():
-                self.tool_action_names[str(key)] = str(value)
+                if isinstance(key, str) and isinstance(value, str):
+                    self.tool_action_overrides[key] = value
 
         self.plugins_initialized = False
         self.session_context_model = SessionContext()
         self.session_context: Dict[str, Dict[str, Any]] = self.session_context_model.unwrap()
-        self.graph = self._build_graph()
+        self.graph = None
         self.conversation_history: List[BaseMessage] = []
         self.last_query: str = ""
         self.last_run_telemetry: Dict[str, Any] = {}
@@ -138,12 +194,12 @@ class LangGraphApp:
         self._last_plan_overview_stage: Optional[str] = None
         self._last_hint_signature: Optional[str] = None
         self._last_domain_supp_sig: Optional[str] = None
-        # 默认并发上限（可通过实例属性覆盖）
-        self.max_parallel_tools: Optional[int] = 8
         # 路由日志：避免重复打印相同的 Human 内容
         self._last_router_human_sig: Optional[str] = None
         # 记录最近输出的宏阶段，避免重复打印
         self._last_progress_macro: Optional[str] = None
+        # 记录上一次 Plan Critic 评估的计划签名，避免重复执行
+        self._last_plan_critic_signature: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -157,6 +213,19 @@ class LangGraphApp:
             # 出错时安全回退为禁用态（空配置）
             self.prefetch_cfg = {}
 
+        # 记录覆盖前的基线
+        self._baseline_stage_groups = dict(self.stage_groups)
+        self._baseline_plan_type_labels = dict(self.plan_type_labels)
+        self._baseline_plan_type_overrides = dict(self.plan_type_overrides)
+        self._baseline_tool_action_overrides = dict(self.tool_action_overrides)
+        self._base_plan_match_threshold = self.plan_match_threshold
+
+        # 根据配置覆盖默认执行参数与标签设定
+        initial_overrides = self.config_loader.get("langgraph_overrides")
+        self._apply_overrides(initial_overrides)
+        self._overrides_signature = self._config_signature(initial_overrides)
+        self._baseline_max_parallel = self.max_parallel_tools
+
     def _load_progress_config(self) -> Dict[str, Any]:
         cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config', 'progress_config.json'))
         if os.path.exists(cfg_path):
@@ -168,7 +237,146 @@ class LangGraphApp:
             except Exception:
                 pass
         return {}
-    def clear_history(self):
+
+    def _apply_overrides(self, overrides: Optional[Dict[str, Any]]) -> None:
+        payload = overrides if isinstance(overrides, dict) else {}
+
+        # Reset to baselines before应用
+        self.stage_groups = dict(self._baseline_stage_groups)
+        self.plan_type_labels = dict(self._baseline_plan_type_labels)
+        self.plan_type_overrides = dict(self._baseline_plan_type_overrides)
+        self.tool_action_overrides = dict(self._baseline_tool_action_overrides)
+        self.plan_match_threshold = self._base_plan_match_threshold
+
+        # 重置 Plan Critic 状态至基线
+        self.plan_critic_enabled = self._baseline_plan_critic_enabled
+        self.plan_critic.apply_overrides(
+            None,
+            defaults=self._baseline_plan_critic_config,
+        )
+
+        # 执行参数
+        exec_cfg = payload.get('execution') if isinstance(payload.get('execution'), dict) else None
+        if isinstance(exec_cfg, dict):
+            plan_threshold = exec_cfg.get('plan_match_threshold')
+            if isinstance(plan_threshold, (int, float)):
+                self.plan_match_threshold = max(0.0, min(float(plan_threshold), 1.0))
+
+            if 'max_parallel_tools' in exec_cfg:
+                max_parallel = exec_cfg.get('max_parallel_tools')
+                if isinstance(max_parallel, int):
+                    self.max_parallel_tools = max(1, max_parallel)
+                    self._baseline_max_parallel = self.max_parallel_tools
+                elif max_parallel is None:
+                    self.max_parallel_tools = None
+                    self._baseline_max_parallel = None
+            if 'plan_critic_enabled' in exec_cfg:
+                self.plan_critic_enabled = bool(exec_cfg.get('plan_critic_enabled'))
+
+        graph_cfg = payload.get('graph') if isinstance(payload.get('graph'), dict) else None
+        if isinstance(graph_cfg, dict):
+            rec_limit = graph_cfg.get('recursion_limit')
+            if isinstance(rec_limit, int) and rec_limit > 0:
+                self.graph_recursion_limit = rec_limit
+
+        tool_aliases = payload.get('tool_action_names') if isinstance(payload.get('tool_action_names'), dict) else None
+        if isinstance(tool_aliases, dict):
+            for key, value in tool_aliases.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self.tool_action_overrides[key] = value
+
+        if payload.get('refresh_command_registry') is True:
+            self.command_registry.refresh()
+
+        stage_cfg = payload.get('stage_groups') if isinstance(payload.get('stage_groups'), dict) else None
+        if isinstance(stage_cfg, dict):
+            for key, value in stage_cfg.items():
+                icon = label = None
+                if isinstance(value, dict):
+                    icon = value.get('icon')
+                    label = value.get('label')
+                elif isinstance(value, (list, tuple)) and len(value) == 2:
+                    icon, label = value
+                if isinstance(key, str) and isinstance(icon, str) and isinstance(label, str):
+                    self.stage_groups[key] = (icon, label)
+
+        plan_labels = payload.get('plan_progress_labels') if isinstance(payload.get('plan_progress_labels'), dict) else None
+        if isinstance(plan_labels, dict):
+            for key, value in plan_labels.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self.plan_type_labels[key] = value
+
+        plan_overrides = payload.get('plan_type_overrides') if isinstance(payload.get('plan_type_overrides'), dict) else None
+        if isinstance(plan_overrides, dict):
+            for key, value in plan_overrides.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self.plan_type_overrides[key] = value
+
+        plan_critic_cfg = payload.get('plan_critic') if isinstance(payload.get('plan_critic'), dict) else None
+        self.plan_critic.apply_overrides(
+            plan_critic_cfg,
+            defaults=self._baseline_plan_critic_config,
+        )
+        if isinstance(plan_critic_cfg, dict) and "enabled" in plan_critic_cfg:
+            self.plan_critic_enabled = bool(plan_critic_cfg["enabled"])
+        self._baseline_plan_critic_config = {
+            "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
+            "priority_boost": self.plan_critic.priority_boost,
+            "llm_temperature": self.plan_critic.llm_temperature,
+        }
+        self._baseline_plan_critic_enabled = self.plan_critic_enabled
+
+        self.domain_planner.apply_overrides(payload.get('domains'))
+        self.model_policy.apply_overrides(payload.get('model_policy'))
+
+    def _config_signature(self, payload: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not payload:
+            return None
+        try:
+            return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        except TypeError:
+            return None
+
+    def _maybe_refresh_overrides(self) -> None:
+        overrides = self.config_loader.get("langgraph_overrides")
+        signature = self._config_signature(overrides)
+        if signature != self._overrides_signature:
+            self._apply_overrides(overrides)
+            self._overrides_signature = signature
+
+    def _apply_llm_overlay(self, analysis: SlotAnalysis, overlay: Dict[str, Any]) -> SlotAnalysis:
+        if not isinstance(overlay, dict):
+            return analysis
+        category = overlay.get("category")
+        if isinstance(category, str) and category:
+            analysis.category = category
+        slots = overlay.get("slots")
+        if isinstance(slots, dict):
+            for key, value in slots.items():
+                if key and value is not None:
+                    analysis.slots[key] = value
+        confidence = overlay.get("confidence")
+        if isinstance(confidence, (int, float)):
+            analysis.slots["llm_confidence"] = float(confidence)
+        tasks = overlay.get("tasks")
+        if isinstance(tasks, list) and tasks:
+            analysis.slots["llm_tasks"] = tasks
+        features = overlay.get("features")
+        if isinstance(features, list):
+            existing = {str(item) for item in analysis.features}
+            for feature in features:
+                text = str(feature)
+                if text and text not in existing:
+                    analysis.features.append(text)
+                    existing.add(text)
+        return analysis
+    async def clear_history(self):
+        if self.checkpoint_manager.enabled:
+            try:
+                await self.checkpoint_manager.areset_thread(self.current_thread_id)
+            except Exception:
+                pass
+        self.current_thread_id = self._new_thread_id()
         self.conversation_history = []
         self.last_run_telemetry = {}
         self.runtime_tool_cache = {}
@@ -179,6 +387,9 @@ class LangGraphApp:
         self._last_router_human_sig = None
         self.progress_reporter.reset("")
         self._last_progress_macro = None
+        self.last_checkpoint_token = None
+        self.max_parallel_tools = getattr(self, "_baseline_max_parallel", self.max_parallel_tools)
+        self._last_plan_critic_signature = None
 
     def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
         try:
@@ -237,7 +448,19 @@ class LangGraphApp:
     def reset_progress_log_context(self) -> None:
         self._last_progress_macro = None
 
-    
+    def _new_thread_id(self) -> str:
+        return uuid.uuid4().hex
+
+    async def shutdown(self) -> None:
+        await self.checkpoint_manager.aclose()
+
+    async def _ensure_graph(self):
+        if self.graph is None:
+            await self.checkpoint_manager.setup()
+            self.graph = self._build_graph()
+        return self.graph
+
+
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("intent_analysis", self.intent_analysis_node)
@@ -259,7 +482,8 @@ class LangGraphApp:
         workflow.add_edge("executor", "validator")
         workflow.add_edge("validator", "stagnation_check")
         workflow.add_conditional_edges("stagnation_check", self.check_for_stagnation, {"continue": "subgraph_orchestrator", "stagnate": END})
-        return workflow.compile()
+        checkpointer = self.checkpoint_manager.saver if self.checkpoint_manager.enabled else None
+        return workflow.compile(checkpointer=checkpointer)
 
     
     async def _record_progress_event(
@@ -366,6 +590,24 @@ class LangGraphApp:
             return None
         return tool_name if '__' in tool_name else tool_name.replace('.', '__')
 
+    def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        candidate = value.strip()
+        if not candidate:
+            return None
+        normalizer = getattr(self.tool_runtime, "normalize_city_value", None)
+        if callable(normalizer):
+            try:
+                normalized = normalizer(candidate)
+                if normalized:
+                    return normalized
+            except Exception:
+                pass
+        if candidate.endswith("市") and len(candidate) > 1:
+            candidate = candidate[:-1]
+        return candidate or None
+
     def _describe_tool_action(
         self,
         tool_name: Optional[str],
@@ -426,9 +668,12 @@ class LangGraphApp:
             if isinstance(keyword, str) and keyword.strip():
                 return f"搜索周边的 {keyword.strip()}"
             return "搜索周边地点"
-        fallback = self.tool_action_names.get(normalized)
-        if fallback:
-            return fallback
+        override_label = self._tool_label(normalized)
+        if override_label:
+            return override_label
+        description = self.command_registry.description(normalized)
+        if description:
+            return description
         dot_name = normalized.replace('__', '.') if normalized else None
         plan_type = None
         if dot_name:
@@ -497,6 +742,7 @@ class LangGraphApp:
 
 
     async def intent_analysis_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
         if state.get('analysis') and state.get('plan_shared'):
             return {}
         queue = config.get('configurable', {}).get('update_queue') if config else None
@@ -664,6 +910,7 @@ class LangGraphApp:
         }
 
     async def subgraph_orchestrator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
         queue = config.get("configurable", {}).get("update_queue") if config else None
         analysis = state.get("analysis") or {}
         if not isinstance(analysis, dict):
@@ -671,7 +918,9 @@ class LangGraphApp:
         session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
         plan_snapshot = list(state.get("plan", []))
         cfg = getattr(self, "prefetch_cfg", {}) or {}
+        domain_started_at = time.perf_counter()
         updated_plan, merged_session, outputs, logs, plan_contrib = await self.domain_runner.run(analysis, plan_snapshot, session_ctx, cfg)
+        domain_duration = time.perf_counter() - domain_started_at
         for line in logs:
             if line:
                 await self._log_update("log", line, queue)
@@ -679,6 +928,156 @@ class LangGraphApp:
         for key, value in outputs.items():
             if value is not None:
                 subgraph_outputs[key] = value
+        conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
+        self.telemetry_recorder.record_plan_state(
+            conversation_id,
+            "domain_runtime",
+            {
+                "duration": round(domain_duration, 3),
+                "pending": sum(
+                    1
+                    for item in updated_plan
+                    if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING
+                ),
+            },
+        )
+        critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
+        critic_detail: Dict[str, Any] = {}
+        decision = None
+        if self.plan_critic_enabled and self.plan_critic and updated_plan:
+            needs_critic = any(
+                isinstance(item, dict)
+                and item.get("status") in {self.plan_manager.STATUS_PENDING, self.plan_manager.STATUS_FAILED}
+                for item in updated_plan
+            )
+            pending_count = sum(
+                1
+                for item in updated_plan
+                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING
+            )
+            if pending_count <= 1:
+                needs_critic = False
+            elif (
+                self.max_parallel_tools is not None
+                and self.plan_critic.max_parallel_ceiling is not None
+                and self.max_parallel_tools >= self.plan_critic.max_parallel_ceiling
+                and pending_count <= 2
+            ):
+                needs_critic = False
+            if needs_critic:
+                signature = self._plan_critic_signature(updated_plan)
+                if signature != self._last_plan_critic_signature:
+                    try:
+                        critic_started_at = time.perf_counter()
+                        decision = await self.plan_critic.evaluate(
+                            query=self.last_query or analysis.get("original_query", ""),
+                            plan=updated_plan,
+                            analysis=analysis,
+                            session=merged_session,
+                            subgraph_outputs=subgraph_outputs,
+                        )
+                        critic_duration = time.perf_counter() - critic_started_at
+                        self.telemetry_recorder.record_plan_state(
+                            conversation_id,
+                            "plan_critic_runtime",
+                            {
+                                "duration": round(critic_duration, 3),
+                                "pending": pending_count,
+                            },
+                        )
+                    except Exception as exc:
+                        await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
+                        decision = None
+                    if decision:
+                        previous_parallel = self.max_parallel_tools
+                        plan_changed = bool(decision.plan and decision.plan != updated_plan)
+                        target_parallel = decision.max_parallel
+                        baseline_limit = self._baseline_max_parallel
+                        if target_parallel is not None and baseline_limit is not None:
+                            target_parallel = max(target_parallel, baseline_limit)
+                        concurrency_changed = False
+                        if target_parallel is not None and target_parallel != previous_parallel:
+                            self.max_parallel_tools = target_parallel
+                            critic_detail["max_parallel"] = {
+                                "previous": previous_parallel,
+                                "current": target_parallel,
+                            }
+                            concurrency_changed = True
+                        if plan_changed:
+                            updated_plan = decision.plan
+                        critic_notes = list(decision.notes)
+                        if decision.adjustments.get("promoted"):
+                            critic_detail["promoted"] = decision.adjustments["promoted"]
+                        if decision.adjustments.get("deferred"):
+                            critic_detail["deferred"] = decision.adjustments["deferred"]
+                        if critic_notes:
+                            critic_detail["notes"] = critic_notes
+                        if plan_changed or concurrency_changed or critic_notes:
+                            summary_parts: List[str] = []
+                            if concurrency_changed:
+                                summary_parts.append(
+                                    f"并行上限调整为 {self.max_parallel_tools}"
+                                )
+                            if decision.adjustments.get("promoted"):
+                                summary_parts.append(
+                                    "提升优先级: "
+                                    + ", ".join(decision.adjustments["promoted"])
+                                )
+                            if decision.adjustments.get("deferred"):
+                                summary_parts.append(
+                                    "延后任务: "
+                                    + ", ".join(decision.adjustments["deferred"])
+                                )
+                            if not summary_parts and critic_notes:
+                                summary_parts.append("复核计划权重")
+                            summary = "；".join(summary_parts) if summary_parts else "计划审校完成"
+                            await self._record_progress_event(
+                                state,
+                                "plan_critique",
+                                summary,
+                                status="completed",
+                                detail={**critic_detail, "next_step": "模型路由"},
+                                queue=queue,
+                            )
+                            telemetry_payload: Dict[str, Any] = {
+                                "plan_changed": plan_changed,
+                                "concurrency_changed": concurrency_changed,
+                                "promoted": decision.adjustments.get("promoted"),
+                                "deferred": decision.adjustments.get("deferred"),
+                                "notes": critic_notes or None,
+                                "signature": self._plan_critic_signature(updated_plan),
+                            }
+                            if concurrency_changed and "max_parallel" in critic_detail:
+                                telemetry_payload["max_parallel"] = critic_detail["max_parallel"]
+                            pending_tools = [
+                                item.get("tool")
+                                for item in updated_plan
+                                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_PENDING
+                            ]
+                            if pending_tools:
+                                telemetry_payload["pending_tools"] = pending_tools
+                            failed_tools = [
+                                item.get("tool")
+                                for item in updated_plan
+                                if isinstance(item, dict) and item.get("status") == self.plan_manager.STATUS_FAILED
+                            ]
+                            if failed_tools:
+                                telemetry_payload["failed_tools"] = failed_tools
+                            cleaned_payload = {
+                                k: v
+                                for k, v in telemetry_payload.items()
+                                if v not in (None, [], {})
+                            }
+                            self.telemetry_recorder.record_plan_critic(conversation_id, cleaned_payload)
+                            for note in critic_notes:
+                                await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
+                        self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)
+                    else:
+                        self._last_plan_critic_signature = signature
+                else:
+                    decision = None
+            else:
+                self._last_plan_critic_signature = None
         if session_ctx is self.session_context:
             self.session_context = self.session_context_model.bind(merged_session)
         return {
@@ -686,6 +1085,7 @@ class LangGraphApp:
             "plan_delta": plan_contrib,
             "session_ctx": merged_session,
             "subgraph_outputs": subgraph_outputs,
+            "plan_critic_notes": critic_notes,
         }
 
     async def plan_consolidator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
@@ -705,12 +1105,34 @@ class LangGraphApp:
         }
 
     async def model_selection_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
+        queue = config.get("configurable", {}).get("update_queue") if config else None
         analysis = state.get("analysis") or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
+        features = []
+        if isinstance(analysis, dict):
+            raw_features = analysis.get("features")
+            if isinstance(raw_features, list):
+                features = [str(item) for item in raw_features if isinstance(item, str)]
+        decision = self.model_policy.select_model(category, features, self.llm_manager)
         if category:
-            self.model_policy.apply(category, self.llm_manager)
+            reason = decision.reason or f"类别 {category} 使用 {decision.new_model}"
         else:
-            self.model_policy.ensure_default(self.llm_manager)
+            reason = decision.reason or "保持默认模型"
+        conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
+        if decision.applied and reason:
+            await self._log_update("log", f"  -> [模型路由] {reason}", queue)
+        self.telemetry_recorder.record_model_decision(
+            conversation_id,
+            {
+                "applied": decision.applied,
+                "previous": decision.previous_model,
+                "current": decision.new_model,
+                "reason": reason,
+                "category": category,
+                "features": features or None,
+            },
+        )
         return {}
 
     def _sorted_tools_for_llm(self, category: Optional[str]) -> List[Dict[str, Any]]:
@@ -721,16 +1143,43 @@ class LangGraphApp:
                 if self.tool_runtime.is_disabled(full_name):
                     continue
                 bias = self.strategy_store.tool_bias(full_name, category)
+                command_meta = self.command_registry.get(full_name)
+                description = command_meta.description or info.get('description')
+                parameters = command_meta.parameters if command_meta.parameters else info.get('schema')
+                function_entry: Dict[str, Any] = {
+                    'name': full_name,
+                    'description': description,
+                    'parameters': parameters,
+                }
+                label = self._tool_label(full_name)
+                if label:
+                    function_entry['label'] = label
+                if command_meta.examples:
+                    function_entry['examples'] = command_meta.examples
                 ranked_tools.append((bias, {
                     'type': 'function',
-                    'function': {
-                        'name': full_name,
-                        'description': info.get('description'),
-                        'parameters': info.get('schema'),
-                    },
+                    'function': function_entry,
                 }))
         ranked_tools.sort(key=lambda item: item[0], reverse=True)
         return [spec for _, spec in ranked_tools]
+
+    def _tool_label(self, tool_name: Optional[str]) -> Optional[str]:
+        candidates: List[str] = []
+        normalized = self._normalize_tool_name(tool_name)
+        if normalized:
+            candidates.append(normalized)
+            candidates.append(normalized.replace("__", "."))
+        if isinstance(tool_name, str) and tool_name:
+            candidates.append(tool_name)
+
+        for key in candidates:
+            if key in self.tool_action_overrides:
+                return self.tool_action_overrides[key]
+        for key in candidates:
+            label = self.command_registry.label(key)
+            if label:
+                return label
+        return None
 
     def _apply_strategy_bias(self, plan: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
         adjusted: List[Dict[str, Any]] = []
@@ -782,12 +1231,13 @@ class LangGraphApp:
             return ''
         lines = ["⚙️ 规划摘要", f"- 用户需求: {query}"]
         for idx, item in enumerate(plan[:6], start=1):
-            tool_readable = item.get('tool', '').replace('__', '.')
+            tool_name = item.get('tool', '')
+            label = self._tool_label(self._normalize_tool_name(tool_name)) or tool_name.replace('__', '.')
             args_preview = json.dumps(item.get('args', {}), ensure_ascii=False)
             priority = item.get('adjusted_priority', item.get('priority', 0.0))
             status_key = item.get('status', self.plan_manager.STATUS_PENDING)
             status_text = self.plan_manager.status_label(status_key)
-            lines.append(f'- 步骤{idx}: {tool_readable} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
+            lines.append(f'- 步骤{idx}: {label} ({status_text}，优先级 {priority:.2f}) -> {args_preview}')
             if status_key == self.plan_manager.STATUS_FAILED and item.get('last_error'):
                 error = str(item['last_error'])
                 snippet = error if len(error) <= 60 else f"{error[:57]}..."
@@ -812,6 +1262,33 @@ class LangGraphApp:
                 else:
                     serialized.append(str(item))
             return json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+
+    def _plan_critic_signature(self, plan: List[Dict[str, Any]]) -> Optional[str]:
+        if not plan:
+            return None
+        snapshot: List[Dict[str, Any]] = []
+        try:
+            for item in plan:
+                if not isinstance(item, dict):
+                    continue
+                tool = item.get("tool")
+                status = item.get("status")
+                priority = item.get("adjusted_priority", item.get("priority", 0.0))
+                attempts = item.get("attempts", 0)
+                error_type = item.get("last_error_type") or item.get("last_error")
+                snapshot.append(
+                    {
+                        "tool": tool,
+                        "status": status,
+                        "priority": round(float(priority or 0.0), 4),
+                        "attempts": int(attempts or 0),
+                        "error": error_type,
+                    }
+                )
+            snapshot.sort(key=lambda x: (str(x.get("tool")), str(x.get("status"))))
+            return json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            return None
 
     def _resolve_plan_type(self, item: Dict[str, Any]) -> Optional[str]:
         metadata = item.get("metadata") or {}
@@ -1214,7 +1691,11 @@ class LangGraphApp:
             return log_entry, ToolMessage(content=payload, tool_call_id=tool_id, name=tool_name_full or "invalid")
 
         server_name, tool_name = tool_name_full.split("__", 1)
-        tool_args, preflight_result = self.tool_runtime.prepare_invocation(tool_name_full, tool_args, self.session_context)
+        prepare_fn = getattr(self.tool_runtime, "prepare_invocation", None)
+        if callable(prepare_fn):
+            tool_args, preflight_result = prepare_fn(tool_name_full, tool_args, self.session_context)
+        else:
+            preflight_result = None
         if preflight_result is not None:
             payload = json.dumps(preflight_result, ensure_ascii=False)
             log_entry.update({
@@ -1299,6 +1780,36 @@ class LangGraphApp:
                         label = {'driving':'驾车','walking':'步行','bicycling':'骑行','transit':'公交/地铁'}.get(mode, '路线')
                         msg = f'{label}距离约{dist_km:.1f}km，超过阈值{max_km:.0f}km。请改用跨城交通或确认是否需要长距离{label}规划。'
                         result = {"success": False, "error": msg, "error_type": "CROSS_CITY_DISTANCE_BLOCKED", "distance_km": round(dist_km,1)}
+                        if mode == 'transit' and isinstance(self.session_context, dict):
+                            try:
+                                def _lookup_city_by_location(loc: Optional[str]) -> Optional[str]:
+                                    if not isinstance(loc, str):
+                                        return None
+                                    cache = self.session_context.get('geo_cache')
+                                    if not isinstance(cache, dict):
+                                        return None
+                                    for entry in cache.values():
+                                        if isinstance(entry, dict) and entry.get('location') == loc:
+                                            candidate = entry.get('city') or entry.get('alias') or entry.get('name')
+                                            normalized = self._normalize_city_value(candidate)
+                                            if normalized:
+                                                return normalized
+                                    return None
+
+                                origin_city = self._normalize_city_value(tool_args.get('city')) if tool_args.get('city') else None
+                                dest_city = self._normalize_city_value(tool_args.get('cityd')) if tool_args.get('cityd') else None
+                                if not origin_city:
+                                    origin_city = _lookup_city_by_location(tool_args.get('origin')) or origin_city
+                                if not dest_city:
+                                    dest_city = _lookup_city_by_location(tool_args.get('destination')) or dest_city
+                                origin_city = origin_city or "起点"
+                                dest_city = dest_city or "终点"
+                                note = f"跨城市公交规划已跳过：{origin_city} → {dest_city}（约{dist_km:.1f}km 超过阈值{max_km:.0f}km）"
+                                notes = self.session_context.setdefault('transit_notes', [])
+                                if isinstance(notes, list) and note not in notes:
+                                    notes.append(note)
+                            except Exception:
+                                pass
                         payload = json.dumps(result, ensure_ascii=False)
                         log_entry = {"call": f"{server_name}.{tool_name}", "args": tool_args, "result": payload, "metrics": {"tool": tool_name, "server": server_name, "success": False, "error_type": "CROSS_CITY_DISTANCE_BLOCKED"}}
                         from langchain_core.messages import ToolMessage as _TM
@@ -1905,6 +2416,20 @@ class LangGraphApp:
         plan_updates: List[Dict[str, Any]] = []
         new_hints: List[str] = []
         if should_batch and pattern:
+            known_detail_ids = self._collect_known_detail_ids(state.get('plan', []), state_session_ctx)
+            detail_cfg = None
+            try:
+                prefetch_cfg = getattr(self, 'prefetch_cfg', {}) or {}
+                if isinstance(prefetch_cfg, dict):
+                    detail_cfg = prefetch_cfg.get('detail')
+            except Exception:
+                detail_cfg = None
+            try:
+                configured_limit = int((detail_cfg or {}).get('top_n', pattern.max_batch_size) or pattern.max_batch_size)
+            except Exception:
+                configured_limit = pattern.max_batch_size
+            detail_limit = max(1, min(pattern.max_batch_size, configured_limit))
+            existing_details = self._count_pending_details(state.get('plan', []))
             generated_calls = self.batch_enhancer.generate_batch_tool_calls(pattern, batch_data, user_query=self.last_query)
             if generated_calls:
                 normalized: List[Tuple[Optional[str], Dict[str, Any]]] = []
@@ -1915,15 +2440,27 @@ class LangGraphApp:
                         call_name = call.get('name')
                     if call_args is None:
                         call_args = call.get('args', {}) if isinstance(call, dict) else {}
+                    if not isinstance(call_args, dict):
+                        call_args = {}
+                    if existing_details + len(normalized) >= detail_limit:
+                        break
+                    identifier_value = call_args.get(pattern.identifier_field)
+                    if identifier_value is not None:
+                        identifier_key = str(identifier_value)
+                        if identifier_key in known_detail_ids:
+                            continue
+                        known_detail_ids.add(identifier_key)
                     normalized.append((call_name or pattern.detail_tool, call_args))
-                    plan_updates.append({
-                        'tool': call_name or pattern.detail_tool,
-                        'args': call_args,
-                        'priority': 3.5,
-                        'metadata': {'source': 'batch_enhancer', 'suppress_hint': False, 'required': True},
-                    })
-                readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
-                new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
+                if normalized:
+                    for resolved_name, call_args in normalized:
+                        plan_updates.append({
+                            'tool': resolved_name,
+                            'args': call_args,
+                            'priority': 3.5,
+                            'metadata': {'source': 'batch_enhancer', 'suppress_hint': False, 'required': True},
+                        })
+                    readable = ', '.join(str(args.get(pattern.identifier_field, '')) for _, args in normalized)
+                    new_hints.append(f"批量建议：一次性查询 {pattern.detail_tool} 以获取 [{readable}] 的详细信息。")
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
         if plan_updates and category:
@@ -2089,6 +2626,18 @@ class LangGraphApp:
             return []
         station_map = self.session_context.get('station_codes', {}) or {}
         geo_cache = self.session_context.get('geo_cache', {}) or {}
+        detail_cache = self.session_context.get('detail_cache', {}) or {}
+        detail_limit = None
+        try:
+            prefetch_cfg = getattr(self, 'prefetch_cfg', {}) or {}
+            if isinstance(prefetch_cfg, dict):
+                detail_cfg = prefetch_cfg.get('detail') or {}
+                if isinstance(detail_cfg, dict):
+                    raw_limit = detail_cfg.get('top_n')
+                    if raw_limit is not None:
+                        detail_limit = max(1, int(raw_limit))
+        except Exception:
+            detail_limit = None
         # Helper: quick resolvers
         def has_geo_for_address(addr: str) -> bool:
             if not addr:
@@ -2103,6 +2652,11 @@ class LangGraphApp:
         def has_station_for_city(city: str) -> bool:
             return bool(station_map.get(city))
 
+        def has_detail_for_id(detail_id: str) -> bool:
+            if not detail_id:
+                return False
+            return str(detail_id) in detail_cache
+
         resolved_station_slots = {slot for slot in ('origin', 'destination') if isinstance(station_map.get(slot), str) and station_map.get(slot)}
         resolved_geo_slots = {slot for slot in ('origin', 'destination') if isinstance(geo_cache.get(slot), dict) and geo_cache.get(slot, {}).get('location')}
         pruned: List[Dict[str, Any]] = []
@@ -2111,9 +2665,12 @@ class LangGraphApp:
             (isinstance(item, dict) and item.get('tool') == 'amap__maps_search_detail' and item.get('status') == PLAN_STATUS_COMPLETED)
             for item in (plan or [])
         )
+        pending_detail_count = 0
         for item in plan or []:
             try:
                 md = (item.get('metadata') or {})
+                if md.get('skipped') and md.get('skipped_due_to'):
+                    continue
                 if md.get('type') == 'hotel_search':
                     q = self.last_query or ''
                     if not re.search('酒店|住宿|宾馆', q):
@@ -2148,11 +2705,83 @@ class LangGraphApp:
                 kw = (item.get('args') or {}).get('keywords')
                 if isinstance(kw, str) and has_geo_for_address(kw):
                     continue
-            # 酒店详情：已有一个成功的detail，其他detail标记为可裁剪
-            if any_detail_succeeded and tool == 'amap__maps_search_detail':
-                continue
+            # 酒店详情：已有成功结果或缓存命中时裁剪
+            if tool == 'amap__maps_search_detail':
+                if any_detail_succeeded:
+                    continue
+                args = item.get('args') or {}
+                detail_id = args.get('id')
+                if isinstance(detail_id, str) and has_detail_for_id(detail_id):
+                    continue
+                if detail_limit is not None and pending_detail_count >= detail_limit:
+                    continue
+                pending_detail_count += 1
             pruned.append(item)
         return pruned
+
+    def _collect_known_detail_ids(
+        self,
+        plan: List[Dict[str, Any]] | None,
+        session_ctx: Optional[Dict[str, Any]],
+    ) -> set[str]:
+        known: set[str] = set()
+        for item in plan or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get('tool') != 'amap__maps_search_detail':
+                continue
+            args = item.get('args') or {}
+            detail_id = args.get('id')
+            if detail_id:
+                known.add(str(detail_id))
+        if isinstance(session_ctx, dict):
+            cache = session_ctx.get('detail_cache')
+            if isinstance(cache, dict):
+                for key in cache.keys():
+                    if key:
+                        known.add(str(key))
+            history = session_ctx.get('detail_history')
+            if isinstance(history, dict):
+                for key in history.keys():
+                    if key:
+                        known.add(str(key))
+            elif isinstance(history, (list, set, tuple)):
+                for value in history:
+                    if value:
+                        known.add(str(value))
+        return known
+
+    def _count_pending_details(self, plan: List[Dict[str, Any]] | None) -> int:
+        if not plan:
+            return 0
+        count = 0
+        for item in plan:
+            if not isinstance(item, dict):
+                continue
+            if item.get('tool') != 'amap__maps_search_detail':
+                continue
+            if item.get('status') == PLAN_STATUS_COMPLETED:
+                continue
+            count += 1
+        return count
+
+    def _append_transit_notes(self, response: str, session_ctx: Optional[Dict[str, Any]]) -> str:
+        notes: List[str] = []
+        if isinstance(session_ctx, dict):
+            raw_notes = session_ctx.get('transit_notes')
+            if isinstance(raw_notes, list):
+                for note in raw_notes:
+                    if isinstance(note, str):
+                        cleaned = note.strip()
+                        if cleaned:
+                            notes.append(cleaned)
+        if not notes:
+            return response
+        bullet_lines = "\n".join(f"- {note}" for note in notes)
+        prefix = "🚧 公交提醒：\n" + bullet_lines
+        if response.strip():
+            return response.rstrip() + "\n\n" + prefix
+        return prefix
 
     async def _log_stagnation_status(self, state: AgentState, queue: Optional[asyncio.Queue]):
         """专门负责记录停滞状态的日志。"""
@@ -2440,17 +3069,39 @@ class LangGraphApp:
             'last_cycle_had_tools': False,
             'cycle_start_time': run_started_at,
             'cycle_count': 0,
+            'progress_events': [],
+            'checkpoint_token': None,
+            'plan_critic_notes': [],
         }
-        config = {"recursion_limit": 80}
-        if update_queue: config["configurable"] = {"update_queue": update_queue}
-        if not update_queue: await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
-        final_state = await self.graph.ainvoke(graph_input_state, config=config)
+        await self._ensure_graph()
+        if self.graph is None:
+            raise RuntimeError("Graph compilation failed")
+        runner_config: Dict[str, Any] = {}
+        if isinstance(self.graph_recursion_limit, int) and self.graph_recursion_limit > 0:
+            runner_config["recursion_limit"] = self.graph_recursion_limit
+        if self.checkpoint_manager.enabled:
+            checkpoint_cfg = self.checkpoint_manager.make_config(
+                self.current_thread_id,
+                namespace=self.checkpoint_namespace,
+            )
+            if checkpoint_cfg:
+                runner_config.setdefault("configurable", {}).update(checkpoint_cfg)
+        if update_queue:
+            runner_config.setdefault("configurable", {})["update_queue"] = update_queue
+        if not update_queue:
+            await self._log_update('log', f"\n{'='*50}\n🚀 开始处理查询: {user_query}", update_queue)
+        graph = self.graph
+        if graph is None:
+            raise RuntimeError("Graph is not initialised")
+        runner = graph.with_config(runner_config) if runner_config else graph
+        final_state = await runner.ainvoke(graph_input_state)
         final_state['progress_events'] = list(self.progress_reporter.events)
         total_duration = time.perf_counter() - run_started_at
         final_cycle_start = final_state.get('cycle_start_time', run_started_at)
         final_cycle_index = int(final_state.get('cycle_count', 0))
         completion_timestamp = run_started_at + total_duration
         final_cycle_duration = max(completion_timestamp - final_cycle_start, 0.0)
+        self.last_checkpoint_token = final_state.get('checkpoint_token')
         self.session_context = self.session_context_model.bind(final_state.get('session_ctx', self.session_context))
         self.conversation_history = final_state["messages"]
         self.last_run_telemetry = final_state.get("telemetry", {"tool_invocations": []}) or {"tool_invocations": []}
@@ -2468,12 +3119,17 @@ class LangGraphApp:
         last_message = final_state["messages"][-1]
         final_response_content = "处理已结束。"
         self.runtime_tool_cache = {}
-        
+
         stagnation_reason = final_state.get('stagnation_reason')
         if stagnation_reason:
             final_response_content = f"抱歉，我在处理您的请求时似乎陷入了一个低效的循环，已提前终止。请尝试缩小范围或换一种方式提问。\n(技术细节: {stagnation_reason})"
         elif isinstance(last_message, AIMessage):
             final_response_content = last_message.content if last_message.content else "任务已完成，但无最终文本回复。"
+
+        final_response_content = self._append_transit_notes(
+            final_response_content,
+            final_state.get('session_ctx')
+        )
 
         if final_cycle_index >= 1:
             await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)

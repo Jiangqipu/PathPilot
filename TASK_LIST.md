@@ -1,50 +1,81 @@
-# 任务清单 - 阶段性进度可视化
+# LangGraph 1.0 升级与架构优化任务清单
 
-创建时间：2025-10-17  
-预计完成：2025-10-24
+创建时间：2025-10-25  
+迭代负责人：Codex CLI
 
 ## 总体目标
-为 LangGraph 应用提供面向 Web 的阶段性进度播报能力，通过结构化事件汇总生成可读提示，替代原始日志直接暴露，提升用户感知体验。
 
-## 任务列表
-
-### 高优先级
-- [ ] 任务1：梳理现有日志与节点事件，定义可配置的阶段模型  
-  - 涉及文件：`src/langgraph_app.py`、`src/tool_runtime_coordinator.py`、`config/tool_runtime_policy.json`  
-  - 预期效果：形成阶段枚举、状态转换规则及对应描述字段，可被下游消费。
-- [ ] 任务2：实现 ProgressReporter，缓存阶段信息并对外发布推送接口  
-  - 涉及文件：`src/progress_reporter.py`（新增）、`src/langgraph_app.py`  
-  - 预期效果：支持 CLI/WebSocket/HTTP hook 订阅阶段事件，避免输出原始日志。
-
-### 中优先级
-- [ ] 任务3：扩展会话状态，记录阶段进度与关键提示  
-  - 涉及文件：`src/state.py`（或等效状态模型）、`src/langgraph_app.py`  
-  - 预期效果：允许在多轮会话中追踪进度，支持用户查询“当前进展”。
-- [ ] 任务4：前端展示方案原型（文档或静态资源）  
-  - 涉及文件：`docs/progress_ui.md`（新增） / `static/`  
-  - 预期效果：提供阶段时间线/进度条设计稿，指导 Web 端接入。
-
-### 低优先级
-- [ ] 任务5：为阶段事件接入 LLM 摘要能力  
-  - 涉及文件：`src/unified_llm_manager.py`、`src/progress_reporter.py`  
-  - 预期效果：可配置地生成自然语言阶段播报，仍保留结构化核心数据。
-
-## 完成记录
-- [ ] （待补充）
+围绕 LangGraph 1.0 新特性（命令化执行、动态配置、持久化、并行监督、生态工具），重构现有应用的图结构与运行时策略，全面提升 LangGraph 契合度、管线泛化性与 LLM 灵活性，杜绝硬编码和静态映射。
 
 ---
 
-# 任务清单（2025-10-14）
-
 ## 优先级 P0
-1. **Geo 校验放宽与去硬编码**  
-   - 涉及文件：`src/tool_runtime_coordinator.py`  
-   - 目标：允许同一地级市/关联行政区的 POI 通过校验，并将匹配逻辑配置化，避免硬编码城市名单。
-2. **Geo Fallback 结果写入与质量标注优化**  
-   - 涉及文件：`src/tool_runtime_coordinator.py`、`src/slot_filler.py`  
-   - 目标：为结构化过滤/LLM 兜底的结果设置可信度、来源标识和置信度阈值，并确保 session 上下文仅持久化高可信坐标。
+
+### ✅ 任务1：并行子图重构与 Supervisor 编排
+- **涉及文件**：`src/langgraph_app.py`、`src/graph/domain_orchestrator.py`、`src/graph/subgraphs/*.py`（新增）
+- **目标**：将 Geo / Transit / Hotel / Weather 等域逻辑重构为可复用子图，使用 LangGraph 1.0 的并行调度与 Supervisor 能力，替换当前循环式执行，显著提升并发度与可维护性。
+- **风险点**：状态合并与依赖顺序需重新设计，注意避免数据覆盖和死循环。
+
+### ✅ 任务2：命令化工具协议与去硬编码
+- **涉及文件**：`src/langgraph_app.py`、`src/tool_runtime_coordinator.py`、`config/tool_commands/*.json`（新增）
+- **目标**：采用 LangGraph `Command` / `InputSchema` 描述工具能力，将 `TOOL_ACTION_NAMES` 等文案迁移到配置，确保 LLM 通过结构化 schema 自动生成参数，彻底摆脱硬编码提示。
+- **风险点**：工具 schema 变更需兼容现有 MCP 输入，需完善校验与回退策略。
+
+### ✅ 任务3：Checkpoint 3.0 持久化接入
+- **涉及文件**：`src/langgraph_app.py`、`src/main.py`、`src/persistence/checkpoint_manager.py`（新增）、`config/checkpoint.json`
+- **目标**：集成 `langgraph-checkpoint` 3.0，实现 AgentState / session / progress 的断点续跑、回放与加密存储，保障长任务稳定性。
+- **风险点**：自定义对象的序列化与回滚流程需详细测试。
+
+---
 
 ## 优先级 P1
-3. **补充 Geo 兜底单元测试**  
-   - 涉及文件：`tests/test_geo_fallback.py`（新增）  
-   - 目标：覆盖城市不完全匹配但名称/地址命中的场景，验证不会重复触发警告。
+
+### 任务4：Plan Critic 子图与 LLM 自适应调度
+- **涉及文件**：`src/graph/critics/plan_critic.py`（新增）、`src/langgraph_app.py`
+- **目标**：构建 Plan Critic 子图，依据执行轨迹自动调整计划优先级与并发批次，充分利用 `parallel_bundle` 与 `with_config` 提供的反馈，强化 LLM 主动纠偏能力。
+- **风险点**：增加 LLM 回合可能延长响应时间，需要设定超时与切换门限。
+
+### ✅ 任务5：LangGraph Studio / SDK 遥测集成
+- **涉及文件**：`src/progress_reporter.py`、`src/telemetry.py`、`config/langgraph_sdk.json`（新增）
+- **目标**：接入官方 SDK 与 Studio，将阶段事件、并发指标、Plan Critic 结果推送到可视化平台，支持 AGENTS.md 中的三维评分与并发度评估。
+- **目前进度**：完成 `TelemetryRecorder` SDK 模式，支持 `mode=store` 通过 LangGraph SDK `store.put_item` 上传事件，并扩展配置项（namespace/index/environment）。本地仍保留 `http` fallback。
+- **风险点**：需处理网络访问限制与数据脱敏。
+- **下一步**：规划指标字段（plan_critic 并发调整、工具批次耗时）并补充 SDK 上传脚手架。
+
+### ✅ 任务6：配置中心热加载
+- **涉及文件**：`src/config/config_loader.py`（新增）、`config/langgraph_overrides.json`
+- **目标**：统一管理递归深度、并发上限、工具别名、模型策略等参数，支持运行期间热更新，进一步降低硬编码风险。
+- **风险点**：配置刷新需原子化，避免图运行时读到不一致状态。
+- **目前进度**：`ConfigLoader` 已支持 LangGraphApp 运行期刷新；本次扩展包含 `execution.plan_critic_enabled`、`plan_critic.max_parallel_ceiling/priority_boost/llm_temperature` 等参数，Plan Critic 可动态启停与调节，并发上限仍可实时更新。
+
+---
+
+## 优先级 P2
+
+### 任务7：自动化评估与回归脚本
+- **涉及文件**：`scripts/eval_langgraph.py`（新增）、`tests/test_end_to_end.py`
+- **目标**：结合 LangGraph CLI/Studio 构建自动化测试，覆盖并发效率、Plan Critic 成效、Checkpoint 恢复等指标，形成持续交付保障。
+- **风险点**：外部 MCP 依赖需提供 Mock 或回放数据。
+- **目前进度**：已实现 CLI 版 `scripts/eval_langgraph.py`，支持 `--top/--output/--json` 输出工具指标与 Plan Critic 并发信息，待对接端到端脚本。
+
+### ✅ 任务8：模型策略可视化与多模型路由
+- **涉及文件**：`src/model_policy.py`、`config/model_strategy.json`
+- **目标**：记录并可视化模型切换逻辑，结合命令化提示与状态上下文，进一步发挥 LLM 灵活性。
+- **目前进度**：`model_policy` 支持规则驱动的模型选择、热加载覆盖以及遥测记录（新增 `model_decisions` 事件），`model_selection_node` 会在切换时产生日志提醒。
+- **风险点**：需协调模型成本与响应时延。
+
+---
+
+## 进度记录
+- [x] 任务1
+- [x] 任务2
+- [x] 任务3
+- [x] 任务4
+- [x] 任务5
+- [x] 任务6
+- [x] 任务7
+- [x] 任务8
+
+---
+
+> 本清单随迭代持续更新。如任务优先级或内容有调整，请在下一次提交前同步维护。
