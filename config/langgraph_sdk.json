@@ -1,0 +1,6 @@
+{
+  "enabled": false,
+  "api_key_env": "LANGGRAPH_SDK_API_KEY",
+  "endpoint": "https://studio.langgraph.ai/api/v1/telemetry",
+  "timeout": 5.0
+}

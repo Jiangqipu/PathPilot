@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import statistics
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
+import os
+import httpx
 from datetime import datetime
 
 
@@ -21,6 +23,7 @@ class TelemetryRecorder:
             "plan_trace": [],
             "plan_critic": [],
         }
+        self.sdk_config = self._load_sdk_config()
         self._load()
 
     def _load(self) -> None:
@@ -37,6 +40,33 @@ class TelemetryRecorder:
             except json.JSONDecodeError:
                 pass
 
+    def _load_sdk_config(self) -> Dict[str, Any]:
+        cfg_path = Path("config/langgraph_sdk.json")
+        if not cfg_path.exists():
+            return {}
+        try:
+            with cfg_path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle) or {}
+            return payload if isinstance(payload, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    @property
+    def sdk_enabled(self) -> bool:
+        return bool(self.sdk_config.get("enabled"))
+
+    def _sdk_api_key(self) -> Optional[str]:
+        env_key = self.sdk_config.get("api_key_env")
+        if isinstance(env_key, str) and env_key:
+            return os.getenv(env_key)
+        return None
+
+    def _sdk_endpoint(self) -> Optional[str]:
+        endpoint = self.sdk_config.get("endpoint")
+        if isinstance(endpoint, str) and endpoint:
+            return endpoint
+        return None
+
     def _flush(self) -> None:
         with self.path.open("w", encoding="utf-8") as handle:
             json.dump(self.data, handle, ensure_ascii=False, indent=2)
@@ -50,6 +80,7 @@ class TelemetryRecorder:
         }
         self.data.setdefault("runs", []).append(run_entry)
         self._flush()
+        self._maybe_send_sdk({"type": "plan_created", "conversation_id": conversation_id, "payload": run_entry})
 
     def record_plan_state(self, conversation_id: str, stage: str, payload: Dict[str, Any]) -> None:
         entry = {
@@ -60,6 +91,7 @@ class TelemetryRecorder:
         }
         self.data.setdefault("plan_trace", []).append(entry)
         self._flush()
+        self._maybe_send_sdk({"type": "plan_state", "conversation_id": conversation_id, "payload": entry})
 
     def record_domain_plans(self, conversation_id: str, matches, items) -> None:
         entry = {
@@ -80,6 +112,7 @@ class TelemetryRecorder:
         }
         self.data.setdefault("plan_critic", []).append(entry)
         self._flush()
+        self._maybe_send_sdk({"type": "plan_critic", "conversation_id": conversation_id, "payload": entry})
 
     def record_execution(self, results: Iterable[Dict[str, Any]]) -> None:
         for result in results:
@@ -99,6 +132,7 @@ class TelemetryRecorder:
             if isinstance(latency, (int, float)):
                 tool_stats["latencies"].append(latency)
         self._flush()
+        self._maybe_send_sdk({"type": "execution_batch", "payload": list(results)})
 
     def record_evaluation(self, evaluation: Dict[str, Any]) -> None:
         self.data.setdefault("runs", []).append({
@@ -106,6 +140,7 @@ class TelemetryRecorder:
             "evaluation": evaluation,
         })
         self._flush()
+        self._maybe_send_sdk({"type": "evaluation", "payload": evaluation})
 
     def tool_success_rate(self, tool_name: str) -> float:
         stats = self.data.get("tool_usage", {}).get(tool_name)
@@ -143,3 +178,21 @@ class TelemetryRecorder:
             "plan_trace_records": len(self.data.get("plan_trace", [])),
             "plan_critic_records": len(self.data.get("plan_critic", [])),
         }
+
+    def _maybe_send_sdk(self, event: Dict[str, Any]) -> None:
+        if not self.sdk_enabled:
+            return
+        endpoint = self._sdk_endpoint()
+        api_key = self._sdk_api_key()
+        if not endpoint or not api_key:
+            return
+        try:
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            timeout = float(self.sdk_config.get("timeout", 5.0))
+            with httpx.Client(timeout=timeout) as client:
+                client.post(endpoint, json=event, headers=headers)
+        except Exception:
+            pass
