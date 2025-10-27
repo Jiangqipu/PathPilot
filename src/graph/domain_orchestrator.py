@@ -71,7 +71,10 @@ class ParallelDomainOrchestrator:
             runner = spec.runner
             if runner is None:
                 continue
-            if not self._should_run_subgraph(spec, updated_plan, analysis, merged_session):
+            should_run, reason = self._should_run_subgraph(spec, updated_plan, analysis, merged_session)
+            if not should_run:
+                if reason:
+                    logs.append(f"  -> 子图[{spec.name}] 条件未满足：{reason}")
                 continue
             context = TaskBuildContext(
                 name=spec.name,
@@ -189,7 +192,7 @@ class ParallelDomainOrchestrator:
         plan: List[Dict[str, Any]],
         analysis: Dict[str, Any],
         session_ctx: Dict[str, Any],
-    ) -> bool:
+    ) -> tuple[bool, Optional[str]]:
         pending_tools: set[str] = set()
         for item in plan or []:
             if not isinstance(item, dict):
@@ -210,7 +213,10 @@ class ParallelDomainOrchestrator:
 
         for tool_name in config_tools:
             if tool_name in pending_tools:
-                return True
+                ok, reason = self._conditions_satisfied(spec, analysis, session_ctx, plan)
+                if not ok:
+                    return False, reason
+                return True, None
 
         result_type = spec.config.get("result_type") or spec.config.get("type")
         plan_types_cfg = spec.config.get("plan_types")
@@ -227,14 +233,83 @@ class ParallelDomainOrchestrator:
             metadata = item.get("metadata")
             plan_type = metadata.get("type") if isinstance(metadata, dict) else None
             if plan_types and plan_type in plan_types:
-                return True
+                ok, reason = self._conditions_satisfied(spec, analysis, session_ctx, plan)
+                if not ok:
+                    return False, reason
+                return True, None
 
         result_type = None  # avoid stale value usage if not matched
 
         if spec.config.get("always_on") is True:
-            return True
+            ok, reason = self._conditions_satisfied(spec, analysis, session_ctx, plan)
+            if not ok:
+                return False, reason
+            return True, None
 
-        return False
+        ok, reason = self._conditions_satisfied(spec, analysis, session_ctx, plan)
+        if not ok:
+            return False, reason
+
+        return False, None
+
+    def _conditions_satisfied(
+        self,
+        spec: TaskDefinition,
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        plan: List[Dict[str, Any]],
+    ) -> tuple[bool, Optional[str]]:
+        conditions = spec.config.get("conditions")
+        if not isinstance(conditions, list) or not conditions:
+            return True, None
+
+        for entry in conditions:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+            handler = getattr(self, f"_condition_{name}", None)
+            if not callable(handler):
+                return False, f"未知条件 {name}"
+            if not handler(analysis, session_ctx, plan, params):
+                reason = params.get("reason") if isinstance(params, dict) else None
+                if not isinstance(reason, str):
+                    reason = self._condition_reason(name, params)
+                return False, reason
+        return True, None
+
+    def _condition_reason(self, name: str, params: Dict[str, Any]) -> str:
+        if name == "requires_geo_slots":
+            slots = params.get("slots") if isinstance(params.get("slots"), list) else []
+            if slots:
+                joined = ", ".join(str(s) for s in slots)
+                return f"缺少地理槽位：{joined}"
+            return "缺少必要的地理槽位"
+        return "条件未满足"
+
+    def _condition_requires_geo_slots(
+        self,
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        plan: List[Dict[str, Any]],
+        params: Dict[str, Any],
+    ) -> bool:
+        slots = params.get("slots") if isinstance(params.get("slots"), list) else []
+        if not slots:
+            return True
+        if not isinstance(session_ctx, dict):
+            return False
+        geo_cache = session_ctx.get("geo_cache")
+        if not isinstance(geo_cache, dict):
+            return False
+        for slot in slots:
+            entry = geo_cache.get(slot)
+            if not isinstance(entry, dict):
+                return False
+            location = entry.get("location")
+            if not location or not isinstance(location, str):
+                return False
+        return True
 
     def _safe_load_config(self) -> Dict[str, Any]:
         if not self._CONFIG_PATH.exists():

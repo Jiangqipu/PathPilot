@@ -149,7 +149,16 @@
         "tools": [
           "amap__maps_direction_transit_integrated"
         ],
-        "log_label": "公共交通"
+        "log_label": "公共交通",
+        "conditions": [
+          {
+            "name": "requires_geo_slots",
+            "params": {
+              "slots": ["origin", "destination"],
+              "reason": "等待起终点坐标解析完成"
+            }
+          }
+        ]
       }
     },
     {

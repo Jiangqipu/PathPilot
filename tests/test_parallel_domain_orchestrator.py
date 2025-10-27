@@ -169,6 +169,36 @@ class ParallelDomainOrchestratorTests(unittest.TestCase):
         notes = session_ctx.get("transit_notes", [])
         self.assertTrue(any("跨城市公交规划已跳过" in note for note in notes))
 
+    def test_transit_plan_requires_geo_slots_condition(self):
+        spec = self.orchestrator._get_task_spec("transit_plan")
+        self.assertIsNotNone(spec)
+        plan = [
+            {
+                "tool": "amap__maps_direction_transit_integrated",
+                "args": {
+                    "origin": "113.696194,34.787462",
+                    "destination": "116.994196,35.608196",
+                },
+                "status": self.plan_manager.STATUS_PENDING,
+                "metadata": {"type": "transit"},
+            }
+        ]
+        analysis = {}
+
+        should_run, reason = self.orchestrator._should_run_subgraph(spec, plan, analysis, {"geo_cache": {}})
+        self.assertFalse(should_run)
+        self.assertEqual(reason, "等待起终点坐标解析完成")
+
+        session_ctx = {
+            "geo_cache": {
+                "origin": {"location": "113.696194,34.787462"},
+                "destination": {"location": "116.994196,35.608196"},
+            }
+        }
+        should_run, reason = self.orchestrator._should_run_subgraph(spec, plan, analysis, session_ctx)
+        self.assertTrue(should_run)
+        self.assertIsNone(reason)
+
 
 if __name__ == "__main__":
     unittest.main()
