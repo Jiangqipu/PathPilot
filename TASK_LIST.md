@@ -26,6 +26,16 @@
 - **目标**：集成 `langgraph-checkpoint` 3.0，实现 AgentState / session / progress 的断点续跑、回放与加密存储，保障长任务稳定性。
 - **风险点**：自定义对象的序列化与回滚流程需详细测试。
 
+### ✅ 任务9：城市归一化策略统一与别名缓存
+- **涉及文件**：`src/tool_runtime_coordinator.py`、`src/langgraph_app.py`
+- **目标**：用 LangGraph 1.0 提供的会话态共享能力统一城市归一化逻辑，清理 `_sanitize_city` 旧实现，落地 `normalize_city_value` + alias 缓存，避免硬编码映射。
+- **风险点**：需确保历史会话中的城市别名仍能回放，注意 Session Context 写入格式兼容旧数据。
+
+### ✅ 任务10：Tool Runtime 城市归一化单元测试
+- **涉及文件**：`tests/test_tool_runtime_resilience.py`、`tests/test_tool_runtime_normalization.py`（新增）
+- **目标**：覆盖中文/英文/别名场景，验证 `normalize_city_value` 的缓存、软匹配与 Session 回写逻辑，确保 LangGraph 并行节点共享同一城市上下文。
+- **风险点**：测试中需避免重新引入硬编码映射，可通过参数化和伪造 session context 实现。
+
 ---
 
 ## 优先级 P1

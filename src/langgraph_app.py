@@ -114,11 +114,15 @@ class LangGraphApp:
         self.mcp_manager = mcp_manager
         self.max_consecutive_failures = max_consecutive_failures
         self.repetition_window = repetition_window
-        self.tool_runtime = ToolRuntimeCoordinator(mcp_manager, llm_manager=llm_manager)
+        self.telemetry_recorder = TelemetryRecorder()
+        self.tool_runtime = ToolRuntimeCoordinator(
+            mcp_manager,
+            llm_manager=llm_manager,
+            telemetry_recorder=self.telemetry_recorder,
+        )
         self.slot_filler = SlotFiller()
         self.strategy_store = StrategyStore()
         self.plan_manager = PlanManager()
-        self.telemetry_recorder = TelemetryRecorder()
         self.batch_enhancer = BatchProcessingEnhancer()
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
@@ -590,7 +594,11 @@ class LangGraphApp:
             return None
         return tool_name if '__' in tool_name else tool_name.replace('.', '__')
 
-    def _normalize_city_value(self, value: Optional[str]) -> Optional[str]:
+    def _normalize_city_value(
+        self,
+        value: Optional[str],
+        session_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
         if not isinstance(value, str):
             return None
         candidate = value.strip()
@@ -599,7 +607,7 @@ class LangGraphApp:
         normalizer = getattr(self.tool_runtime, "normalize_city_value", None)
         if callable(normalizer):
             try:
-                normalized = normalizer(candidate)
+                normalized = normalizer(candidate, session_ctx or self.session_context)
                 if normalized:
                     return normalized
             except Exception:
@@ -621,14 +629,18 @@ class LangGraphApp:
         plan_metadata = plan_item.get('metadata') if isinstance(plan_item, dict) else {}
         plan_type = plan_metadata.get('type') if isinstance(plan_metadata, dict) else None
         hotel_target = slots.get('hotel_target') or slots.get('destination_address')
-        dest_city = slots.get('destination_city') or slots.get('city')
-        dest_city = dest_city[:-1] if isinstance(dest_city, str) and dest_city.endswith('市') else dest_city
+        dest_city_raw = slots.get('destination_city') or slots.get('city')
+        dest_city_norm = None
+        if isinstance(dest_city_raw, str) and dest_city_raw.strip():
+            dest_city_norm = self._normalize_city_value(dest_city_raw, self.session_context)
+        dest_city = dest_city_norm or (dest_city_raw.strip() if isinstance(dest_city_raw, str) else dest_city_raw)
         if normalized == "12306__get-current-date":
             return "查询当前日期以锁定目标日期"
         if normalized == "amap__maps_weather":
             city = args.get('city') if isinstance(args, dict) else None
             if isinstance(city, str) and city.strip():
-                return f"获取{city.strip()}的天气预报数据"
+                norm_city = self._normalize_city_value(city, self.session_context) or city.strip()
+                return f"获取{norm_city}的天气预报数据"
             return "获取天气预报数据"
         if normalized == "amap__maps_text_search":
             if plan_type == 'hotel_search' and hotel_target:
@@ -2894,8 +2906,8 @@ class LangGraphApp:
             dest_city = None
             if isinstance(slots, dict):
                 dest_city = slots.get('destination_city') or slots.get('city')
-            if isinstance(dest_city, str) and dest_city:
-                normalized_city = dest_city[:-1] if dest_city.endswith('市') else dest_city
+            if isinstance(dest_city, str) and dest_city.strip():
+                normalized_city = self._normalize_city_value(dest_city, self.session_context) or dest_city.strip()
                 if normalized_city and call_args.get('city') != normalized_city:
                     call_args['city'] = normalized_city
                     call_args['citylimit'] = True

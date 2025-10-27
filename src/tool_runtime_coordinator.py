@@ -14,6 +14,7 @@ from src.rules_registry import get_rules_registry
 
 if TYPE_CHECKING:
     from src.unified_llm_manager import UnifiedLLMManager
+    from src.telemetry import TelemetryRecorder
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,13 @@ class ToolRuntimeCoordinator:
 
     DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "tool_runtime_policy.json"
 
-    def __init__(self, mcp_manager: MultiMCPManager, config_path: Optional[Path] = None, llm_manager: Optional["UnifiedLLMManager"] = None) -> None:
+    def __init__(
+        self,
+        mcp_manager: MultiMCPManager,
+        config_path: Optional[Path] = None,
+        llm_manager: Optional["UnifiedLLMManager"] = None,
+        telemetry_recorder: Optional["TelemetryRecorder"] = None,
+    ) -> None:
         self.mcp_manager = mcp_manager
         self._llm_manager = llm_manager
         self._config = self._load_config(config_path)
@@ -53,6 +60,16 @@ class ToolRuntimeCoordinator:
         self._completed_signatures: Set[str] = set()
         self._name_cache_key = "_name_cache"
         self._city_cache_key = "_city_cache"
+        self._city_alias_cache: Dict[str, str] = {}
+        self._telemetry = telemetry_recorder
+        resilience_cfg = (self._config.get("general", {}) or {}).get("resilience", {}) or {}
+        self._resilience_enabled = bool(resilience_cfg.get("enabled", False)) and self._telemetry is not None
+        self._resilience_window = int(resilience_cfg.get("window", 10) or 10)
+        self._resilience_threshold = float(resilience_cfg.get("threshold", 0.6) or 0.6)
+        self._resilience_min_failures = int(resilience_cfg.get("min_failures", 3) or 3)
+        self._resilience_cooldown = int(resilience_cfg.get("cooldown", 180) or 180)
+        self._resilience_exempt = set(resilience_cfg.get("exempt_tools", []) or [])
+        self._resilience_state: Dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Public helpers
@@ -98,6 +115,153 @@ class ToolRuntimeCoordinator:
         self._completed_signatures.clear()
         return completed
 
+    def normalize_city_value(
+        self,
+        value: Any,
+        session_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        cleaned = self._clean_city_string(value)
+        if cleaned is None:
+            return None
+
+        key = cleaned.lower()
+        session_aliases = None
+        if isinstance(session_ctx, dict):
+            session_aliases = session_ctx.setdefault("city_aliases", {})
+            canonical = session_aliases.get(key)
+            if canonical:
+                self._city_alias_cache[key] = canonical
+                return canonical
+
+        canonical = self._city_alias_cache.get(key)
+        if canonical:
+            if session_aliases is not None:
+                session_aliases[key] = canonical
+            return canonical
+
+        canonical = self._normalize_city_tokens(cleaned)
+        if not canonical:
+            return None
+        self._register_city_alias(key, canonical, session_aliases)
+        return canonical
+
+    def _register_city_alias(
+        self,
+        alias_key: str,
+        canonical: str,
+        session_aliases: Optional[Dict[str, str]] = None,
+    ) -> None:
+        if not alias_key or not canonical:
+            return
+        alias_norm = alias_key.strip().lower()
+        canonical_norm = canonical.strip()
+        if not alias_norm or not canonical_norm:
+            return
+        canonical_lower = canonical_norm.lower()
+
+        variants: set[str] = set()
+
+        def _capture(key: Optional[str]) -> None:
+            if not key:
+                return
+            variants.add(key)
+            if key.endswith("市") and len(key) > 1:
+                variants.add(key[:-1])
+
+        _capture(alias_norm)
+        _capture(canonical_lower)
+        if not canonical_lower.isascii() and not canonical_lower.endswith("市") and canonical_lower:
+            variants.add(f"{canonical_lower}市")
+
+        for variant in variants:
+            if not variant:
+                continue
+            self._city_alias_cache[variant] = canonical_norm
+            if isinstance(session_aliases, dict):
+                session_aliases[variant] = canonical_norm
+
+    def _clean_city_string(self, value: Any) -> Optional[str]:
+        if not value:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        text = re.sub(r"\s+", "", text)
+        if not text:
+            return None
+        return text
+
+    def _normalize_city_tokens(self, text: str) -> Optional[str]:
+        candidate = text.strip()
+        if not candidate:
+            return None
+        candidate = candidate.replace("·", "")
+
+        ascii_like = bool(re.fullmatch(r"[A-Za-z]+", candidate))
+        if ascii_like:
+            normalized = candidate.lower()
+            if normalized.endswith("city") and len(normalized) > 4:
+                normalized = normalized[:-4]
+            return normalized or None
+
+        # 处理常见行政区后缀，尽量保留主体名称
+        suffixes = (
+            "特别行政区",
+            "自治州",
+            "地区",
+            "新区",
+            "市辖区",
+            "市区",
+        )
+        for suffix in suffixes:
+            if candidate.endswith(suffix) and len(candidate) > len(suffix):
+                candidate = candidate[: -len(suffix)]
+                break
+        if len(candidate) > 1 and candidate.endswith("市"):
+            candidate = candidate[:-1]
+        return candidate or text
+
+    def _check_resilience_block(self, tool_full_name: str) -> Optional[Dict[str, Any]]:
+        if not self._resilience_enabled:
+            return None
+        if tool_full_name in self._resilience_exempt:
+            return None
+        now = time.time()
+        expiry = self._resilience_state.get(tool_full_name)
+        if expiry is not None:
+            if now < expiry:
+                return {
+                    "success": False,
+                    "error_type": "RESILIENCE_HOLD",
+                    "error": f"工具 {tool_full_name} 正在冷却期内，暂不重试。",
+                    "cooldown": max(0, int(expiry - now)),
+                }
+            self._resilience_state.pop(tool_full_name, None)
+        if not self._telemetry:
+            return None
+        stats = self._telemetry.should_circuit_break(
+            tool_full_name,
+            threshold=self._resilience_threshold,
+            window=self._resilience_window,
+            minimum_failures=self._resilience_min_failures,
+        )
+        if not stats.get("should_trip"):
+            return None
+        cooldown_expiry = now + self._resilience_cooldown
+        self._resilience_state[tool_full_name] = cooldown_expiry
+        failures = stats.get("failures", 0)
+        total = stats.get("total", 0)
+        return {
+            "success": False,
+            "error_type": "RESILIENCE_HOLD",
+            "error": (
+                f"工具 {tool_full_name} 最近 {failures}/{total} 次调用失败，已进入冷却窗口，"
+                "将使用备选策略或延后重试。"
+            ),
+            "cooldown": self._resilience_cooldown,
+            "stats": stats,
+        }
+
 
     async def post_process(
         self,
@@ -141,6 +305,9 @@ class ToolRuntimeCoordinator:
         """在正式调用前，根据策略预校验并补齐参数。"""
         args = dict(tool_args or {})
         profile = self._tool_profiles.get(tool_full_name) or {}
+        resilience_block = self._check_resilience_block(tool_full_name)
+        if resilience_block is not None:
+            return args, resilience_block
         handler_name = profile.get("preflight")
         if not handler_name:
             return args, None
@@ -369,7 +536,7 @@ class ToolRuntimeCoordinator:
                 if isinstance(entry, dict):
                     district = entry.get("district") or (entry.get("raw") or {}).get("district")
                     if isinstance(district, str) and district:
-                        nm = self._sanitize_city(district)
+                        nm = self.normalize_city_value(district, session_context)
                         if nm and nm not in district_candidates:
                             district_candidates.append(nm)
         except Exception:
@@ -470,14 +637,20 @@ class ToolRuntimeCoordinator:
         baseline = result
         run_fallback = False
         if result.get("success"):
-            validated = self._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
+            validated = self._validate_geo_result_with_common_sense(
+                tool_args,
+                plan_metadata,
+                result,
+                session_context,
+            )
             if validated.get("success"):
                 needs_disambiguation = False
                 if _looks_like_poi_name(original_query):
                     needs_disambiguation = True
                 else:
-                    expected_city = self._sanitize_city(
-                        tool_args.get("city") or plan_metadata.get("expected_city")
+                    expected_city = self.normalize_city_value(
+                        tool_args.get("city") or plan_metadata.get("expected_city"),
+                        session_context,
                     )
                     candidate_city = None
                     payload = validated.get("result") or {}
@@ -486,11 +659,12 @@ class ToolRuntimeCoordinator:
                         if isinstance(results_block, list) and results_block:
                             primary = results_block[0]
                             if isinstance(primary, dict):
-                                candidate_city = self._sanitize_city(
-                                    primary.get("city") or primary.get("district")
+                                candidate_city = self.normalize_city_value(
+                                    primary.get("city") or primary.get("district"),
+                                    session_context,
                                 )
                         elif payload.get("city"):
-                            candidate_city = self._sanitize_city(payload.get("city"))
+                            candidate_city = self.normalize_city_value(payload.get("city"), session_context)
                     if expected_city and candidate_city and expected_city != candidate_city:
                         needs_disambiguation = True
 
@@ -637,11 +811,11 @@ class ToolRuntimeCoordinator:
             return candidate, {"status": "geo_refine_missing_location"}
         old_location = candidate.get("location") if isinstance(candidate.get("location"), str) else None
         distance = self._distance_between_locations(old_location, new_location) if old_location else None
-        expected_city_norm = self._sanitize_city(expectation.get("expected_city"))
+        expected_city_norm = self.normalize_city_value(expectation.get("expected_city"))
         new_city_norm = None
         if isinstance(best, dict):
             for key in ("city", "cityname", "district", "adname", "pname"):
-                value = self._sanitize_city(best.get(key))
+                value = self.normalize_city_value(best.get(key))
                 if value:
                     new_city_norm = value
                     break
@@ -713,7 +887,7 @@ class ToolRuntimeCoordinator:
         slot_key = (plan_metadata or {}).get("slot_key")
         address_text = str(tool_args.get("address") or tool_args.get("keywords") or original_query or "")
         tokens = self._extract_geo_tokens(address_text)
-        expected_city = self._sanitize_city(tool_args.get("city") or plan_metadata.get("expected_city"))
+        expected_city = self.normalize_city_value(tool_args.get("city") or plan_metadata.get("expected_city"))
         expected_adcode = None
         if plan_metadata.get("expected_adcode"):
             expected_adcode = str(plan_metadata.get("expected_adcode")).strip()
@@ -812,7 +986,7 @@ class ToolRuntimeCoordinator:
         for source in (detail_entry, poi):
             if isinstance(source, dict):
                 for key in ("city", "cityname", "district", "adname", "pname"):
-                    value = self._sanitize_city(source.get(key))
+                    value = self.normalize_city_value(source.get(key))
                     if value:
                         city = value
                         break
@@ -873,7 +1047,7 @@ class ToolRuntimeCoordinator:
         for source in (detail_entry, poi_entry):
             if isinstance(source, dict):
                 for key in ("city", "cityname", "district", "adname", "pname"):
-                    value = self._sanitize_city(source.get(key))
+                    value = self.normalize_city_value(source.get(key))
                     if value:
                         candidate_city = value
                         break
@@ -1036,9 +1210,9 @@ class ToolRuntimeCoordinator:
 
         city = candidate.get("city")
         if not city and isinstance(detail_entry, dict):
-            city = self._sanitize_city(detail_entry.get("city") or detail_entry.get("cityname"))
+            city = self.normalize_city_value(detail_entry.get("city") or detail_entry.get("cityname"))
         if not city and isinstance(text_entry, dict):
-            city = self._sanitize_city(text_entry.get("city") or text_entry.get("cityname"))
+            city = self.normalize_city_value(text_entry.get("city") or text_entry.get("cityname"))
 
         normalized = {
             "id": candidate.get("id"),
@@ -1194,12 +1368,13 @@ class ToolRuntimeCoordinator:
                 candidate = results_list[0]
                 if isinstance(candidate, dict) and candidate.get("location"):
                     primary = candidate
-                    city = candidate.get("city") or candidate.get("district") or tool_args.get("city")
+                    raw_city = candidate.get("city") or candidate.get("district") or tool_args.get("city")
+                    city = self.normalize_city_value(raw_city, session_context)
                     entry = {
                         "location": candidate.get("location"),
                         "name": candidate.get("name"),
                         "address": candidate.get("formatted_address") or candidate.get("address") or tool_args.get("address"),
-                        "city": self._sanitize_city(city),
+                        "city": city,
                         "source": candidate.get("source") or "maps_geo",
                         "quality": "high",
                         "raw": candidate,
@@ -1210,7 +1385,7 @@ class ToolRuntimeCoordinator:
                     "location": payload.get("location"),
                     "name": payload.get("name"),
                     "address": payload.get("formatted_address") or payload.get("address") or tool_args.get("address"),
-                    "city": self._sanitize_city(tool_args.get("city")),
+                    "city": self.normalize_city_value(tool_args.get("city"), session_context),
                     "source": payload.get("source") or "maps_geo",
                     "quality": "high",
                     "raw": payload,
@@ -1303,12 +1478,13 @@ class ToolRuntimeCoordinator:
         location = primary.get("location")
         if not location:
             return
-        city = primary.get("city") or tool_args.get("city")
+        raw_city = primary.get("city") or tool_args.get("city")
+        city = self.normalize_city_value(raw_city, session_context)
         entry = {
             "location": location,
             "name": primary.get("name"),
             "address": primary.get("address"),
-            "city": self._sanitize_city(city),
+            "city": city,
             "source": "maps_text_search",
             "quality": "medium",
             "confidence": 0.6,
@@ -1354,7 +1530,7 @@ class ToolRuntimeCoordinator:
                 "name": p.get("name"),
                 "address": p.get("address"),
                 "location": p.get("location"),
-                "city": p.get("city") or tool_args.get("city"),
+                "city": self.normalize_city_value(p.get("city") or tool_args.get("city"), session_context),
             }
             if item["id"]:
                 compact.append(item)
@@ -1470,7 +1646,7 @@ class ToolRuntimeCoordinator:
             station_map.setdefault(record["station_name"], record["station_code"])
 
         city_arg = tool_args.get("city") or tool_args.get("citys")
-        city_key = self._sanitize_city(city_arg)
+        city_key = self.normalize_city_value(city_arg, session_context)
         if city_key:
             city_cache[city_key] = records
 
@@ -1530,7 +1706,7 @@ class ToolRuntimeCoordinator:
                 for slot, meta in slot_meta.items():
                     candidate_city = None
                     if isinstance(meta, dict):
-                        candidate_city = self._sanitize_city(meta.get("station_name"))
+                        candidate_city = self.normalize_city_value(meta.get("station_name"), session_context)
                     if candidate_city and self._city_matches(city_key, candidate_city):
                         return slot
         return None
@@ -1541,7 +1717,7 @@ class ToolRuntimeCoordinator:
         for key in ("city", "district", "adname", "pname", "name", "address"):
             value = entry.get(key)
             if isinstance(value, str):
-                normalized = self._sanitize_city(value)
+                normalized = self.normalize_city_value(value)
                 if normalized:
                     return normalized
         return None
@@ -1550,27 +1726,6 @@ class ToolRuntimeCoordinator:
         if not target or not candidate:
             return False
         return target == candidate or target in candidate or candidate in target
-
-    def _sanitize_city(self, city: Any) -> Optional[str]:
-        if not city:
-            return None
-        cleaned = str(city).strip()
-        if not cleaned:
-            return None
-        if '|' in cleaned:
-            cleaned = cleaned.split('|', 1)[0]
-        suffixes = ('风景区', '景区', '园区', '校区', '新区')
-        for suffix in suffixes:
-            if cleaned.endswith(suffix):
-                match = re.match(r'([一-龥]{2,6}?)[一-龥]*(?:风景区|景区|园区|校区|新区)$', cleaned)
-                if match:
-                    cleaned = match.group(1)
-                else:
-                    cleaned = cleaned[:-len(suffix)]
-                break
-        if cleaned.endswith('市') and len(cleaned) > 1:
-            cleaned = cleaned[:-1]
-        return cleaned or None
 
     def _select_station_for_slot(
         self,
@@ -1713,6 +1868,7 @@ class ToolRuntimeCoordinator:
         tool_args: Dict[str, Any],
         plan_metadata: Dict[str, Any],
         geo_result: Dict[str, Any],
+        session_context: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         if not isinstance(geo_result, dict):
             return {
@@ -1764,14 +1920,17 @@ class ToolRuntimeCoordinator:
             })
             return failure
 
-        expected_city = self._sanitize_city(tool_args.get("city") or plan_metadata.get("expected_city"))
+        expected_city = self.normalize_city_value(
+            tool_args.get("city") or plan_metadata.get("expected_city"),
+            session_context,
+        )
         candidate_city: Optional[str] = None
         for key in ("city", "cityname", "district", "adname", "pname"):
-            candidate_city = self._sanitize_city(primary.get(key))
+            candidate_city = self.normalize_city_value(primary.get(key), session_context)
             if candidate_city:
                 break
         if not candidate_city:
-            candidate_city = self._sanitize_city(payload.get("city"))
+            candidate_city = self.normalize_city_value(payload.get("city"), session_context)
 
         attachments = geo_result.setdefault("attachments", {})
         validation_meta = attachments.setdefault("geo_validation", {})
@@ -1826,20 +1985,6 @@ class ToolRuntimeCoordinator:
     # ------------------------------------------------------------------
     # Shared utilities
     # ------------------------------------------------------------------
-    @staticmethod
-    def normalize_city_value(value: Optional[str]) -> Optional[str]:
-        if not value:
-            return None
-        cleaned = str(value).strip()
-        if not cleaned:
-            return None
-        if cleaned.endswith("市") and len(cleaned) > 1:
-            cleaned = cleaned[:-1]
-        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,8}", cleaned):
-            return None
-        return cleaned or None
-
-
 __all__ = ["ToolRuntimeCoordinator", "RepetitionPolicy"]
 
 # Heuristic: detect POI-like names (config-driven)
