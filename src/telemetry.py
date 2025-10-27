@@ -29,7 +29,9 @@ class TelemetryRecorder:
             "parallel_batches": [],
             "plan_critic": [],
             "model_decisions": [],
+            "tool_history": {},
         }
+        self._history_limit = 50
         self.sdk_config = self._load_sdk_config()
         self._sdk_client_factory = sdk_client_factory
         self._sdk_client: Any = None
@@ -48,6 +50,7 @@ class TelemetryRecorder:
                     self.data.setdefault("parallel_batches", [])
                     self.data.setdefault("plan_critic", [])
                     self.data.setdefault("model_decisions", [])
+                    self.data.setdefault("tool_history", {})
             except json.JSONDecodeError:
                 pass
 
@@ -150,7 +153,9 @@ class TelemetryRecorder:
         self._maybe_send_sdk({"type": "model_decision", "conversation_id": conversation_id, "payload": entry})
 
     def record_execution(self, results: Iterable[Dict[str, Any]]) -> None:
+        payload = []
         for result in results:
+            payload.append(result)
             tool_name = result.get("tool")
             if not tool_name:
                 continue
@@ -158,16 +163,30 @@ class TelemetryRecorder:
                 "success": 0,
                 "failure": 0,
                 "latencies": [],
+                "errors": {},
             })
-            if result.get("success"):
+            success = bool(result.get("success"))
+            if success:
                 tool_stats["success"] += 1
             else:
                 tool_stats["failure"] += 1
+                error_type = result.get("error_type") or "UNKNOWN"
+                errors = tool_stats.setdefault("errors", {})
+                errors[error_type] = errors.get(error_type, 0) + 1
             latency = result.get("response_time")
             if isinstance(latency, (int, float)):
                 tool_stats["latencies"].append(latency)
+            history = self.data.setdefault("tool_history", {}).setdefault(tool_name, [])
+            history.append({
+                "timestamp": result.get("timestamp"),
+                "success": success,
+                "error_type": result.get("error_type"),
+                "response_time": latency,
+            })
+            if len(history) > self._history_limit:
+                del history[:-self._history_limit]
         self._flush()
-        self._maybe_send_sdk({"type": "execution_batch", "payload": list(results)})
+        self._maybe_send_sdk({"type": "execution_batch", "payload": payload})
 
     def record_parallel_batch(self, info: Dict[str, Any]) -> None:
         entry = dict(info or {})
@@ -224,6 +243,41 @@ class TelemetryRecorder:
         if not latencies:
             return None
         return statistics.mean(latencies)
+
+    def failure_stats(self, tool_name: str, window: int = 10) -> Dict[str, Any]:
+        history = self.data.get("tool_history", {}).get(tool_name, [])
+        if window > 0:
+            history = history[-window:]
+        total = len(history)
+        failures = sum(1 for entry in history if not entry.get("success"))
+        ratio = failures / total if total else 0.0
+        error_breakdown: Dict[str, int] = {}
+        for entry in history:
+            if entry.get("success"):
+                continue
+            error = entry.get("error_type") or "UNKNOWN"
+            error_breakdown[error] = error_breakdown.get(error, 0) + 1
+        return {
+            "total": total,
+            "failures": failures,
+            "failure_ratio": ratio,
+            "error_breakdown": error_breakdown,
+        }
+
+    def should_circuit_break(
+        self,
+        tool_name: str,
+        *,
+        threshold: float,
+        window: int,
+        minimum_failures: int,
+    ) -> Dict[str, Any]:
+        stats = self.failure_stats(tool_name, window)
+        stats["should_trip"] = (
+            stats["failures"] >= minimum_failures
+            and stats["failure_ratio"] >= threshold
+        )
+        return stats
 
     def rank_tools(self, candidates: Iterable[str]) -> List[str]:
         scored = []

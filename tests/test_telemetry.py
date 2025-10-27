@@ -70,3 +70,62 @@ def test_record_model_decision(tmp_path):
     stored = json.loads(log_path.read_text(encoding="utf-8"))
     assert "model_decisions" in stored
     assert stored["model_decisions"][0]["detail"]["current"] == "deepseek-reasoner"
+
+
+def test_record_execution_tracks_failures(tmp_path):
+    log_path = tmp_path / "telemetry.json"
+    recorder = TelemetryRecorder(path=log_path)
+
+    recorder.record_execution([
+        {
+            "tool": "demo__flaky",
+            "success": False,
+            "error_type": "NETWORK_ERROR",
+            "response_time": 1.2,
+            "timestamp": "2025-10-26T12:00:00Z",
+        },
+        {
+            "tool": "demo__flaky",
+            "success": True,
+            "response_time": 0.8,
+            "timestamp": "2025-10-26T12:00:01Z",
+        },
+    ])
+
+    stats = recorder.failure_stats("demo__flaky", window=5)
+    assert stats["total"] == 2
+    assert stats["failures"] == 1
+    assert stats["error_breakdown"]["NETWORK_ERROR"] == 1
+
+
+def test_should_circuit_break(tmp_path):
+    log_path = tmp_path / "telemetry.json"
+    recorder = TelemetryRecorder(path=log_path)
+
+    for _ in range(4):
+        recorder.record_execution([
+            {
+                "tool": "demo__fail",
+                "success": False,
+                "error_type": "API_FAILURE",
+                "response_time": 1.0,
+                "timestamp": "2025-10-26T12:00:00Z",
+            }
+        ])
+    recorder.record_execution([
+        {
+            "tool": "demo__fail",
+            "success": True,
+            "response_time": 0.5,
+            "timestamp": "2025-10-26T12:01:00Z",
+        }
+    ])
+
+    stats = recorder.should_circuit_break(
+        "demo__fail",
+        threshold=0.6,
+        window=5,
+        minimum_failures=3,
+    )
+    assert stats["total"] == 5
+    assert stats["should_trip"] is True

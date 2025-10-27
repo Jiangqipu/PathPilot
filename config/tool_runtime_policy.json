@@ -10,7 +10,17 @@
       "amap__maps_distance",
       "amap__maps_geo"
     ],
-    "cooldown_seconds": 180
+    "cooldown_seconds": 180,
+    "resilience": {
+      "enabled": true,
+      "window": 10,
+      "threshold": 0.6,
+      "min_failures": 3,
+      "cooldown": 180,
+      "exempt_tools": [
+        "amap__maps_text_search"
+      ]
+    }
   },
   "tools": {
     "amap__maps_geo": {
