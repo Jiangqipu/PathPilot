@@ -30,6 +30,7 @@ class TelemetryRecorder:
             "plan_critic": [],
             "model_decisions": [],
             "tool_history": {},
+            "city_normalization": [],
         }
         self._history_limit = 50
         self.sdk_config = self._load_sdk_config()
@@ -51,6 +52,7 @@ class TelemetryRecorder:
                     self.data.setdefault("plan_critic", [])
                     self.data.setdefault("model_decisions", [])
                     self.data.setdefault("tool_history", {})
+                    self.data.setdefault("city_normalization", [])
             except json.JSONDecodeError:
                 pass
 
@@ -188,6 +190,29 @@ class TelemetryRecorder:
         self._flush()
         self._maybe_send_sdk({"type": "execution_batch", "payload": payload})
 
+    def record_city_alias(
+        self,
+        *,
+        alias: str,
+        canonical: str,
+        scope: str = "global",
+        root_alias: Optional[str] = None,
+    ) -> None:
+        entry = {
+            "alias": alias,
+            "canonical": canonical,
+            "scope": scope,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        if root_alias:
+            entry["root_alias"] = root_alias
+        history = self.data.setdefault("city_normalization", [])
+        history.append(entry)
+        if len(history) > self._history_limit:
+            del history[:-self._history_limit]
+        self._flush()
+        self._maybe_send_sdk({"type": "city_normalization", "payload": entry})
+
     def record_parallel_batch(self, info: Dict[str, Any]) -> None:
         entry = dict(info or {})
         entry["timestamp"] = datetime.utcnow().isoformat()
@@ -297,6 +322,7 @@ class TelemetryRecorder:
             "plan_trace_records": len(self.data.get("plan_trace", [])),
             "plan_critic_records": len(self.data.get("plan_critic", [])),
             "model_decision_records": len(self.data.get("model_decisions", [])),
+            "city_normalization_records": len(self.data.get("city_normalization", [])),
         }
 
     def _maybe_send_sdk(self, event: Dict[str, Any]) -> None:

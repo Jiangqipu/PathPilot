@@ -146,7 +146,12 @@ class ToolRuntimeCoordinator:
         canonical = self._normalize_city_tokens(cleaned)
         if not canonical:
             return None
-        self._register_city_alias(key, canonical, session_aliases)
+        self._register_city_alias(
+            key,
+            canonical,
+            session_aliases,
+            source_alias=cleaned,
+        )
         return canonical
 
     def tool_failure_stats(self, tool_name: str, window: int = 10) -> Dict[str, Any]:
@@ -162,6 +167,8 @@ class ToolRuntimeCoordinator:
         alias_key: str,
         canonical: str,
         session_aliases: Optional[Dict[str, str]] = None,
+        *,
+        source_alias: Optional[str] = None,
     ) -> None:
         if not alias_key or not canonical:
             return
@@ -185,12 +192,28 @@ class ToolRuntimeCoordinator:
         if not canonical_lower.isascii() and not canonical_lower.endswith("市") and canonical_lower:
             variants.add(f"{canonical_lower}市")
 
+        root_alias = source_alias.strip() if isinstance(source_alias, str) else alias_norm
+
         for variant in variants:
             if not variant:
                 continue
+            previous = self._city_alias_cache.get(variant)
             self._city_alias_cache[variant] = canonical_norm
             if isinstance(session_aliases, dict):
                 session_aliases[variant] = canonical_norm
+            if previous == canonical_norm:
+                continue
+            if self._telemetry:
+                try:
+                    scope = "session" if isinstance(session_aliases, dict) else "global"
+                    self._telemetry.record_city_alias(
+                        alias=variant,
+                        canonical=canonical_norm,
+                        scope=scope,
+                        root_alias=root_alias,
+                    )
+                except Exception:
+                    pass
 
     def _clean_city_string(self, value: Any) -> Optional[str]:
         if not value:

@@ -72,6 +72,21 @@ def test_record_model_decision(tmp_path):
     assert stored["model_decisions"][0]["detail"]["current"] == "deepseek-reasoner"
 
 
+def test_record_city_alias(tmp_path):
+    log_path = tmp_path / "telemetry.json"
+    recorder = TelemetryRecorder(path=log_path)
+    recorder.record_city_alias(alias="郑州", canonical="郑州", scope="global", root_alias="郑州")
+
+    stored = json.loads(log_path.read_text(encoding="utf-8"))
+    records = stored.get("city_normalization")
+    assert isinstance(records, list) and records
+    entry = records[0]
+    assert entry["alias"] == "郑州"
+    assert entry["canonical"] == "郑州"
+    assert entry["scope"] == "global"
+    assert entry["root_alias"] == "郑州"
+
+
 def test_record_execution_tracks_failures(tmp_path):
     log_path = tmp_path / "telemetry.json"
     recorder = TelemetryRecorder(path=log_path)
