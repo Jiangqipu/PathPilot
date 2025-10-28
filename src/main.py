@@ -56,6 +56,12 @@ async def main_loop(app: LangGraphApp):
                     if message:
                         print(f"  {message}")
                 print(f"{'='*50}")
+            token_usage = result.get("token_usage") if isinstance(result, dict) else None
+            if isinstance(token_usage, dict) and token_usage.get("total"):
+                print(
+                    f"  🔢 Token: prompt {token_usage.get('prompt', 0)} / "
+                    f"completion {token_usage.get('completion', 0)} / total {token_usage.get('total', 0)}"
+                )
             print(f"{'='*50}\n")
             
         except (KeyboardInterrupt, asyncio.CancelledError):

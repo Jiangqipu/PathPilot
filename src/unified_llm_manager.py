@@ -22,6 +22,7 @@ class UnifiedLLMManager:
         self.clients: Dict[str, Any] = {}
         self.current_model: Optional[ModelInfo] = None
         self.available_models: List[ModelInfo] = []
+        self.token_usage: Dict[str, int] = {"prompt": 0, "completion": 0, "total": 0}
         self._initialize_models()
     
     def _initialize_models(self):
@@ -63,6 +64,59 @@ class UnifiedLLMManager:
 
     def get_current_model(self) -> Optional[ModelInfo]:
         return self.current_model
+
+    def get_token_usage(self) -> Dict[str, int]:
+        return dict(self.token_usage)
+
+    def _record_usage(self, usage: Any) -> None:
+        if not usage:
+            return
+        if hasattr(usage, "model_dump"):
+            usage = usage.model_dump()
+        if hasattr(usage, "dict"):
+            usage = usage.dict()
+        prompt = None
+        completion = None
+        total = None
+        if isinstance(usage, dict):
+            prompt = usage.get("prompt_tokens")
+            completion = usage.get("completion_tokens")
+            total = usage.get("total_tokens")
+            if completion is None:
+                completion = usage.get("output_tokens")
+            if prompt is None:
+                prompt = usage.get("input_tokens")
+        else:
+            prompt = getattr(usage, "prompt_tokens", None)
+            completion = getattr(usage, "completion_tokens", None)
+            total = getattr(usage, "total_tokens", None)
+            if completion is None:
+                completion = getattr(usage, "output_tokens", None)
+            if prompt is None:
+                prompt = getattr(usage, "input_tokens", None)
+
+        prompt = int(prompt or 0)
+        completion = int(completion or 0)
+        if total is not None:
+            try:
+                total = int(total)
+            except (TypeError, ValueError):
+                total = None
+        if total is None:
+            total = prompt + completion
+        self.token_usage["prompt"] += prompt
+        self.token_usage["completion"] += completion
+        self.token_usage["total"] += total
+
+    def _record_usage_from_response(self, response: Any) -> None:
+        if response is None:
+            return
+        usage = getattr(response, "usage", None)
+        if usage is None and isinstance(response, dict):
+            usage = response.get("usage")
+        if usage is None:
+            return
+        self._record_usage(usage)
     
     def set_model_by_name(self, name: str):
         if name in {"", "auto", "default"}:
@@ -131,6 +185,7 @@ class UnifiedLLMManager:
                     messages=messages,
                     temperature=temperature,
                 )
+                self._record_usage_from_response(response)
                 content = response.choices[0].message.content or ''
             elif provider == 'qwen':
                 response = dashscope.Generation.call(
@@ -139,6 +194,7 @@ class UnifiedLLMManager:
                     result_format='message',
                     temperature=temperature,
                 )
+                self._record_usage_from_response(response)
                 if not (response and getattr(response, 'output', None) and response.output.choices):
                     return None
                 content = response.output.choices[0].message.content or ''
@@ -169,6 +225,7 @@ class UnifiedLLMManager:
                     messages=messages,
                     temperature=temperature,
                 )
+                self._record_usage_from_response(response)
                 content = response.choices[0].message.content or ''
             elif provider == 'qwen':
                 response = dashscope.Generation.call(
@@ -177,6 +234,7 @@ class UnifiedLLMManager:
                     result_format='message',
                     temperature=temperature,
                 )
+                self._record_usage_from_response(response)
                 if not (response and getattr(response, 'output', None) and response.output.choices):
                     return None
                 content = response.output.choices[0].message.content or ''
@@ -291,6 +349,7 @@ class UnifiedLLMManager:
             if provider == "openai" or provider == "deepseek":
                 client = self.clients.get(provider)
                 response = await client.chat.completions.create(model=self.current_model.model_id, messages=formatted_messages, **kwargs)
+                self._record_usage_from_response(response)
                 response_message = response.choices[0].message
                 tool_calls = []
                 if response_message.tool_calls:
@@ -304,6 +363,7 @@ class UnifiedLLMManager:
                 tools = kwargs.pop("tools", [])
                 qwen_tools = [t["function"] for t in tools if t["type"] == "function"]
                 response = dashscope.Generation.call(model=self.current_model.model_id, messages=formatted_messages, tools=qwen_tools, result_format="message", **kwargs)
+                self._record_usage_from_response(response)
                 if response and hasattr(response, 'output') and response.output and response.output.choices:
                     qwen_choice = response.output.choices[0]
                     tool_calls = []

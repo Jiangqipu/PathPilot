@@ -3168,15 +3168,35 @@ class LangGraphApp:
         if final_cycle_index >= 1:
             await self._log_update('log', f"⏱️ 第{final_cycle_index}轮耗时: {final_cycle_duration:.2f} 秒", update_queue)
         await self._log_update('log', f"⏱️ 总耗时: {total_duration:.2f} 秒", update_queue)
+        token_usage: Dict[str, Any] = {}
+        total_tokens = 0
+        if hasattr(self.llm_manager, "get_token_usage"):
+            try:
+                token_usage = self.llm_manager.get_token_usage() or {}
+                total_tokens = int(token_usage.get("total", 0) or 0)
+            except Exception:
+                token_usage = {}
+                total_tokens = 0
+        if total_tokens > 0:
+            token_line = (
+                f"🔢 累计Token: prompt {token_usage.get('prompt', 0)} / "
+                f"completion {token_usage.get('completion', 0)} / total {total_tokens}"
+            )
+            await self._log_update('log', token_line, update_queue)
+            if isinstance(self.last_run_telemetry, dict):
+                self.last_run_telemetry["token_usage"] = token_usage
         total_elapsed = round(total_duration, 2)
+        progress_detail = {
+            "elapsed_seconds": total_elapsed,
+        }
+        if total_tokens > 0:
+            progress_detail["token_usage"] = token_usage
         await self._record_progress_event(
             None,
             "completed",
             f"处理结束，总耗时 {total_elapsed:.2f} 秒",
             status="completed",
-            detail={
-                "elapsed_seconds": total_elapsed,
-            },
+            detail=progress_detail,
             queue=update_queue,
         )
         if update_queue:
@@ -3194,4 +3214,5 @@ class LangGraphApp:
                 'plan': final_state.get('plan', []),
                 'validation_feedback': final_state.get('validation_feedback', []),
                 'progress': self.progress_reporter.snapshot(),
+                'token_usage': token_usage,
             }
