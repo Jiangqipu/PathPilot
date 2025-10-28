@@ -476,6 +476,7 @@ class LangGraphApp:
         workflow.add_node("intent_analysis", self.intent_analysis_node)
         workflow.add_node("context_resolver", self.context_resolver_node)
         workflow.add_node("subgraph_orchestrator", self.subgraph_orchestrator_node)
+        workflow.add_node("plan_critic", self.plan_critic_node)
         workflow.add_node("plan_consolidator", self.plan_consolidator_node)
         workflow.add_node("model_selection", self.model_selection_node)
         workflow.add_node("router", self.router_node)
@@ -485,7 +486,8 @@ class LangGraphApp:
         workflow.set_entry_point("intent_analysis")
         workflow.add_edge("intent_analysis", "context_resolver")
         workflow.add_edge("context_resolver", "subgraph_orchestrator")
-        workflow.add_edge("subgraph_orchestrator", "plan_consolidator")
+        workflow.add_edge("subgraph_orchestrator", "plan_critic")
+        workflow.add_edge("plan_critic", "plan_consolidator")
         workflow.add_edge("plan_consolidator", "model_selection")
         workflow.add_edge("model_selection", "router")
         workflow.add_conditional_edges("router", self.should_continue, {"continue": "executor", "end": END})
@@ -964,9 +966,32 @@ class LangGraphApp:
                 merged_session["plan_parallel_baseline"] = self._baseline_max_parallel
             if self.max_parallel_tools is not None:
                 merged_session.setdefault("plan_critic_parallel_limit", self.max_parallel_tools)
+        if session_ctx is self.session_context:
+            self.session_context = self.session_context_model.bind(merged_session)
+        return {
+            "plan_working": updated_plan,
+            "plan_delta": plan_contrib,
+            "session_ctx": merged_session,
+            "subgraph_outputs": subgraph_outputs,
+        }
+
+    async def plan_critic_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
+        self._maybe_refresh_overrides()
+        queue = config.get("configurable", {}).get("update_queue") if config else None
+        analysis = state.get("analysis") or {}
+        session_ctx = state.get("session_ctx") if isinstance(state.get("session_ctx"), dict) else self.session_context
+        merged_session = session_ctx
+        updated_plan = list(state.get("plan_working") or [])
+        plan_contrib = list(state.get("plan_delta") or [])
+        subgraph_outputs = dict(state.get("subgraph_outputs") or {})
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
         decision = None
+        conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
+
+        if not isinstance(merged_session, dict):
+            merged_session = {}
+
         if self.plan_critic_enabled and self.plan_critic and updated_plan:
             needs_critic = any(
                 isinstance(item, dict)
@@ -987,6 +1012,7 @@ class LangGraphApp:
                 and pending_count <= 2
             ):
                 needs_critic = False
+
             if needs_critic:
                 signature = self._plan_critic_signature(updated_plan)
                 if signature != self._last_plan_critic_signature:
@@ -1011,6 +1037,7 @@ class LangGraphApp:
                     except Exception as exc:
                         await self._log_update("log", f"  -> [PlanCritic] 调整失败: {exc!r}", queue)
                         decision = None
+
                     if decision:
                         previous_parallel = self.max_parallel_tools
                         plan_changed = bool(decision.plan and decision.plan != updated_plan)
@@ -1037,21 +1064,18 @@ class LangGraphApp:
                             critic_detail["deferred"] = decision.adjustments["deferred"]
                         if critic_notes:
                             critic_detail["notes"] = critic_notes
+
                         if plan_changed or concurrency_changed or critic_notes:
                             summary_parts: List[str] = []
                             if concurrency_changed:
-                                summary_parts.append(
-                                    f"并行上限调整为 {self.max_parallel_tools}"
-                                )
+                                summary_parts.append(f"并行上限调整为 {self.max_parallel_tools}")
                             if decision.adjustments.get("promoted"):
                                 summary_parts.append(
-                                    "提升优先级: "
-                                    + ", ".join(decision.adjustments["promoted"])
+                                    "提升优先级: " + ", ".join(decision.adjustments["promoted"])
                                 )
                             if decision.adjustments.get("deferred"):
                                 summary_parts.append(
-                                    "延后任务: "
-                                    + ", ".join(decision.adjustments["deferred"])
+                                    "延后任务: " + ", ".join(decision.adjustments["deferred"])
                                 )
                             if not summary_parts and critic_notes:
                                 summary_parts.append("复核计划权重")
@@ -1064,6 +1088,7 @@ class LangGraphApp:
                                 detail={**critic_detail, "next_step": "模型路由"},
                                 queue=queue,
                             )
+
                             telemetry_payload: Dict[str, Any] = {
                                 "plan_changed": plan_changed,
                                 "concurrency_changed": concurrency_changed,
@@ -1098,6 +1123,7 @@ class LangGraphApp:
                             self.telemetry_recorder.record_plan_critic(conversation_id, cleaned_payload)
                             for note in critic_notes:
                                 await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
+
                         if concurrency_changed and isinstance(merged_session, dict):
                             merged_session["plan_critic_parallel_limit"] = self.max_parallel_tools
                         self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)
@@ -1107,13 +1133,18 @@ class LangGraphApp:
                     decision = None
             else:
                 self._last_plan_critic_signature = None
+        else:
+            self._last_plan_critic_signature = None
+
         if isinstance(merged_session, dict):
             if critic_notes:
                 merged_session["plan_critic_notes"] = critic_notes
             else:
                 merged_session.pop("plan_critic_notes", None)
-        if session_ctx is self.session_context:
+
+        if merged_session is self.session_context:
             self.session_context = self.session_context_model.bind(merged_session)
+
         return {
             "plan_working": updated_plan,
             "plan_delta": plan_contrib,

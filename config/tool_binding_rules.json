@@ -95,6 +95,7 @@
     },
     "amap__maps_search_detail": {
       "id": [
+        "plan.args.id",
         "plan.metadata.id",
         "state.session_ctx.poi_candidates.0.id"
       ]

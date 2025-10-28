@@ -60,9 +60,10 @@
 
 ## 优先级 P1
 
-### 任务4：Plan Critic 子图与 LLM 自适应调度
+### ✅ 任务4：Plan Critic 子图与 LLM 自适应调度
 - **涉及文件**：`src/graph/critics/plan_critic.py`（新增）、`src/langgraph_app.py`
 - **目标**：构建 Plan Critic 子图，依据执行轨迹自动调整计划优先级与并发批次，充分利用 `parallel_bundle` 与 `with_config` 提供的反馈，强化 LLM 主动纠偏能力。
+- **最新进展**：抽离 PlanCritic 评估为独立节点，重构 `subgraph_orchestrator` 输出，使并发调度与计划排序在图层中完成，恢复与 LangGraph 1.0 节点化设计的一致性。
 - **风险点**：增加 LLM 回合可能延长响应时间，需要设定超时与切换门限。
 
 ### ✅ 任务5：LangGraph Studio / SDK 遥测集成
@@ -100,7 +101,9 @@
 - [x] 任务1
 - [x] 任务2
 - [x] 任务3
-- [x] 任务4
+- [x] 任务4 - 完成时间：2025-10-28 14:26
+  - 实际修改：拆分 Plan Critic 节点，复用新子图对计划并发与优先级做后置调优，保持遥测与进度日志一致。
+  - 遇到的问题：需同步更新 `subgraph_orchestrator` 的返回结构以避免重复写入会话态。
 - [x] 任务5
 - [x] 任务6
 - [x] 任务7
