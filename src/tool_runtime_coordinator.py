@@ -105,6 +105,10 @@ class ToolRuntimeCoordinator:
         return self._repetition_policy
 
     @property
+    def telemetry(self) -> Optional["TelemetryRecorder"]:
+        return self._telemetry
+
+    @property
     def completed_signatures(self) -> set[str]:
         """Expose a copy of tool signatures that already produced usable results."""
         return set(self._completed_signatures)
@@ -144,6 +148,14 @@ class ToolRuntimeCoordinator:
             return None
         self._register_city_alias(key, canonical, session_aliases)
         return canonical
+
+    def tool_failure_stats(self, tool_name: str, window: int = 10) -> Dict[str, Any]:
+        if not self._telemetry:
+            return {"total": 0, "failures": 0, "failure_ratio": 0.0, "error_breakdown": {}}
+        try:
+            return self._telemetry.failure_stats(tool_name, window=window)
+        except Exception:
+            return {"total": 0, "failures": 0, "failure_ratio": 0.0, "error_breakdown": {}}
 
     def _register_city_alias(
         self,

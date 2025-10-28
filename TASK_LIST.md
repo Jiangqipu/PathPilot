@@ -36,6 +36,26 @@
 - **目标**：覆盖中文/英文/别名场景，验证 `normalize_city_value` 的缓存、软匹配与 Session 回写逻辑，确保 LangGraph 并行节点共享同一城市上下文。
 - **风险点**：测试中需避免重新引入硬编码映射，可通过参数化和伪造 session context 实现。
 
+### ☐ 任务11：并发调度增强（动态优先级）
+- **涉及文件**：`src/graph/domain_orchestrator.py`、`config/langgraph_overrides.json`、`tests/test_parallel_domain_orchestrator.py`
+- **目标**：结合工具失败率与 Plan Critic 反馈调整并发批次与优先级，并支持 overrides 热更新。
+- **风险点**：实时调整需防止任务震荡，注意与现有条件化逻辑兼容。
+
+### ☐ 任务12：城市归一化遥测指标
+- **涉及文件**：`src/tool_runtime_coordinator.py`、`src/telemetry.py`、`tests/test_telemetry.py`
+- **目标**：写入城市别名时同步遥测事件，并通过 LangGraph SDK 上报命中率/错误分布。
+- **风险点**：遥测写入频繁，需控制性能与日志规模。
+
+### ☐ 任务13：Plan Critic 提示与日志优化
+- **涉及文件**：`src/langgraph_app.py`、`config/domains.json`、`config/langgraph_overrides.json`、相关测试
+- **目标**：引入归一化城市与并发上下文，丰富 Plan Critic 提示并支持热更新开关。
+- **风险点**：提示调整可能影响 LLM 行为，需要端到端验证。
+
+### ☐ 任务14：自动化回归脚本
+- **涉及文件**：`scripts/eval_langgraph.py`（或新增脚本）、CI/测试配置
+- **目标**：解析 AGENTS.md 的五个标准问题，形成自动断言并纳入本地/CI 流程。
+- **风险点**：外部 MCP 返回波动需引入录制或容错机制。
+
 ---
 
 ## 优先级 P1

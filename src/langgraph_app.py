@@ -127,7 +127,14 @@ class LangGraphApp:
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
         self.domain_planner = DomainPlanner()
-        self.domain_runner = ParallelDomainOrchestrator(self.mcp_manager, self.tool_runtime, self.plan_manager)
+        self.config_loader = get_config_loader()
+        self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
+        self.domain_runner = ParallelDomainOrchestrator(
+            self.mcp_manager,
+            self.tool_runtime,
+            self.plan_manager,
+            config_loader=self.config_loader,
+        )
         self.context_resolver = ContextResolver()
         self.argument_binder = ToolArgumentBinder()
         # Load plan type config (labels & overrides)
@@ -151,9 +158,6 @@ class LangGraphApp:
         # 默认并发上限（可通过配置覆盖）
         self.max_parallel_tools: Optional[int] = 8
         self.graph_recursion_limit = 80
-
-        self.config_loader = get_config_loader()
-        self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
         self.plan_critic_enabled = True
         self._baseline_plan_critic_enabled = True
         self._baseline_plan_critic_config = {
@@ -1083,6 +1087,8 @@ class LangGraphApp:
                             self.telemetry_recorder.record_plan_critic(conversation_id, cleaned_payload)
                             for note in critic_notes:
                                 await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
+                        if concurrency_changed and isinstance(merged_session, dict):
+                            merged_session["plan_critic_parallel_limit"] = self.max_parallel_tools
                         self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)
                     else:
                         self._last_plan_critic_signature = signature
@@ -1090,6 +1096,11 @@ class LangGraphApp:
                     decision = None
             else:
                 self._last_plan_critic_signature = None
+        if isinstance(merged_session, dict):
+            if critic_notes:
+                merged_session["plan_critic_notes"] = critic_notes
+            else:
+                merged_session.pop("plan_critic_notes", None)
         if session_ctx is self.session_context:
             self.session_context = self.session_context_model.bind(merged_session)
         return {

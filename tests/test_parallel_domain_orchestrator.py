@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from typing import Any, Dict, Optional
 
 from src.graph.domain_orchestrator import ParallelDomainOrchestrator
 from src.graph.task_factories import build_plan_supervisor_task, build_transit_task
@@ -19,11 +20,28 @@ class DummyMCPManager:
 class DummyToolRuntime:
     def __init__(self):
         self.calls = []
+        self.failure_stats_map = {}
 
     async def post_process(self, tool_name, args, raw, session_ctx, metadata):
         self.calls.append((tool_name, args, raw, metadata))
         # mimic successful post-processing response
         return {"success": True, "result": raw.get("result", {}) if isinstance(raw, dict) else {}}
+
+    def tool_failure_stats(self, tool_name, window=10):
+        return self.failure_stats_map.get(
+            tool_name,
+            {"total": 0, "failures": 0, "failure_ratio": 0.0, "error_breakdown": {}},
+        )
+
+
+class DummyConfigLoader:
+    def __init__(self, scheduler: Optional[Dict[str, Any]] = None):
+        self._overrides = {"scheduler": scheduler or {}}
+
+    def get(self, key: str):
+        if key == "langgraph_overrides":
+            return dict(self._overrides)
+        return {}
 
 
 class ParallelDomainOrchestratorTests(unittest.TestCase):
@@ -31,7 +49,13 @@ class ParallelDomainOrchestratorTests(unittest.TestCase):
         self.mcp_manager = DummyMCPManager()
         self.tool_runtime = DummyToolRuntime()
         self.plan_manager = PlanManager()
-        self.orchestrator = ParallelDomainOrchestrator(self.mcp_manager, self.tool_runtime, self.plan_manager)
+        self.config_loader = DummyConfigLoader()
+        self.orchestrator = ParallelDomainOrchestrator(
+            self.mcp_manager,
+            self.tool_runtime,
+            self.plan_manager,
+            config_loader=self.config_loader,
+        )
 
     def test_tickets_task_skips_without_station_codes(self):
         analysis = {"slots": {"target_date": "2025-10-15"}}
@@ -198,6 +222,102 @@ class ParallelDomainOrchestratorTests(unittest.TestCase):
         should_run, reason = self.orchestrator._should_run_subgraph(spec, plan, analysis, session_ctx)
         self.assertTrue(should_run)
         self.assertIsNone(reason)
+
+    def test_failure_penalty_lowers_priority(self):
+        scheduler_cfg = {
+            "base_priority": {
+                "geo_plan": 100,
+                "transit_plan": 140,
+            },
+            "failure_penalty": {
+                "threshold": 0.4,
+                "window": 5,
+                "penalty": 80,
+                "minimum_failures": 2,
+            },
+            "plan_critic": {
+                "boost": 10,
+                "penalty": 15,
+            },
+            "max_parallel": 1,
+        }
+        self.config_loader._overrides["scheduler"] = scheduler_cfg
+        self.tool_runtime.failure_stats_map = {
+            "amap__maps_direction_transit_integrated": {
+                "total": 5,
+                "failures": 3,
+                "failure_ratio": 0.6,
+                "error_breakdown": {"API_FAILURE": 3},
+            }
+        }
+
+        transit_spec = self.orchestrator._get_task_spec("transit_plan")
+        geo_spec = self.orchestrator._get_task_spec("geo_plan")
+        self.assertIsNotNone(transit_spec)
+        self.assertIsNotNone(geo_spec)
+
+        scheduler = self.orchestrator._scheduler_config()
+        transit_priority, _ = self.orchestrator._compute_dynamic_priority(
+            transit_spec,
+            {},
+            {},
+            {},
+            scheduler,
+        )
+        geo_priority, _ = self.orchestrator._compute_dynamic_priority(
+            geo_spec,
+            {},
+            {},
+            {},
+            scheduler,
+        )
+        self.assertLess(transit_priority, geo_priority)
+
+    def test_plan_critic_boosts_priority(self):
+        scheduler_cfg = {
+            "base_priority": {
+                "transit_plan": 90,
+            },
+            "plan_critic": {
+                "boost": 20,
+                "penalty": 15,
+            },
+        }
+        self.config_loader._overrides["scheduler"] = scheduler_cfg
+        spec = self.orchestrator._get_task_spec("transit_plan")
+        self.assertIsNotNone(spec)
+        scheduler = self.orchestrator._scheduler_config()
+
+        priority_without_note, _ = self.orchestrator._compute_dynamic_priority(
+            spec,
+            {},
+            {},
+            {},
+            scheduler,
+        )
+        session_ctx = {"plan_critic_notes": ["提升并行优先级: transit_plan"]}
+        priority_with_note, _ = self.orchestrator._compute_dynamic_priority(
+            spec,
+            {},
+            session_ctx,
+            {},
+            scheduler,
+        )
+        self.assertGreater(priority_with_note, priority_without_note)
+
+    def test_parallel_limit_respects_plan_critic(self):
+        scheduler_cfg = {
+            "max_parallel": 3,
+        }
+        self.config_loader._overrides["scheduler"] = scheduler_cfg
+        session_ctx = {"plan_critic_parallel_limit": 2}
+        limit = self.orchestrator._resolve_parallel_limit(
+            scheduler_cfg,
+            session_ctx,
+            {},
+            candidate_count=5,
+        )
+        self.assertEqual(limit, 2)
 
 
 if __name__ == "__main__":

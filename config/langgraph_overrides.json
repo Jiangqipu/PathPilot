@@ -12,6 +12,28 @@
     "priority_boost": 1.8,
     "llm_temperature": 0.15
   },
+  "scheduler": {
+    "max_parallel": 2,
+    "base_priority": {
+      "location_plan": 110,
+      "geo_plan": 120,
+      "routing_plan": 105,
+      "transit_plan": 115,
+      "hotel_plan": 125,
+      "tickets": 95,
+      "weather_plan": 85
+    },
+    "failure_penalty": {
+      "threshold": 0.45,
+      "window": 8,
+      "penalty": 60,
+      "minimum_failures": 2
+    },
+    "plan_critic": {
+      "boost": 18,
+      "penalty": 20
+    }
+  },
   "stage_groups": {
     "stagnation_check": {
       "icon": "🧠",

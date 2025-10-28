@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,6 +13,7 @@ from src.tool_runtime_coordinator import ToolRuntimeCoordinator
 from src.multi_mcp_manager import MultiMCPManager
 from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskBuilder
 from src.graph.subgraphs import TaskSubgraphRunner, TaskSubgraphOutput
+from src.configuration.config_loader import ConfigLoader
 
 
 @dataclass
@@ -38,10 +40,13 @@ class ParallelDomainOrchestrator:
         mcp_manager: MultiMCPManager,
         tool_runtime: ToolRuntimeCoordinator,
         plan_manager: PlanManager,
+        *,
+        config_loader: Optional[ConfigLoader] = None,
     ) -> None:
         self._mcp_manager = mcp_manager
         self._tool_runtime = tool_runtime
         self._plan_manager = plan_manager
+        self._config_loader = config_loader
         self._task_definitions = self._load_task_definitions()
         self._initialize_subgraphs()
 
@@ -59,8 +64,9 @@ class ParallelDomainOrchestrator:
         outputs: Dict[str, Any] = {}
         logs: List[str] = []
         plan_contributions: List[Dict[str, Any]] = []
-
-        subgraph_tasks: List[asyncio.Task[TaskSubgraphOutput]] = []
+        scheduler_cfg = self._scheduler_config()
+        candidate_specs: List[Tuple[float, TaskDefinition, Dict[str, Any], List[str]]] = []
+        deferred_specs: List[Tuple[TaskDefinition, str]] = []
         for spec in self._task_definitions:
             if not spec.enabled:
                 continue
@@ -76,6 +82,36 @@ class ParallelDomainOrchestrator:
                 if reason:
                     logs.append(f"  -> 子图[{spec.name}] 条件未满足：{reason}")
                 continue
+            priority, priority_meta = self._compute_dynamic_priority(
+                spec,
+                analysis,
+                merged_session,
+                runtime_config,
+                scheduler_cfg,
+            )
+            candidate_specs.append((priority, spec, runtime_config, priority_meta))
+
+        if not candidate_specs:
+            return updated_plan, merged_session, outputs, logs, plan_contributions
+
+        candidate_specs.sort(key=lambda item: item[0], reverse=True)
+
+        max_parallel = self._resolve_parallel_limit(
+            scheduler_cfg,
+            merged_session,
+            cfg,
+            len(candidate_specs),
+        )
+
+        selected = candidate_specs[:max_parallel]
+        skipped = candidate_specs[max_parallel:]
+
+        subgraph_tasks: List[asyncio.Task[TaskSubgraphOutput]] = []
+        for priority, spec, runtime_config, priority_meta in selected:
+            if priority_meta:
+                logs.append(
+                    f"  -> 子图[{spec.name}] 优先级 {priority:.1f}（" + "；".join(priority_meta) + "）"
+                )
             context = TaskBuildContext(
                 name=spec.name,
                 analysis=analysis,
@@ -87,10 +123,12 @@ class ParallelDomainOrchestrator:
                 tool_runtime=self._tool_runtime,
                 plan_manager=self._plan_manager,
             )
-            subgraph_tasks.append(asyncio.create_task(runner.run(context)))
+            subgraph_tasks.append(asyncio.create_task(spec.runner.run(context)))
 
-        if not subgraph_tasks:
-            return updated_plan, merged_session, outputs, logs, plan_contributions
+        for _, spec, _, _ in skipped:
+            logs.append(
+                f"  -> 子图[{spec.name}] 暂缓执行：超出并行上限（{max_parallel}）"
+            )
 
         results = await asyncio.gather(*subgraph_tasks, return_exceptions=True)
 
@@ -310,6 +348,131 @@ class ParallelDomainOrchestrator:
             if not location or not isinstance(location, str):
                 return False
         return True
+
+    def _scheduler_config(self) -> Dict[str, Any]:
+        if not self._config_loader:
+            return {}
+        try:
+            payload = self._config_loader.get("langgraph_overrides") or {}
+        except Exception:
+            return {}
+        scheduler_cfg = payload.get("scheduler")
+        return scheduler_cfg if isinstance(scheduler_cfg, dict) else {}
+
+    def _resolve_parallel_limit(
+        self,
+        scheduler_cfg: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        runtime_cfg: Dict[str, Any],
+        candidate_count: int,
+    ) -> int:
+        limit: Optional[int] = None
+        scheduler_limit = scheduler_cfg.get("max_parallel")
+        if isinstance(scheduler_limit, int) and scheduler_limit > 0:
+            limit = scheduler_limit
+        runtime_scheduler = runtime_cfg.get("scheduler") if isinstance(runtime_cfg, dict) else None
+        if isinstance(runtime_scheduler, dict):
+            runtime_limit = runtime_scheduler.get("max_parallel")
+            if isinstance(runtime_limit, int) and runtime_limit > 0:
+                limit = runtime_limit
+        if isinstance(session_ctx, dict):
+            critic_limit = session_ctx.get("plan_critic_parallel_limit")
+            if isinstance(critic_limit, int) and critic_limit > 0:
+                limit = critic_limit if limit is None else min(limit, critic_limit)
+            notes = session_ctx.get("plan_critic_notes")
+            if isinstance(notes, list):
+                for note in notes:
+                    if not isinstance(note, str):
+                        continue
+                    match = re.search(r"并行上限调整为\s*(\d+)", note)
+                    if match:
+                        note_limit = int(match.group(1))
+                        if note_limit > 0:
+                            limit = note_limit if limit is None else min(limit, note_limit)
+                        break
+        if limit is None or limit <= 0:
+            limit = candidate_count
+        return max(1, min(limit, candidate_count))
+
+    def _compute_dynamic_priority(
+        self,
+        spec: TaskDefinition,
+        analysis: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        runtime_config: Dict[str, Any],
+        scheduler_cfg: Dict[str, Any],
+    ) -> Tuple[float, List[str]]:
+        base_priorities = (
+            scheduler_cfg.get("base_priority") if isinstance(scheduler_cfg.get("base_priority"), dict) else {}
+        )
+        base_value = base_priorities.get(spec.name)
+        if base_value is None and isinstance(runtime_config, dict):
+            base_value = runtime_config.get("priority")
+        if base_value is None:
+            base_value = spec.config.get("priority")
+        base = float(base_value) if isinstance(base_value, (int, float)) else 100.0
+        baseline = base
+        details: List[str] = [f"基础 {baseline:.1f}"]
+
+        plan_cfg = (
+            scheduler_cfg.get("plan_critic") if isinstance(scheduler_cfg.get("plan_critic"), dict) else {}
+        )
+        boost = float(plan_cfg.get("boost", 12.0)) if isinstance(plan_cfg.get("boost"), (int, float)) else 12.0
+        penalty = float(plan_cfg.get("penalty", 15.0)) if isinstance(plan_cfg.get("penalty"), (int, float)) else 15.0
+
+        if isinstance(session_ctx, dict):
+            notes = session_ctx.get("plan_critic_notes")
+            if isinstance(notes, list):
+                for note in notes:
+                    if not isinstance(note, str):
+                        continue
+                    lowered = note.lower()
+                    if not self._note_mentions_spec(lowered, spec):
+                        continue
+                    if any(keyword in lowered for keyword in ("提升", "优先", "提速", "increase priority")):
+                        base += boost
+                        details.append(f"PlanCritic +{boost:.1f}")
+                        break
+                    if any(keyword in lowered for keyword in ("延后", "延迟", "降低", "defer", "跳过")):
+                        base -= penalty
+                        details.append(f"PlanCritic -{penalty:.1f}")
+                        break
+
+        failure_cfg = (
+            scheduler_cfg.get("failure_penalty") if isinstance(scheduler_cfg.get("failure_penalty"), dict) else {}
+        )
+        threshold = float(failure_cfg.get("threshold", 0.5)) if isinstance(failure_cfg.get("threshold"), (int, float)) else 0.5
+        window = int(failure_cfg.get("window", 10)) if isinstance(failure_cfg.get("window"), int) else 10
+        penalty_factor = float(failure_cfg.get("penalty", 18.0)) if isinstance(failure_cfg.get("penalty"), (int, float)) else 18.0
+        minimum_failures = (
+            int(failure_cfg.get("minimum_failures", 2)) if isinstance(failure_cfg.get("minimum_failures"), int) else 2
+        )
+
+        tools = spec.config.get("tools") if isinstance(spec.config.get("tools"), list) else []
+        for tool_name in tools:
+            stats = self._tool_runtime.tool_failure_stats(str(tool_name), window=window)
+            try:
+                failures = int(stats.get("failures") or 0)
+                ratio = float(stats.get("failure_ratio") or 0.0)
+            except (TypeError, ValueError):
+                failures = 0
+                ratio = 0.0
+            if failures >= minimum_failures and ratio >= threshold:
+                deduction = penalty_factor * ratio
+                base -= deduction
+                details.append(f"{tool_name} 失败率 {ratio:.2f} → -{deduction:.1f}")
+
+        return base, details
+
+    def _note_mentions_spec(self, note: str, spec: TaskDefinition) -> bool:
+        needles = {spec.name.lower()}
+        label = spec.config.get("log_label")
+        if isinstance(label, str):
+            needles.add(label.lower())
+        tools = spec.config.get("tools") if isinstance(spec.config.get("tools"), list) else []
+        for tool in tools:
+            needles.add(str(tool).lower())
+        return any(keyword and keyword in note for keyword in needles)
 
     def _safe_load_config(self) -> Dict[str, Any]:
         if not self._CONFIG_PATH.exists():
