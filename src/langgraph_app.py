@@ -164,6 +164,7 @@ class LangGraphApp:
             "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
             "priority_boost": self.plan_critic.priority_boost,
             "llm_temperature": self.plan_critic.llm_temperature,
+            "system_prompt": self.plan_critic.system_prompt,
         }
 
         self.checkpoint_manager = CheckpointManager()
@@ -331,6 +332,7 @@ class LangGraphApp:
             "max_parallel_ceiling": self.plan_critic.max_parallel_ceiling,
             "priority_boost": self.plan_critic.priority_boost,
             "llm_temperature": self.plan_critic.llm_temperature,
+            "system_prompt": self.plan_critic.system_prompt,
         }
         self._baseline_plan_critic_enabled = self.plan_critic_enabled
 
@@ -957,6 +959,11 @@ class LangGraphApp:
                 ),
             },
         )
+        if isinstance(merged_session, dict):
+            if self._baseline_max_parallel is not None and "plan_parallel_baseline" not in merged_session:
+                merged_session["plan_parallel_baseline"] = self._baseline_max_parallel
+            if self.max_parallel_tools is not None:
+                merged_session.setdefault("plan_critic_parallel_limit", self.max_parallel_tools)
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
         critic_detail: Dict[str, Any] = {}
         decision = None
@@ -1022,6 +1029,8 @@ class LangGraphApp:
                         if plan_changed:
                             updated_plan = decision.plan
                         critic_notes = list(decision.notes)
+                        if decision.context:
+                            critic_detail["context"] = decision.context
                         if decision.adjustments.get("promoted"):
                             critic_detail["promoted"] = decision.adjustments["promoted"]
                         if decision.adjustments.get("deferred"):
@@ -1079,6 +1088,8 @@ class LangGraphApp:
                             ]
                             if failed_tools:
                                 telemetry_payload["failed_tools"] = failed_tools
+                            if decision.context:
+                                telemetry_payload["context"] = decision.context
                             cleaned_payload = {
                                 k: v
                                 for k, v in telemetry_payload.items()

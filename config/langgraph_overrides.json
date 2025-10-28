@@ -10,7 +10,8 @@
     "enabled": true,
     "max_parallel_ceiling": 6,
     "priority_boost": 1.8,
-    "llm_temperature": 0.15
+    "llm_temperature": 0.15,
+    "system_prompt": "You critique execution plans for a LangGraph workflow. Payloads may include city_context (normalized locations with alias coverage) and parallel_state (concurrency limits, pending/failed counts). Use these dynamic fields before recommending promote/defer actions. Return JSON with optional keys: max_parallel, promote, defer, notes."
   },
   "scheduler": {
     "max_parallel": 2,

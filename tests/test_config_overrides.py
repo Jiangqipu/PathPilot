@@ -40,6 +40,7 @@ def _make_app() -> LangGraphApp:
         "max_parallel_ceiling": app.plan_critic.max_parallel_ceiling,
         "priority_boost": app.plan_critic.priority_boost,
         "llm_temperature": app.plan_critic.llm_temperature,
+        "system_prompt": app.plan_critic.system_prompt,
     }
     app.stage_groups = {}
     app.plan_type_labels = {}
@@ -85,4 +86,5 @@ def test_apply_overrides_updates_plan_critic_settings():
     assert app.plan_critic.priority_boost == 1.8
     assert app.plan_critic.llm_temperature == 0.1
     assert app._baseline_plan_critic_config["max_parallel_ceiling"] == 4
+    assert app._baseline_plan_critic_config["system_prompt"] == app.plan_critic.system_prompt
     assert app._baseline_plan_critic_enabled is True

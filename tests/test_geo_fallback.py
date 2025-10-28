@@ -36,7 +36,7 @@ def test_geo_validation_soft_city_match():
     plan_metadata = {}
     result = _soft_match_result()
 
-    validated = coord._validate_geo_result_with_common_sense(tool_args, plan_metadata, result)
+    validated = coord._validate_geo_result_with_common_sense(tool_args, plan_metadata, result, {})
 
     assert validated["success"] is True
     meta = validated.get("attachments", {}).get("geo_validation", {})
@@ -124,4 +124,3 @@ def test_fallback_geo_on_api_failure(monkeypatch):
     first = entries[0]
     assert first.get("location") == "113.66038,34.76728"
     assert updated.get("fallback_used") is True
-
