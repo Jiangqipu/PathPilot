@@ -31,6 +31,7 @@ class TelemetryRecorder:
             "model_decisions": [],
             "tool_history": {},
             "city_normalization": [],
+            "timeouts": [],
         }
         self._history_limit = 50
         self.sdk_config = self._load_sdk_config()
@@ -53,6 +54,7 @@ class TelemetryRecorder:
                     self.data.setdefault("model_decisions", [])
                     self.data.setdefault("tool_history", {})
                     self.data.setdefault("city_normalization", [])
+                    self.data.setdefault("timeouts", [])
             except json.JSONDecodeError:
                 pass
 
@@ -250,6 +252,17 @@ class TelemetryRecorder:
         })
         self._flush()
         self._maybe_send_sdk({"type": "evaluation", "payload": evaluation})
+
+    def record_timeout(self, *, kind: str, label: Optional[str], timeout: float) -> None:
+        entry = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "kind": kind,
+            "label": label,
+            "timeout_seconds": timeout,
+        }
+        self.data.setdefault("timeouts", []).append(entry)
+        self._flush()
+        self._maybe_send_sdk({"type": "timeout", "payload": entry})
 
     def tool_success_rate(self, tool_name: str) -> float:
         stats = self.data.get("tool_usage", {}).get(tool_name)

@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from collections import Counter
 from dataclasses import asdict
-from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple
+from typing import List, Dict, Any, TypedDict, Annotated, Optional, Tuple, Set
 
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
@@ -41,38 +41,50 @@ from src.configuration import get_config_loader
 from src.commands import CommandRegistry
 from src.persistence import CheckpointManager
 from src.state_models import SessionContext
+from src.concurrency_manager import ConcurrencyManager
 
 PLAN_STATUS_PENDING = PlanManager.STATUS_PENDING
 PLAN_STATUS_COMPLETED = PlanManager.STATUS_SUCCEEDED
 PLAN_STATUS_FAILED = PlanManager.STATUS_FAILED
 
-DEFAULT_TOOL_ACTION_NAMES: Dict[str, str] = {
-    "12306__get-current-date": "查询当前日期",
-    "12306__get-station-code-of-citys": "查询城市火车站代码",
-    "12306__get-stations-code-in-city": "查询城市所有火车站",
-    "12306__get-station-code-by-names": "查询具体火车站代码",
-    "12306__get-tickets": "查询火车票",
-    "amap__maps_weather": "查询天气",
-    "amap__maps_geo": "解析地理位置",
-    "amap__maps_text_search": "搜索地点信息",
-    "amap__maps_around_search": "搜索周边地点",
-    "amap__maps_search_detail": "获取地点详情",
-    "amap__maps_direction_driving": "规划驾车路线",
-    "amap__maps_direction_transit_integrated": "规划公共交通路线",
-}
-
-STAGE_GROUPS: Dict[str, Tuple[str, str]] = {
-    "query_received": ("🧭", "理解需求"),
-    "intent_analysis": ("🧭", "理解需求"),
-    "plan_ready": ("🛠️", "构建计划"),
-    "plan_critique": ("🛠️", "构建计划"),
-    "tool_execution": ("⚡", "执行验证"),
-    "validation": ("⚡", "执行验证"),
-    "finalizing": ("🧾", "整理输出"),
-    "completed": ("🧾", "整理输出"),
-}
-
 LANGGRAPH_OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "config" / "langgraph_overrides.json"
+UI_METADATA_PATH = Path(__file__).resolve().parents[1] / "config" / "ui_metadata.json"
+
+DEFAULT_UI_METADATA: Dict[str, Any] = {
+    "tool_action_names": {
+        "12306__get-current-date": "查询当前日期",
+        "12306__get-station-code-of-citys": "查询城市火车站代码",
+        "12306__get-stations-code-in-city": "查询城市所有火车站",
+        "12306__get-station-code-by-names": "查询具体火车站代码",
+        "12306__get-tickets": "查询火车票",
+        "amap__maps_weather": "查询天气",
+        "amap__maps_geo": "解析地理位置",
+        "amap__maps_text_search": "搜索地点信息",
+        "amap__maps_around_search": "搜索周边地点",
+        "amap__maps_search_detail": "获取地点详情",
+        "amap__maps_direction_driving": "规划驾车路线",
+        "amap__maps_direction_transit_integrated": "规划公共交通路线",
+    },
+    "stage_groups": {
+        "query_received": {"icon": "🧭", "label": "理解需求"},
+        "intent_analysis": {"icon": "🧭", "label": "理解需求"},
+        "plan_ready": {"icon": "🛠️", "label": "构建计划"},
+        "plan_critique": {"icon": "🛠️", "label": "构建计划"},
+        "tool_execution": {"icon": "⚡", "label": "执行验证"},
+        "validation": {"icon": "⚡", "label": "执行验证"},
+        "finalizing": {"icon": "🧾", "label": "整理输出"},
+        "completed": {"icon": "🧾", "label": "整理输出"},
+    },
+    "plan_progress_labels": {
+        "geo": "地理定位",
+        "hotel_search": "地点详情",
+        "station_code": "站点编码",
+        "route": "路线规划",
+        "transit": "公共交通",
+        "tickets": "车票信息",
+        "weather": "天气信息",
+    },
+}
 
 # 状态定义增加一个字段用于传递停滞原因
 class AgentState(TypedDict, total=False):
@@ -99,22 +111,13 @@ class AgentState(TypedDict, total=False):
     plan_critic_notes: List[str]
 
 class LangGraphApp:
-    PLAN_PROGRESS_LABELS = {
-        "geo": "地理定位",
-        "hotel_search": "地点详情",
-        "station_code": "站点编码",
-        "route": "路线规划",
-        "transit": "公共交通",
-        "tickets": "车票信息",
-        "weather": "天气信息",
-    }
-
     def __init__(self, llm_manager: UnifiedLLMManager, mcp_manager: MultiMCPManager, max_consecutive_failures: int = 2, repetition_window: int = 4):
         self.llm_manager = llm_manager
         self.mcp_manager = mcp_manager
         self.max_consecutive_failures = max_consecutive_failures
         self.repetition_window = repetition_window
         self.telemetry_recorder = TelemetryRecorder()
+        self.concurrency = ConcurrencyManager(self.telemetry_recorder)
         self.tool_runtime = ToolRuntimeCoordinator(
             mcp_manager,
             llm_manager=llm_manager,
@@ -127,20 +130,24 @@ class LangGraphApp:
         self.model_policy = ModelPolicy()
         self.plugin_manager = PluginManager()
         self.domain_planner = DomainPlanner()
+        self.context_resolver = ContextResolver()
+        self.argument_binder = ToolArgumentBinder()
+        # Load plan type config (labels & overrides)
+        self.tool_strategy = get_tool_strategy_registry()
+        self._strategy_plan_labels = self.tool_strategy.plan_type_labels()
         self.config_loader = get_config_loader()
+        self.config_loader.register("ui_metadata", UI_METADATA_PATH, default=DEFAULT_UI_METADATA)
+        ui_metadata = self.config_loader.get("ui_metadata")
+        self._ui_metadata_signature = self._config_signature(ui_metadata)
+        self._apply_ui_metadata(ui_metadata)
         self.config_loader.register("langgraph_overrides", LANGGRAPH_OVERRIDES_PATH, default={})
         self.domain_runner = ParallelDomainOrchestrator(
             self.mcp_manager,
             self.tool_runtime,
             self.plan_manager,
             config_loader=self.config_loader,
+            concurrency=self.concurrency,
         )
-        self.context_resolver = ContextResolver()
-        self.argument_binder = ToolArgumentBinder()
-        # Load plan type config (labels & overrides)
-        self.tool_strategy = get_tool_strategy_registry()
-        labels_cfg = self.tool_strategy.plan_type_labels()
-        self.plan_type_labels = {**type(self).PLAN_PROGRESS_LABELS, **labels_cfg}
         template_registry = get_domain_template_registry()
         template_overrides = template_registry.tool_type_mapping()
         strategy_overrides = self.tool_strategy.plan_type_overrides()
@@ -152,8 +159,7 @@ class LangGraphApp:
         self.command_registry = CommandRegistry()
         self.plan_critic = PlanCritic(self.llm_manager, self.plan_manager, self.command_registry)
         self.progress_reporter = ProgressReporter(self.progress_config)
-        self.stage_groups = dict(STAGE_GROUPS)
-        self.tool_action_overrides: Dict[str, str] = dict(DEFAULT_TOOL_ACTION_NAMES)
+        self._apply_progress_overrides()
         self.plan_match_threshold = 0.6
         # 默认并发上限（可通过配置覆盖）
         self.max_parallel_tools: Optional[int] = 8
@@ -166,6 +172,8 @@ class LangGraphApp:
             "llm_temperature": self.plan_critic.llm_temperature,
             "system_prompt": self.plan_critic.system_prompt,
         }
+        self._baseline_concurrency_config = self.concurrency.export_config()
+        self._current_concurrency_config = dict(self._baseline_concurrency_config)
 
         self.checkpoint_manager = CheckpointManager()
         self.current_thread_id: str = self._new_thread_id()
@@ -173,23 +181,6 @@ class LangGraphApp:
             self.checkpoint_manager.namespace if self.checkpoint_manager.enabled else None
         )
         self.last_checkpoint_token: Optional[str] = None
-
-        stage_overrides = self.progress_config.get("stage_groups")
-        if isinstance(stage_overrides, dict):
-            for stage_key, override in stage_overrides.items():
-                if isinstance(override, dict):
-                    icon = str(override.get("icon", ""))
-                    label = str(override.get("label", ""))
-                    if label:
-                        self.stage_groups[str(stage_key)] = (icon, label)
-                elif isinstance(override, (list, tuple)) and len(override) >= 2:
-                    icon, label = str(override[0]), str(override[1])
-                    self.stage_groups[str(stage_key)] = (icon, label)
-        tool_overrides = self.progress_config.get("tool_action_names")
-        if isinstance(tool_overrides, dict):
-            for key, value in tool_overrides.items():
-                if isinstance(key, str) and isinstance(value, str):
-                    self.tool_action_overrides[key] = value
 
         self.plugins_initialized = False
         self.session_context_model = SessionContext()
@@ -209,6 +200,7 @@ class LangGraphApp:
         self._last_progress_macro: Optional[str] = None
         # 记录上一次 Plan Critic 评估的计划签名，避免重复执行
         self._last_plan_critic_signature: Optional[str] = None
+        self._last_executor_critic_sig: Optional[str] = None
         # 预取配置（可选，不存在则为空配置）
         # 预取配置（可选，不存在则为空配置）
         try:
@@ -223,11 +215,8 @@ class LangGraphApp:
             self.prefetch_cfg = {}
 
         # 记录覆盖前的基线
-        self._baseline_stage_groups = dict(self.stage_groups)
-        self._baseline_plan_type_labels = dict(self.plan_type_labels)
         self._baseline_plan_type_overrides = dict(self.plan_type_overrides)
-        self._baseline_tool_action_overrides = dict(self.tool_action_overrides)
-        self._base_plan_match_threshold = self.plan_match_threshold
+        self._record_baselines()
 
         # 根据配置覆盖默认执行参数与标签设定
         initial_overrides = self.config_loader.get("langgraph_overrides")
@@ -247,6 +236,97 @@ class LangGraphApp:
                 pass
         return {}
 
+    def _apply_ui_metadata(self, metadata: Optional[Dict[str, Any]]) -> None:
+        normalized = self._normalize_ui_metadata(metadata or {})
+        self._ui_stage_groups = dict(normalized["stage_groups"])
+        self._ui_tool_action_names = dict(normalized["tool_action_names"])
+        self._ui_plan_type_labels = dict(normalized["plan_progress_labels"])
+        self.stage_groups = dict(self._ui_stage_groups)
+        self.tool_action_overrides = dict(self._ui_tool_action_names)
+        self.plan_type_labels = {**self._ui_plan_type_labels, **self._strategy_plan_labels}
+
+    def _apply_progress_overrides(self) -> None:
+        self.stage_groups = dict(self._ui_stage_groups)
+        self.tool_action_overrides = dict(self._ui_tool_action_names)
+        self.plan_type_labels = {**self._ui_plan_type_labels, **self._strategy_plan_labels}
+
+        stage_overrides = self.progress_config.get('stage_groups') if isinstance(self.progress_config, dict) else None
+        if isinstance(stage_overrides, dict):
+            for stage_key, override in stage_overrides.items():
+                if isinstance(override, dict):
+                    icon = str(override.get('icon', ''))
+                    label = str(override.get('label', ''))
+                    if label:
+                        self.stage_groups[str(stage_key)] = (icon, label)
+                elif isinstance(override, (list, tuple)) and len(override) >= 2:
+                    icon, label = str(override[0]), str(override[1])
+                    self.stage_groups[str(stage_key)] = (icon, label)
+
+        tool_overrides = self.progress_config.get('tool_action_names') if isinstance(self.progress_config, dict) else None
+        if isinstance(tool_overrides, dict):
+            for key, value in tool_overrides.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self.tool_action_overrides[key] = value
+
+        plan_labels = self.progress_config.get('plan_progress_labels') if isinstance(self.progress_config, dict) else None
+        if isinstance(plan_labels, dict):
+            for key, value in plan_labels.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self.plan_type_labels[key] = value
+
+    def _record_baselines(self) -> None:
+        self._baseline_stage_groups = dict(self.stage_groups)
+        self._baseline_plan_type_labels = dict(self.plan_type_labels)
+        self._baseline_tool_action_overrides = dict(self.tool_action_overrides)
+        self._base_plan_match_threshold = self.plan_match_threshold
+        self._baseline_concurrency_config = self.concurrency.export_config()
+
+    def _normalize_ui_metadata(self, payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        stage_groups: Dict[str, tuple[str, str]] = {}
+        raw_stage_groups = payload.get('stage_groups') if isinstance(payload.get('stage_groups'), dict) else {}
+        for key, value in raw_stage_groups.items():
+            icon = label = None
+            if isinstance(value, dict):
+                icon = value.get('icon')
+                label = value.get('label')
+            elif isinstance(value, (list, tuple)) and len(value) >= 2:
+                icon, label = value[0], value[1]
+            if isinstance(key, str) and isinstance(icon, str) and isinstance(label, str):
+                stage_groups[key] = (icon, label)
+
+        tool_actions: Dict[str, str] = {}
+        raw_tool_names = payload.get('tool_action_names') if isinstance(payload.get('tool_action_names'), dict) else {}
+        for key, value in raw_tool_names.items():
+            if isinstance(key, str) and isinstance(value, str):
+                tool_actions[key] = value
+
+        plan_labels: Dict[str, str] = {}
+        raw_plan_labels = payload.get('plan_progress_labels') if isinstance(payload.get('plan_progress_labels'), dict) else {}
+        for key, value in raw_plan_labels.items():
+            if isinstance(key, str) and isinstance(value, str):
+                plan_labels[key] = value
+
+        return {
+            'stage_groups': stage_groups,
+            'tool_action_names': tool_actions,
+            'plan_progress_labels': plan_labels,
+        }
+
+    def _refresh_ui_metadata(self) -> None:
+        ui_metadata = self.config_loader.get("ui_metadata")
+        signature = self._config_signature(ui_metadata)
+        if signature == self._ui_metadata_signature:
+            return
+        self._apply_ui_metadata(ui_metadata)
+        self.progress_config = self._load_progress_config()
+        self._apply_progress_overrides()
+        self._record_baselines()
+        overrides = self.config_loader.get("langgraph_overrides")
+        self._apply_overrides(overrides)
+        self._ui_metadata_signature = signature
+        self._overrides_signature = self._config_signature(overrides)
+        self._baseline_max_parallel = self.max_parallel_tools
+
     def _apply_overrides(self, overrides: Optional[Dict[str, Any]]) -> None:
         payload = overrides if isinstance(overrides, dict) else {}
 
@@ -256,6 +336,8 @@ class LangGraphApp:
         self.plan_type_overrides = dict(self._baseline_plan_type_overrides)
         self.tool_action_overrides = dict(self._baseline_tool_action_overrides)
         self.plan_match_threshold = self._base_plan_match_threshold
+        self.concurrency.configure_from_dict(self._baseline_concurrency_config)
+        concurrency_config = dict(self._baseline_concurrency_config)
 
         # 重置 Plan Critic 状态至基线
         self.plan_critic_enabled = self._baseline_plan_critic_enabled
@@ -281,6 +363,30 @@ class LangGraphApp:
                     self._baseline_max_parallel = None
             if 'plan_critic_enabled' in exec_cfg:
                 self.plan_critic_enabled = bool(exec_cfg.get('plan_critic_enabled'))
+
+            concurrency_cfg = exec_cfg.get('concurrency') if isinstance(exec_cfg.get('concurrency'), dict) else {}
+            default_limit = concurrency_cfg.get('default') or concurrency_cfg.get('global') or exec_cfg.get('global_max_parallel')
+            if default_limit is not None:
+                concurrency_config['default_limit'] = default_limit
+            tool_limit = concurrency_cfg.get('tool')
+            if tool_limit is None:
+                tool_limit = self.max_parallel_tools
+            if tool_limit is not None:
+                concurrency_config['tool_limit'] = tool_limit
+            subgraph_limit = concurrency_cfg.get('subgraph') or exec_cfg.get('subgraph_max_parallel')
+            if subgraph_limit is not None:
+                concurrency_config['subgraph_limit'] = subgraph_limit
+
+            timeouts_cfg = exec_cfg.get('timeouts') if isinstance(exec_cfg.get('timeouts'), dict) else {}
+            default_timeout = timeouts_cfg.get('default') or exec_cfg.get('default_timeout_seconds')
+            if default_timeout is not None:
+                concurrency_config['default_timeout'] = default_timeout
+            tool_timeout = timeouts_cfg.get('tool') or exec_cfg.get('tool_timeout_seconds')
+            if tool_timeout is not None:
+                concurrency_config['tool_timeout'] = tool_timeout
+            subgraph_timeout = timeouts_cfg.get('subgraph') or exec_cfg.get('subgraph_timeout_seconds')
+            if subgraph_timeout is not None:
+                concurrency_config['subgraph_timeout'] = subgraph_timeout
 
         graph_cfg = payload.get('graph') if isinstance(payload.get('graph'), dict) else None
         if isinstance(graph_cfg, dict):
@@ -336,6 +442,9 @@ class LangGraphApp:
         }
         self._baseline_plan_critic_enabled = self.plan_critic_enabled
 
+        self.concurrency.configure_from_dict(concurrency_config)
+        self._current_concurrency_config = dict(concurrency_config)
+
         self.domain_planner.apply_overrides(payload.get('domains'))
         self.model_policy.apply_overrides(payload.get('model_policy'))
 
@@ -348,6 +457,7 @@ class LangGraphApp:
             return None
 
     def _maybe_refresh_overrides(self) -> None:
+        self._refresh_ui_metadata()
         overrides = self.config_loader.get("langgraph_overrides")
         signature = self._config_signature(overrides)
         if signature != self._overrides_signature:
@@ -399,7 +509,11 @@ class LangGraphApp:
         self._last_progress_macro = None
         self.last_checkpoint_token = None
         self.max_parallel_tools = getattr(self, "_baseline_max_parallel", self.max_parallel_tools)
+        self.concurrency.set_limit("tool", self.max_parallel_tools)
+        if hasattr(self, "_current_concurrency_config"):
+            self._current_concurrency_config["tool_limit"] = self.max_parallel_tools
         self._last_plan_critic_signature = None
+        self._last_executor_critic_sig = None
 
     def _format_progress_event_message(self, event: Dict[str, Any]) -> Optional[str]:
         try:
@@ -855,7 +969,7 @@ class LangGraphApp:
                             tool_full = it.get('tool')
                             server, tool = tool_full.split('__', 1)
                             args = dict(it.get('args') or {})
-                            tasks.append(self.mcp_manager.call_tool(server, tool, args))
+                            tasks.append(self._call_tool_with_limiter(server, tool, args, label=tool_full))
                         except Exception:
                             continue
                     results = []
@@ -985,6 +1099,7 @@ class LangGraphApp:
         plan_contrib = list(state.get("plan_delta") or [])
         subgraph_outputs = dict(state.get("subgraph_outputs") or {})
         critic_notes: List[str] = list(state.get("plan_critic_notes") or [])
+        critic_context: Dict[str, Any] = dict(state.get("plan_critic_context") or {})
         critic_detail: Dict[str, Any] = {}
         decision = None
         conversation_id = self.last_query or (state.get("messages")[0].content if state.get("messages") else "unknown")
@@ -1048,6 +1163,9 @@ class LangGraphApp:
                         concurrency_changed = False
                         if target_parallel is not None and target_parallel != previous_parallel:
                             self.max_parallel_tools = target_parallel
+                            self.concurrency.set_limit("tool", target_parallel)
+                            if hasattr(self, "_current_concurrency_config"):
+                                self._current_concurrency_config["tool_limit"] = target_parallel
                             critic_detail["max_parallel"] = {
                                 "previous": previous_parallel,
                                 "current": target_parallel,
@@ -1124,6 +1242,16 @@ class LangGraphApp:
                             for note in critic_notes:
                                 await self._log_update("log", f"  -> [PlanCritic] {note}", queue)
 
+                        critic_context = {
+                            "timestamp": time.time(),
+                            "max_parallel": self.max_parallel_tools,
+                            "promoted": decision.adjustments.get("promoted"),
+                            "deferred": decision.adjustments.get("deferred"),
+                            "notes": critic_notes,
+                            "signature": telemetry_payload.get("signature"),
+                            "concurrency_changed": concurrency_changed,
+                        }
+
                         if concurrency_changed and isinstance(merged_session, dict):
                             merged_session["plan_critic_parallel_limit"] = self.max_parallel_tools
                         self._last_plan_critic_signature = self._plan_critic_signature(updated_plan)
@@ -1151,6 +1279,7 @@ class LangGraphApp:
             "session_ctx": merged_session,
             "subgraph_outputs": subgraph_outputs,
             "plan_critic_notes": critic_notes,
+            "plan_critic_context": critic_context,
         }
 
     async def plan_consolidator_node(self, state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
@@ -1628,6 +1757,23 @@ class LangGraphApp:
             log_lines.append(self._summarize_message_for_log(msg))
         if human_sig:
             self._last_router_human_sig = human_sig
+        critic_ctx = state.get('plan_critic_context')
+        if isinstance(critic_ctx, dict) and critic_ctx:
+            summary_bits: List[str] = []
+            mp = critic_ctx.get('max_parallel')
+            if isinstance(mp, int):
+                summary_bits.append(f"并行上限 {mp}")
+            promoted = critic_ctx.get('promoted')
+            if promoted:
+                summary_bits.append("提升 " + ", ".join(promoted))
+            deferred = critic_ctx.get('deferred')
+            if deferred:
+                summary_bits.append("延后 " + ", ".join(deferred))
+            notes = critic_ctx.get('notes')
+            if notes and not (promoted or deferred):
+                summary_bits.extend(notes)
+            if summary_bits:
+                log_lines.append("  -> 计划审校: " + "；".join(summary_bits))
         analysis = state.get('analysis') or {}
         category = analysis.get('category') if isinstance(analysis, dict) else None
         pending_hints = list(state.get('pending_tool_hints', []))
@@ -1694,17 +1840,25 @@ class LangGraphApp:
         results: List[tuple[Dict, ToolMessage]] = []
         if not calls:
             return results
-        if isinstance(max_parallel, int) and max_parallel > 0:
-            for i in range(0, len(calls), max_parallel):
-                chunk = calls[i:i + max_parallel]
-                tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in chunk]
+        used_plan_signatures: Set[str] = set()
+        limit = max_parallel
+        tool_limit = self.concurrency.limit_for("tool") if hasattr(self, "concurrency") and self.concurrency else None
+        if isinstance(tool_limit, int) and tool_limit > 0:
+            if isinstance(limit, int) and limit > 0:
+                limit = min(limit, tool_limit)
+            else:
+                limit = tool_limit
+        if isinstance(limit, int) and limit > 0:
+            for i in range(0, len(calls), limit):
+                chunk = calls[i:i + limit]
+                tasks = [self._run_tool_with_limit(tc, plan_snapshot, used_plan_signatures) for tc in chunk]
                 start = time.perf_counter()
                 part = await asyncio.gather(*tasks)
                 duration = time.perf_counter() - start
-                self._record_parallel_batch_metrics(chunk, max_parallel, duration)
+                self._record_parallel_batch_metrics(chunk, limit, duration)
                 results.extend(part)
         else:
-            tasks = [self._execute_single_tool(tc, plan_snapshot) for tc in calls]
+            tasks = [self._run_tool_with_limit(tc, plan_snapshot, used_plan_signatures) for tc in calls]
             if tasks:
                 start = time.perf_counter()
                 results = await asyncio.gather(*tasks)
@@ -1712,7 +1866,37 @@ class LangGraphApp:
                 self._record_parallel_batch_metrics(calls, None, duration)
         return results
 
-    async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]]) -> tuple[Dict, ToolMessage]:
+    async def _run_tool_with_limit(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]], used_plan_signatures: Set[str]) -> tuple[Dict, ToolMessage]:
+        return await self._execute_single_tool(tool_call, plan_snapshot, used_plan_signatures)
+
+    async def _call_tool_with_limiter(
+        self,
+        server_name: str,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        *,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        label = label or f"{server_name}__{tool_name}"
+        coro = self._execute_mcp_call(server_name, tool_name, tool_args)
+        if hasattr(self, "concurrency") and self.concurrency:
+            return await self.concurrency.run("tool", coro, label=label)
+        return await coro
+
+    async def _execute_mcp_call(self, server_name: str, tool_name: str, tool_args: Dict[str, Any]) -> Dict[str, Any]:
+        return await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+
+    def _timeout_hint(self, kind: str) -> str:
+        timeout = None
+        if hasattr(self, "concurrency") and self.concurrency:
+            timeout = self.concurrency.timeout_for(kind)
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            if timeout >= 1:
+                return f"{timeout:.0f}s"
+            return f"{timeout:.2f}s"
+        return "未设定"
+
+    async def _execute_single_tool(self, tool_call: Dict[str, Any], plan_snapshot: List[Dict[str, Any]], used_plan_signatures: Set[str]) -> tuple[Dict, ToolMessage]:
         # Normalize OpenAI function-style tool calls to name/args
         if isinstance(tool_call, dict) and 'function' in tool_call and isinstance(tool_call.get('function'), dict):
             fn = tool_call.get('function') or {}
@@ -1914,7 +2098,31 @@ class LangGraphApp:
 
         log_entry["call"] = f"{server_name}.{tool_name}"
 
-        result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+        try:
+            result = await self._call_tool_with_limiter(
+                server_name,
+                tool_name,
+                tool_args,
+                label=tool_name_full,
+            )
+        except asyncio.TimeoutError:
+            timeout_hint = self._timeout_hint("tool")
+            timeout_payload = {
+                "success": False,
+                "error": f"工具调用超时（{timeout_hint}）",
+                "error_type": "TIMEOUT",
+            }
+            result_content = json.dumps(timeout_payload, ensure_ascii=False)
+            log_entry["result"] = result_content
+            log_entry["metrics"] = {
+                "tool": tool_name_full,
+                "server": server_name,
+                "success": False,
+                "error_type": "TIMEOUT",
+                "response_time": None,
+                "timestamp": None,
+            }
+            return log_entry, ToolMessage(content=result_content, tool_call_id=tool_id, name=tool_name_full)
 
         result = await self.tool_runtime.post_process(
             tool_name_full,
@@ -1980,7 +2188,15 @@ class LangGraphApp:
         
         # 执行主要工具调用
         execution_log.append(f"🔍 执行主查询: {server_name}.{tool_name}")
-        primary_result = await self.mcp_manager.call_tool(server_name, tool_name, tool_args)
+        try:
+            primary_result = await self._call_tool_with_limiter(server_name, tool_name, tool_args, label=f"{server_name}__{tool_name}")
+        except asyncio.TimeoutError:
+            timeout_hint = self._timeout_hint("tool")
+            primary_result = {
+                "success": False,
+                "error": f"工具调用超时（{timeout_hint}）",
+                "error_type": "TIMEOUT",
+            }
         results.append({
             "server": server_name,
             "tool": tool_name,
@@ -2005,7 +2221,20 @@ class LangGraphApp:
                     verify_args = args_converter(tool_args)
                     if verify_args:  # 只有能成功转换参数才执行
                         execution_log.append(f"🔍 并行验证查询: {verify_server}.{verify_tool}")
-                        verification_result = await self.mcp_manager.call_tool(verify_server, verify_tool, verify_args)
+                        try:
+                            verification_result = await self._call_tool_with_limiter(
+                                verify_server,
+                                verify_tool,
+                                verify_args,
+                                label=f"{verify_server}__{verify_tool}",
+                            )
+                        except asyncio.TimeoutError:
+                            timeout_hint = self._timeout_hint("tool")
+                            verification_result = {
+                                "success": False,
+                                "error": f"工具调用超时（{timeout_hint}）",
+                                "error_type": "TIMEOUT",
+                            }
                         results.append({
                             "server": verify_server,
                             "tool": verify_tool,
@@ -2141,17 +2370,46 @@ class LangGraphApp:
         analysis_snapshot = state.get('analysis') if isinstance(state.get('analysis'), dict) else (state.get('analysis') or {})
         action_descriptions = self._summarize_tool_batch(tool_calls, plan_snapshot, analysis_snapshot)
         action_summary = '；'.join(action_descriptions) if action_descriptions else f"启动 {len(tool_calls)} 项任务"
+        critic_context = state.get('plan_critic_context') if isinstance(state.get('plan_critic_context'), dict) else {}
+        detail_payload: Dict[str, Any] = {
+            "planned": len(tool_calls),
+            "next_step": "等待任务完成",
+        }
+        critic_sig = None
+        if critic_context:
+            critic_snapshot = {
+                "max_parallel": critic_context.get("max_parallel"),
+                "promoted": critic_context.get("promoted"),
+                "deferred": critic_context.get("deferred"),
+                "notes": critic_context.get("notes"),
+            }
+            detail_payload["plan_critic"] = critic_snapshot
+            try:
+                critic_sig = json.dumps(critic_snapshot, sort_keys=True, ensure_ascii=False)
+            except Exception:
+                critic_sig = None
         await self._record_progress_event(
             state,
             "tool_execution",
             action_summary,
             status="in_progress",
-            detail={
-                "planned": len(tool_calls),
-                "next_step": "等待任务完成",
-            },
+            detail=detail_payload,
             queue=queue,
         )
+        if critic_sig and critic_sig != self._last_executor_critic_sig:
+            summary_bits: List[str] = []
+            mp = critic_context.get('max_parallel')
+            if isinstance(mp, int):
+                summary_bits.append(f"并行上限 {mp}")
+            promoted = critic_context.get('promoted') or []
+            if promoted:
+                summary_bits.append("提升 " + ", ".join(promoted))
+            deferred = critic_context.get('deferred') or []
+            if deferred:
+                summary_bits.append("延后 " + ", ".join(deferred))
+            if summary_bits:
+                await self._log_update('log', "  -> [执行器] 计划审校上下文: " + "；".join(summary_bits), queue)
+            self._last_executor_critic_sig = critic_sig
         await self._log_update('progress', f"⏳ 正在并行调用 {len(tool_calls)} 个工具...", queue)
         if queue:
             await asyncio.sleep(0.1)
@@ -2210,6 +2468,7 @@ class LangGraphApp:
         binder_logs: List[str] = []
         alignment_by_sig: Dict[str, Dict[str, Any]] = {}
         state_session_ctx = state.get('session_ctx') if isinstance(state.get('session_ctx'), dict) else self.session_context
+        used_plan_signatures: Set[str] = set()
         for tc in tool_calls:
             if isinstance(tc, dict):
                 name = tc.get('name')
@@ -2221,14 +2480,24 @@ class LangGraphApp:
             alignment_note = self._enforce_plan_alignment(name, plan_item, args, analysis_snapshot, match_score)
             if alignment_note:
                 binder_logs.append(alignment_note)
-            # 依赖未满足则跳过本轮调用，避免“先详情后搜索”等错误顺序
-            ready, missing = _deps_satisfied(plan_item, plan_snapshot)
-            if not ready:
-                skip_msg = f"  -> 跳过: {name or 'unknown'} 依赖未满足 -> {', '.join(missing)}"
-                await self._log_update('log', skip_msg, queue)
-                continue
+            plan_signature = None
+            if plan_item is None and name and plan_snapshot:
+                fallback_item = self._fallback_plan_match(name, plan_snapshot, used_plan_signatures)
+                if fallback_item:
+                    plan_item, plan_signature = fallback_item
+                    match_score = 0.0
+            if plan_item is not None and plan_signature is None:
+                plan_signature = self._create_tool_signature(plan_item.get('tool'), plan_item.get('args') or {})
+                used_plan_signatures.add(plan_signature)
+            if plan_item is not None:
+                # 依赖未满足则跳过本轮调用，避免“先详情后搜索”等错误顺序
+                ready, missing = _deps_satisfied(plan_item, plan_snapshot)
+                if not ready:
+                    skip_msg = f"  -> 跳过: {name or 'unknown'} 依赖未满足 -> {', '.join(missing)}"
+                    await self._log_update('log', skip_msg, queue)
+                    continue
             original_args = dict(args) if isinstance(args, dict) else {}
-            if isinstance(args, dict):
+            if isinstance(args, dict) and plan_item is not None:
                 state_payload = dict(state) if isinstance(state, dict) else {}
                 if 'session_ctx' not in state_payload:
                     state_payload['session_ctx'] = state_session_ctx
@@ -2882,6 +3151,33 @@ class LangGraphApp:
         if best_score < self.plan_match_threshold:
             return None, max(best_score, 0.0)
         return best_item, best_score
+
+    def _fallback_plan_match(
+        self,
+        tool_name: Optional[str],
+        plan_snapshot: List[Dict[str, Any]],
+        used_signatures: Set[str],
+    ) -> Optional[tuple[Dict[str, Any], str]]:
+        if not tool_name:
+            return None
+        candidates: List[tuple[float, Dict[str, Any], str]] = []
+        for item in plan_snapshot:
+            if not isinstance(item, dict) or item.get('tool') != tool_name:
+                continue
+            if item.get('status') == self.plan_manager.STATUS_SUCCEEDED:
+                continue
+            plan_args = item.get('args') if isinstance(item.get('args'), dict) else {}
+            signature = self._create_tool_signature(tool_name, plan_args)
+            if signature in used_signatures:
+                continue
+            priority = float(item.get('adjusted_priority', item.get('priority', 0.0)) or 0.0)
+            candidates.append((priority, item, signature))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda entry: (-entry[0], entry[1].get('metadata', {}).get('type', '')))
+        _, chosen_item, signature = candidates[0]
+        used_signatures.add(signature)
+        return chosen_item, signature
 
     def _plan_match_score(self, expected: Dict[str, Any], actual: Dict[str, Any]) -> float:
         if not isinstance(expected, dict) or not isinstance(actual, dict):

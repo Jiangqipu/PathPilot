@@ -14,6 +14,7 @@ from src.multi_mcp_manager import MultiMCPManager
 from src.graph.task_types import DomainTaskResult, TaskBuildContext, TaskBuilder
 from src.graph.subgraphs import TaskSubgraphRunner, TaskSubgraphOutput
 from src.configuration.config_loader import ConfigLoader
+from src.concurrency_manager import ConcurrencyManager
 
 
 @dataclass
@@ -42,11 +43,13 @@ class ParallelDomainOrchestrator:
         plan_manager: PlanManager,
         *,
         config_loader: Optional[ConfigLoader] = None,
+        concurrency: Optional[ConcurrencyManager] = None,
     ) -> None:
         self._mcp_manager = mcp_manager
         self._tool_runtime = tool_runtime
         self._plan_manager = plan_manager
         self._config_loader = config_loader
+        self._concurrency = concurrency
         self._task_definitions = self._load_task_definitions()
         self._initialize_subgraphs()
 
@@ -123,7 +126,7 @@ class ParallelDomainOrchestrator:
                 tool_runtime=self._tool_runtime,
                 plan_manager=self._plan_manager,
             )
-            subgraph_tasks.append(asyncio.create_task(spec.runner.run(context)))
+            subgraph_tasks.append(asyncio.create_task(self._run_subgraph_with_limit(spec, context)))
 
         for _, spec, _, _ in skipped:
             logs.append(
@@ -154,6 +157,30 @@ class ParallelDomainOrchestrator:
                     plan_contributions.append(plan_item)
 
         return updated_plan, merged_session, outputs, logs, plan_contributions
+
+    async def _run_subgraph_with_limit(self, spec: TaskDefinition, context: TaskBuildContext) -> TaskSubgraphOutput:
+        try:
+            if self._concurrency:
+                return await self._concurrency.run(
+                    "subgraph",
+                    spec.runner.run(context),
+                    label=spec.name,
+                )
+            return await spec.runner.run(context)
+        except asyncio.TimeoutError:
+            timeout = self._concurrency.timeout_for("subgraph") if self._concurrency else None
+            if isinstance(timeout, (int, float)):
+                detail = f"{timeout:.1f}s"
+            else:
+                detail = "未设定"
+            logs = [f"  -> 子图[{spec.name}] 超时（{detail}）"]
+            return TaskSubgraphOutput(
+                name=spec.name,
+                result=None,
+                logs=logs,
+                skipped=True,
+                skip_reason="timeout",
+            )
 
     # ------------------------------------------------------------------
     # Configuration helpers
@@ -392,6 +419,10 @@ class ParallelDomainOrchestrator:
                         break
         if limit is None or limit <= 0:
             limit = candidate_count
+        if self._concurrency:
+            concurrency_limit = self._concurrency.limit_for("subgraph")
+            if isinstance(concurrency_limit, int) and concurrency_limit > 0:
+                limit = min(limit, concurrency_limit)
         return max(1, min(limit, candidate_count))
 
     def _compute_dynamic_priority(
