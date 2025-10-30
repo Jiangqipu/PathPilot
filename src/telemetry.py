@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 import os
 import httpx
-from datetime import UTC, datetime
+from datetime import UTC, datetime, date
 
 
 class TelemetryRecorder:
@@ -20,7 +20,8 @@ class TelemetryRecorder:
         path: Path | None = None,
         sdk_client_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
-        self.path = path or self.DEFAULT_PATH
+        self.base_path = path or self.DEFAULT_PATH
+        self.path = self._get_daily_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.data: Dict[str, Any] = {
             "tool_usage": {},
@@ -50,6 +51,18 @@ class TelemetryRecorder:
                     self.data.setdefault("model_decisions", [])
             except json.JSONDecodeError:
                 pass
+
+    def _get_daily_path(self) -> Path:
+        """生成按日期分割的日志文件路径"""
+        today = date.today()
+        if self.base_path.suffix:
+            # 有扩展名的文件，如 telemetry.json
+            stem = self.base_path.stem
+            suffix = self.base_path.suffix
+            return self.base_path.parent / f"{stem}_{today.strftime('%Y%m%d')}{suffix}"
+        else:
+            # 无扩展名的目录或文件
+            return self.base_path.parent / f"{self.base_path.name}_{today.strftime('%Y%m%d')}"
 
     def _load_sdk_config(self) -> Dict[str, Any]:
         cfg_path = Path("config/langgraph_sdk.json")
@@ -93,6 +106,13 @@ class TelemetryRecorder:
         return None
 
     def _flush(self) -> None:
+        # 检查是否需要切换到新的日期文件
+        current_path = self._get_daily_path()
+        if current_path != self.path:
+            # 日期已变化，切换到新文件
+            self.path = current_path
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        
         with self.path.open("w", encoding="utf-8") as handle:
             json.dump(self.data, handle, ensure_ascii=False, indent=2)
 

@@ -68,19 +68,19 @@ class UnifiedLLMManager:
         if name in {"", "auto", "default"}:
             model = self.auto_select_default_model()
             if model:
-                print(f"✅ Model switched to: {model.display_name}")
+                print(f"Model switched to: {model.display_name}")
             else:
-                print("⚠️ No available model could be selected automatically.")
+                print("No available model could be selected automatically.")
             return
         model = next((m for m in self.available_models if m.name == name), None)
         if model:
             self.current_model = model
-            print(f"✅ Model switched to: {model.display_name}")
+            print(f"Model switched to: {model.display_name}")
         else:
-            print(f"❌ Model '{name}' not found. Will try automatic selection.")
+            print(f"Model '{name}' not found. Will try automatic selection.")
             fallback = self.auto_select_default_model()
             if fallback:
-                print(f"▶️ Fallback to {fallback.display_name}")
+                print(f"Fallback to {fallback.display_name}")
             
     def display_model_menu(self) -> Optional[str]:
         print("\n🤖 可用的AI模型:")
@@ -98,8 +98,8 @@ class UnifiedLLMManager:
                 model = model_map.get(choice_num)
                 if model:
                     self.current_model = model; return model.name
-                else: print(f"❌ 无效选择，请输入 1 到 {len(self.available_models)} 之间的数字。")
-            except (ValueError, IndexError): print("❌ 无效输入，请输入一个数字。")
+                else: print(f"无效选择，请输入 1 到 {len(self.available_models)} 之间的数字。")
+            except (ValueError, IndexError): print("无效输入，请输入一个数字。")
 
     async def structured_intent_completion(self, *, query: str, session: Optional[Dict[str, Any]], prompt_config: Dict[str, Any], history: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
         if not self.current_model:
@@ -145,7 +145,7 @@ class UnifiedLLMManager:
             else:
                 return None
         except Exception as exc:
-            print(f"❌ structured_intent_completion error: {exc}")
+            print(f"structured_intent_completion error: {exc}")
             return None
         return self._extract_json_payload(content)
 
@@ -183,7 +183,7 @@ class UnifiedLLMManager:
             else:
                 return None
         except Exception as exc:
-            print(f"❌ structured_decision error: {exc}")
+            print(f"structured_decision error: {exc}")
             return None
         return self._extract_json_payload(content)
 
@@ -314,5 +314,5 @@ class UnifiedLLMManager:
             
             return AIMessage(content="抱歉，模型未能生成有效的工具调用响应。")
         except Exception as e:
-            print(f"❌ {provider} API error: {e}")
+            print(f"{provider} API error: {e}")
             return AIMessage(content=f"抱歉，调用 {provider} 模型时出错: {e}")

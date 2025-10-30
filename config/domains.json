@@ -25,11 +25,11 @@
       "module": "src.domains.transit.subgraph",
       "provider": "TransitSubgraph"
     },
-    "hotel": {
+    "ctrip_hotel": {
       "enabled": true,
       "priority": 80,
-      "module": "src.domains.hotel.subgraph",
-      "provider": "HotelSubgraph"
+      "module": "src.domains.ctrip_hotel.subgraph",
+      "provider": "CtripHotelSubgraph"
     },
     "tickets": {
       "enabled": true,
@@ -87,24 +87,22 @@
       }
     },
     {
-      "name": "hotel_plan",
+      "name": "ctrip_hotel_plan",
       "enabled": true,
-      "builder": "src.graph.task_factories.build_plan_supervisor_task",
-      "config_key": "hotel_plan",
+      "builder": "src.graph.task_factories.build_ctrip_hotel_task",
+      "config_key": "ctrip_hotel_plan",
       "config": {
         "plan_types": [
+          "ctrip_hotel",
           "hotel_search"
         ],
         "tools": [
-          "amap__maps_text_search",
-          "amap__maps_around_search"
+          "ctrip__hotel_search"
         ],
         "session_keys": [
-          "poi_candidates",
-          "poi_query",
-          "poi_anchor"
+          "geo_cache"
         ],
-        "log_label": "地点详情"
+        "log_label": "携程酒店搜索"
       }
     },
     {

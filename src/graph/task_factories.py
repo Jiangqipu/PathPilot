@@ -671,3 +671,144 @@ def _resolve_station_code(lookup: Dict[str, str], candidates: List[Any]) -> Opti
             if norm_target and norm_target in key:
                 return value
     return None
+
+
+# ---------------------------------------------------------------------------
+# Ctrip Hotel task
+# ---------------------------------------------------------------------------
+
+def build_ctrip_hotel_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
+    analysis = ctx.analysis or {}
+    session_ctx = ctx.session_ctx or {}
+    static_cfg = ctx.static_config or {}
+    runtime_cfg = ctx.runtime_config or {}
+
+    slots = analysis.get("slots", {}) if isinstance(analysis, dict) else {}
+    features = analysis.get("features", []) if isinstance(analysis, dict) else []
+    query = analysis.get("original_query", "") if isinstance(analysis, dict) else ""
+
+    # 检查是否有酒店相关需求
+    hotel_triggers = ["酒店", "住宿", "宾馆", "旅馆", "民宿", "hotel", "accommodation"]
+    has_hotel_demand = (
+        any(keyword in query.lower() for keyword in hotel_triggers) or
+        any(isinstance(f, str) and any(keyword in f.lower() for keyword in hotel_triggers) for f in features) or
+        any(key in slots and slots[key] is not None for key in ["hotel_target", "accommodation", "hotel_name", "hotel_city"])
+    )
+
+    if not has_hotel_demand:
+        return None
+
+    # 从地理缓存中获取位置信息
+    geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}
+    
+    # 提取目标城市和位置
+    target_city = None
+    target_location = None
+    
+    # 从槽位中获取目标城市
+    target_city = slots.get("hotel_city") or slots.get("destination_city") or slots.get("city")
+    if target_city:
+        target_city = _normalize_city(target_city)
+    
+    # 从地理缓存中获取位置信息
+    if isinstance(geo_cache, dict):
+        # 优先从destination获取
+        dest_entry = geo_cache.get("destination")
+        if isinstance(dest_entry, dict):
+            target_location = dest_entry.get("location")
+            if not target_city:
+                target_city = _extract_city(dest_entry)
+        
+        # 如果没有destination，尝试从其他位置获取
+        if not target_location:
+            for key, value in geo_cache.items():
+                if isinstance(value, dict) and value.get("location"):
+                    target_location = value.get("location")
+                    if not target_city:
+                        target_city = _extract_city(value)
+                    break
+
+    # 构建查询参数
+    args: Dict[str, Any] = {}
+    
+    # 城市参数
+    if target_city:
+        args["city"] = target_city
+    
+    # 位置参数
+    if target_location:
+        args["location"] = target_location
+    
+    # 日期参数
+    checkin_date = slots.get("checkin_date") or slots.get("target_date") or slots.get("date")
+    checkout_date = slots.get("checkout_date")
+    if checkin_date:
+        args["checkin_date"] = checkin_date
+    if checkout_date:
+        args["checkout_date"] = checkout_date
+    
+    # 酒店名称或关键词
+    hotel_name = slots.get("hotel_name") or slots.get("hotel_target")
+    if hotel_name:
+        args["hotel_name"] = hotel_name
+    
+    # 价格范围
+    price_range = slots.get("price_range")
+    if price_range:
+        args["price_range"] = price_range
+    
+    # 星级要求
+    star_level = slots.get("star_level")
+    if star_level:
+        args["star_level"] = star_level
+
+    # 如果没有必要参数，返回None
+    if not args.get("city") and not args.get("location"):
+        return None
+
+    tool_name = static_cfg.get("tool") or "ctrip__hotel_search"
+    server, tool = _split_tool_name(tool_name)
+    metadata_type = runtime_cfg.get("type") or static_cfg.get("result_type") or "ctrip_hotel"
+    metadata_source = runtime_cfg.get("source") or static_cfg.get("source") or "subgraph"
+
+    async def runner() -> DomainTaskResult:
+        logs: List[str] = ["--- 🏨 [子图] 携程酒店搜索 ---"]
+        try:
+            arg_preview = ctx.plan_manager._format_args(args)  # type: ignore[attr-defined]
+            logs.append(f"  -> 调用: {tool_name} {arg_preview}")
+            
+            raw = await ctx.mcp_manager.call_tool(server, tool, args)
+            merged = await ctx.tool_runtime.post_process(
+                tool_name,
+                args,
+                raw,
+                session_ctx,
+                {"type": metadata_type, "source": metadata_source},
+            )
+        except Exception as exc:
+            logs.append(f"  -> 调用失败: {exc!r}")
+            return DomainTaskResult(
+                name=ctx.name,
+                status="failed",
+                tool=tool_name,
+                args=args,
+                payload={"success": False, "error": str(exc)},
+                metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+                logs=logs,
+            )
+
+        success = bool(isinstance(merged, dict) and merged.get("success"))
+        logs.append("  -> 状态: 成功" if success else "  -> 状态: 失败")
+        payload = merged if isinstance(merged, dict) else {}
+        
+        return DomainTaskResult(
+            name=ctx.name,
+            status="succeeded" if success else "failed",
+            tool=tool_name,
+            args=args,
+            payload=payload,
+            metadata={"type": metadata_type, "source": metadata_source, "subgraph": ctx.name},
+            logs=logs,
+        )
+
+    return runner()
