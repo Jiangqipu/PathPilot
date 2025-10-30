@@ -12,6 +12,7 @@ from cachetools import TTLCache
 from .unified_llm_manager import UnifiedLLMManager
 from .multi_mcp_manager import MultiMCPManager
 from .langgraph_app import LangGraphApp
+from .session_logger import SessionLogger
 
 # 导入新的 API 模块
 from .api.routes import router as api_router, initialize_api_managers
@@ -61,6 +62,7 @@ app.include_router(api_router)
 print("正在初始化全局管理器...")
 llm_manager = UnifiedLLMManager()
 mcp_manager = MultiMCPManager()
+session_logger = SessionLogger()
 
 # --- 核心修改点: 使用 TTLCache 替换全局字典 ---
 # 会话将在不活跃 1 小时 (3600 秒) 后自动被移除。
@@ -69,7 +71,7 @@ session_apps: TTLCache[str, LangGraphApp] = TTLCache(maxsize=1024, ttl=3600)
 session_queues: TTLCache[str, asyncio.Queue] = TTLCache(maxsize=1024, ttl=3600)
 
 # 初始化 API 管理器
-initialize_api_managers(llm_manager, mcp_manager, session_apps, session_queues)
+initialize_api_managers(llm_manager, mcp_manager, session_apps, session_queues, session_logger)
 
 # --- 兼容性端点（向后兼容） ---
 # 注意：新的标准化 API 端点位于 /api/v1/ 路径下
@@ -92,6 +94,10 @@ async def new_session_legacy():
     session_id = str(uuid.uuid4())
     session_apps[session_id] = LangGraphApp(llm_manager, mcp_manager, max_consecutive_failures=4)
     session_queues[session_id] = asyncio.Queue()
+    
+    # 记录会话创建日志
+    session_logger.log_session_created(session_id)
+    
     print(f"新会话已创建: {session_id} (1小时后过期)")
     return {"session_id": session_id}
 
@@ -107,6 +113,24 @@ async def get_session_state_legacy(session_id: str):
         last_message = history[-1]
         last_message_summary = f"{type(last_message).__name__}: {str(last_message.content)[:50]}..."
     return {"session_id": session_id, "history_length": len(history), "last_message_summary": last_message_summary}
+
+@app.delete("/session/{session_id}")
+async def delete_session_legacy(session_id: str):
+    """删除会话（兼容性端点）"""
+    if session_id not in session_apps:
+        return {"error": "会话不存在或已过期"}
+    
+    # 记录会话删除日志
+    session_logger.log_session_deleted(session_id, "manual")
+    
+    # 删除会话相关数据
+    if session_id in session_apps:
+        del session_apps[session_id]
+    if session_id in session_queues:
+        del session_queues[session_id]
+    
+    print(f"会话已删除: {session_id}")
+    return {"message": "会话删除成功", "session_id": session_id}
 
 @app.post("/stream/{session_id}")
 async def stream_chat_legacy(session_id: str, chat_request: ChatRequest, request: Request):
@@ -124,6 +148,9 @@ async def stream_chat_legacy(session_id: str, chat_request: ChatRequest, request
     query = chat_request.query
     model = chat_request.model
     
+    # 记录用户输入
+    session_logger.log_user_input(session_id, query, model)
+    
     llm_manager.set_model_by_name(model)
     print(f"会话 {session_id} 的任务已开始: '{query}'")
 
@@ -134,6 +161,10 @@ async def stream_chat_legacy(session_id: str, chat_request: ChatRequest, request
         except Exception as e:
             error_message = f"发生错误: {str(e)}"
             await queue.put({"type": "error", "data": error_message})
+            
+            # 记录错误日志
+            session_logger.log_session_error(session_id, str(e), "langgraph_execution")
+            
             import traceback
             traceback.print_exc() # 同时在服务器控制台打印完整的错误信息
         finally:
@@ -141,6 +172,8 @@ async def stream_chat_legacy(session_id: str, chat_request: ChatRequest, request
 
     async def event_generator():
         task = asyncio.create_task(run_langgraph_in_background())
+        accumulated_response = ""  # 累积响应内容
+        
         while True:
             try:
                 if await request.is_disconnected():
@@ -151,7 +184,21 @@ async def stream_chat_legacy(session_id: str, chat_request: ChatRequest, request
                 update = await queue.get()
                 
                 if update.get("type") == "end_of_stream":
+                    # 记录完整的模型输出
+                    if accumulated_response.strip():
+                        session_logger.log_model_output(
+                            session_id, 
+                            accumulated_response.strip(), 
+                            model, 
+                            "stream"
+                        )
                     break
+                
+                # 累积响应内容
+                if update.get("type") == "message" and update.get("data"):
+                    content = update.get("data", "")
+                    if isinstance(content, str):
+                        accumulated_response += content
                 
                 yield f"data: {json.dumps(update)}\n\n"
                 
