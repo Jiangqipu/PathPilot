@@ -102,7 +102,12 @@
         "session_keys": [
           "geo_cache"
         ],
-        "log_label": "携程酒店搜索"
+        "log_label": "携程酒店搜索",
+        "accommodation_clarifier": {
+          "enabled": true,
+          "threshold": 0.35,
+          "retries": 1
+        }
       }
     },
     {

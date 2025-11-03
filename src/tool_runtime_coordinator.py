@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Set, TYPE_CHECKING
 import re
+import asyncio
 
 from src.multi_mcp_manager import MultiMCPManager
 from src.rules_registry import get_rules_registry
@@ -128,6 +129,66 @@ class ToolRuntimeCoordinator:
         if updated.get('success'):
             self._completed_signatures.add(signature)
         return updated
+
+    # ------------------------------------------------------------------
+    # Lightweight LLM clarifiers
+    # ------------------------------------------------------------------
+    async def clarify_accommodation(
+        self,
+        *,
+        query: str,
+        slots: Dict[str, Any],
+        session_context: Dict[str, Any],
+        threshold: float = 0.35,
+        enabled: bool = True,
+        retries: int = 1,
+    ) -> Optional[float]:
+        """返回 need_accommodation 的概率 [0,1]。仅用于模糊场景的轻量澄清。
+
+        - 当 enabled=False 或缺少 LLM 管理器时返回 None。
+        - 失败或超时也返回 None（调用方应降级为规则结果）。
+        """
+        if not enabled or not self._llm_manager:
+            return None
+        try:
+            origin = (slots or {}).get("origin_city") or (slots or {}).get("origin_address")
+            dest = (slots or {}).get("destination_city") or (slots or {}).get("destination_address")
+            payload = {
+                "query": str(query or ""),
+                "origin": origin,
+                "destination": dest,
+                "date": (slots or {}).get("target_date") or (slots or {}).get("date"),
+                "explicit_no_accommodation": bool((slots or {}).get("no_accommodation")),
+            }
+            system_prompt = (
+                "You are a concise travel assistant. Judge whether overnight accommodation is likely needed. "
+                "Return JSON: {\"need_accommodation_prob\": 0-1, \"reason\": short}."
+            )
+            user_content = (
+                "Task: Decide accommodation necessity for a multi-city trip.\n" +
+                "Input: " + json.dumps(payload, ensure_ascii=False)
+            )
+            # primary try
+            result = await self._llm_manager.structured_decision(system_prompt, user_content, temperature=0.0)
+            if not isinstance(result, dict):
+                # optional retry once with tiny backoff
+                for i in range(max(0, int(retries))):
+                    await asyncio.sleep(0.3 * (2 ** i))
+                    result = await self._llm_manager.structured_decision(system_prompt, user_content, temperature=0.0)
+                    if isinstance(result, dict):
+                        break
+            if not isinstance(result, dict):
+                return None
+            prob = result.get("need_accommodation_prob")
+            try:
+                val = float(prob)
+            except (TypeError, ValueError):
+                return None
+            if not (0.0 <= val <= 1.0):
+                return None
+            return val
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Preflight helpers

@@ -40,6 +40,10 @@ class RulesRegistry:
     def hotel_features(self) -> Tuple[str, ...]:
         return self._get_list("hotel_features")
 
+    def no_accommodation_triggers(self) -> Tuple[str, ...]:
+        """用于识别用户明确否定住宿需求的触发词集合（配置驱动）。"""
+        return self._get_list("no_accommodation_triggers")
+
     def city_suffixes(self) -> Tuple[str, ...]:
         return self._get_list("city_suffixes", default=("市", "县", "区", "州", "盟", "旗"))
 

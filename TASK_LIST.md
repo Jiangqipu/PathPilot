@@ -1,81 +1,38 @@
-# LangGraph 1.0 升级与架构优化任务清单
+# 任务清单 - 跨城行程自动触发携程酒店搜索
 
-创建时间：2025-10-25  
-迭代负责人：Codex CLI
+创建时间：2025-11-03
+预计完成：2025-11-03
 
 ## 总体目标
+在行程规划中，当检测到起讫为不同城市（两个及以上城市站点）时，自动触发携程酒店搜索与推荐；若用户明确表示“不需要住宿”，则不触发。此变更需保持配置驱动，避免硬编码，并与现有 LangGraph 并行子图调度兼容。
 
-围绕 LangGraph 1.0 新特性（命令化执行、动态配置、持久化、并行监督、生态工具），重构现有应用的图结构与运行时策略，全面提升 LangGraph 契合度、管线泛化性与 LLM 灵活性，杜绝硬编码和静态映射。
+## 任务列表
 
----
+### 高优先级
+- [x] 规则：新增“不要住宿”触发词配置
+  - 涉及文件：`config/intent_rules.json`
+  - 预期效果：可通过配置更新否定词，无需改代码
+- [x] 注册器：Exposure `no_accommodation_triggers`
+  - 涉及文件：`src/rules_registry.py`
+  - 预期效果：其他模块可读取否定词列表
+- [x] 计划生成：SlotFiller 标注 `no_accommodation` 槽并在跨城/旅行场景下自动加入酒店搜索
+  - 涉及文件：`src/slot_filler.py`
+  - 预期效果：跨城行程自动添加 `hotel_search` 计划（若未否定）
+- [x] 子图任务：跨城+未否定也触发携程搜索
+  - 涉及文件：`src/graph/task_factories.py`
+  - 预期效果：即便无“酒店”关键词，也能在跨城时调用 `ctrip__hotel_search`
+- [x] 计划修剪：仅在明确否定住宿时才跳过酒店搜索
+  - 涉及文件：`src/langgraph_app.py`
+  - 预期效果：不再因为用户未提“酒店”而裁剪酒店搜索
 
-## 优先级 P0
+### 中优先级
+- [ ] 用例补充：新增跨城且未提酒店关键词的触发测试
+  - 涉及文件：`tests/`（按需）
+  - 预期效果：保障回归
 
-### ✅ 任务1：并行子图重构与 Supervisor 编排
-- **涉及文件**：`src/langgraph_app.py`、`src/graph/domain_orchestrator.py`、`src/graph/subgraphs/*.py`（新增）
-- **目标**：将 Geo / Transit / Hotel / Weather 等域逻辑重构为可复用子图，使用 LangGraph 1.0 的并行调度与 Supervisor 能力，替换当前循环式执行，显著提升并发度与可维护性。
-- **风险点**：状态合并与依赖顺序需重新设计，注意避免数据覆盖和死循环。
+## 完成记录
+- [x] 新增配置与读取接口 - 完成时间：2025-11-03  
+  - 实际修改：`config/intent_rules.json`、`src/rules_registry.py`
+- [x] 计划与任务触发逻辑调整 - 完成时间：2025-11-03  
+  - 实际修改：`src/slot_filler.py`、`src/graph/task_factories.py`、`src/langgraph_app.py`
 
-### ✅ 任务2：命令化工具协议与去硬编码
-- **涉及文件**：`src/langgraph_app.py`、`src/tool_runtime_coordinator.py`、`config/tool_commands/*.json`（新增）
-- **目标**：采用 LangGraph `Command` / `InputSchema` 描述工具能力，将 `TOOL_ACTION_NAMES` 等文案迁移到配置，确保 LLM 通过结构化 schema 自动生成参数，彻底摆脱硬编码提示。
-- **风险点**：工具 schema 变更需兼容现有 MCP 输入，需完善校验与回退策略。
-
-### ✅ 任务3：Checkpoint 3.0 持久化接入
-- **涉及文件**：`src/langgraph_app.py`、`src/main.py`、`src/persistence/checkpoint_manager.py`（新增）、`config/checkpoint.json`
-- **目标**：集成 `langgraph-checkpoint` 3.0，实现 AgentState / session / progress 的断点续跑、回放与加密存储，保障长任务稳定性。
-- **风险点**：自定义对象的序列化与回滚流程需详细测试。
-
----
-
-## 优先级 P1
-
-### 任务4：Plan Critic 子图与 LLM 自适应调度
-- **涉及文件**：`src/graph/critics/plan_critic.py`（新增）、`src/langgraph_app.py`
-- **目标**：构建 Plan Critic 子图，依据执行轨迹自动调整计划优先级与并发批次，充分利用 `parallel_bundle` 与 `with_config` 提供的反馈，强化 LLM 主动纠偏能力。
-- **风险点**：增加 LLM 回合可能延长响应时间，需要设定超时与切换门限。
-
-### ✅ 任务5：LangGraph Studio / SDK 遥测集成
-- **涉及文件**：`src/progress_reporter.py`、`src/telemetry.py`、`config/langgraph_sdk.json`（新增）
-- **目标**：接入官方 SDK 与 Studio，将阶段事件、并发指标、Plan Critic 结果推送到可视化平台，支持 AGENTS.md 中的三维评分与并发度评估。
-- **目前进度**：完成 `TelemetryRecorder` SDK 模式，支持 `mode=store` 通过 LangGraph SDK `store.put_item` 上传事件，并扩展配置项（namespace/index/environment）。本地仍保留 `http` fallback。
-- **风险点**：需处理网络访问限制与数据脱敏。
-- **下一步**：规划指标字段（plan_critic 并发调整、工具批次耗时）并补充 SDK 上传脚手架。
-
-### ✅ 任务6：配置中心热加载
-- **涉及文件**：`src/config/config_loader.py`（新增）、`config/langgraph_overrides.json`
-- **目标**：统一管理递归深度、并发上限、工具别名、模型策略等参数，支持运行期间热更新，进一步降低硬编码风险。
-- **风险点**：配置刷新需原子化，避免图运行时读到不一致状态。
-- **目前进度**：`ConfigLoader` 已支持 LangGraphApp 运行期刷新；本次扩展包含 `execution.plan_critic_enabled`、`plan_critic.max_parallel_ceiling/priority_boost/llm_temperature` 等参数，Plan Critic 可动态启停与调节，并发上限仍可实时更新。
-
----
-
-## 优先级 P2
-
-### 任务7：自动化评估与回归脚本
-- **涉及文件**：`scripts/eval_langgraph.py`（新增）、`tests/test_end_to_end.py`
-- **目标**：结合 LangGraph CLI/Studio 构建自动化测试，覆盖并发效率、Plan Critic 成效、Checkpoint 恢复等指标，形成持续交付保障。
-- **风险点**：外部 MCP 依赖需提供 Mock 或回放数据。
-- **目前进度**：已实现 CLI 版 `scripts/eval_langgraph.py`，支持 `--top/--output/--json` 输出工具指标与 Plan Critic 并发信息，待对接端到端脚本。
-
-### ✅ 任务8：模型策略可视化与多模型路由
-- **涉及文件**：`src/model_policy.py`、`config/model_strategy.json`
-- **目标**：记录并可视化模型切换逻辑，结合命令化提示与状态上下文，进一步发挥 LLM 灵活性。
-- **目前进度**：`model_policy` 支持规则驱动的模型选择、热加载覆盖以及遥测记录（新增 `model_decisions` 事件），`model_selection_node` 会在切换时产生日志提醒。
-- **风险点**：需协调模型成本与响应时延。
-
----
-
-## 进度记录
-- [x] 任务1
-- [x] 任务2
-- [x] 任务3
-- [x] 任务4
-- [x] 任务5
-- [x] 任务6
-- [x] 任务7
-- [x] 任务8
-
----
-
-> 本清单随迭代持续更新。如任务优先级或内容有调整，请在下一次提交前同步维护。

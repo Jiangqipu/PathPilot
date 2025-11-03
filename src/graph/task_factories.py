@@ -695,8 +695,36 @@ def build_ctrip_hotel_task(ctx: TaskBuildContext) -> Optional[TaskCoroutine]:
         any(key in slots and slots[key] is not None for key in ["hotel_target", "accommodation", "hotel_name", "hotel_city"])
     )
 
-    if not has_hotel_demand:
+    # 跨城行程（起讫城市不同）且未否定住宿时也触发
+    origin_city = _normalize_city(slots.get("origin_city")) if isinstance(slots, dict) else None
+    destination_city = _normalize_city(slots.get("destination_city")) if isinstance(slots, dict) else None
+    two_cities = bool(origin_city and destination_city and origin_city != destination_city)
+    no_accommodation = bool(isinstance(slots, dict) and slots.get("no_accommodation"))
+
+    if not (has_hotel_demand or (two_cities and not no_accommodation)):
         return None
+
+    # 可选：在跨城但无显式酒店需求时，调用轻量澄清器进行判断
+    if (two_cities and not has_hotel_demand and not no_accommodation):
+        clarifier_cfg = (runtime_cfg.get("accommodation_clarifier") if isinstance(runtime_cfg, dict) else None) or \
+                        (static_cfg.get("accommodation_clarifier") if isinstance(static_cfg, dict) else None) or {}
+        enabled = bool(clarifier_cfg.get("enabled", False))
+        threshold = float(clarifier_cfg.get("threshold", 0.35) or 0.35)
+        # 仅在启用时尝试；失败/无返回即默认触发（不阻断主链路）
+        if enabled:
+            try:
+                prob = await ctx.tool_runtime.clarify_accommodation(
+                    query=query,
+                    slots=slots,
+                    session_context=session_ctx,
+                    threshold=threshold,
+                    enabled=True,
+                    retries=int(clarifier_cfg.get("retries", 1) or 1),
+                )
+            except Exception:
+                prob = None
+            if prob is not None and prob < threshold:
+                return None
 
     # 从地理缓存中获取位置信息
     geo_cache = session_ctx.get("geo_cache", {}) if isinstance(session_ctx, dict) else {}

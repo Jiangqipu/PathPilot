@@ -111,6 +111,15 @@ class SlotFiller:
                 features.append(feature)
         if features:
             slots["amenities"] = features
+        # 用户明确表示不需要住宿（配置化词典 + 兜底）
+        try:
+            no_acc_triggers = self._rules.no_accommodation_triggers() or (
+                "不需要住宿", "不用住宿", "不住", "不住店", "不要酒店", "无需酒店", "当天往返", "当日往返", "当天来回", "当日来回"
+            )
+            if any(isinstance(kw, str) and kw and kw in query for kw in no_acc_triggers):
+                slots["no_accommodation"] = True
+        except Exception:
+            pass
 
         origin, destination = self._extract_route(query)
         if origin:
@@ -312,7 +321,15 @@ class SlotFiller:
         destination_ready = isinstance(destination_entry, dict) and destination_entry.get('location') and destination_entry.get('quality') in (None, 'high', 'medium')
 
         if category in {'route', 'travel_itinerary'}:
-            if (category == 'travel_itinerary' or any(k in (analysis.original_query or '') for k in ['酒店', '住宿', '宾馆']) or bool(analysis.features)) and slots.get('destination_address'):
+            origin_city_for_hotel = self._sanitize_city_field(slots.get('origin_city'))
+            destination_city_for_hotel = self._sanitize_city_field(slots.get('destination_city'))
+            two_distinct_cities = bool(origin_city_for_hotel and destination_city_for_hotel and origin_city_for_hotel != destination_city_for_hotel)
+            if (
+                category == 'travel_itinerary'
+                or any(k in (analysis.original_query or '') for k in ['酒店', '住宿', '宾馆'])
+                or bool(analysis.features)
+                or two_distinct_cities
+            ) and slots.get('destination_address') and not slots.get('no_accommodation'):
                 keywords = slots['destination_address']
                 if analysis.features:
                     keywords += ' ' + ' '.join(analysis.features)
@@ -405,6 +422,8 @@ class SlotFiller:
             return plan
 
         if category == 'hotel_search':
+            if slots.get('no_accommodation'):
+                return plan
             keywords = slots.get('hotel_target') or slots.get('destination_address') or analysis.original_query
             if features := analysis.features:
                 keywords += ' ' + ' '.join(features)

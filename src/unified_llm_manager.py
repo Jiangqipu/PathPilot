@@ -2,6 +2,7 @@ import os
 import sys
 import json
 from typing import Dict, Any, Optional, List
+import asyncio
 from dataclasses import dataclass, asdict
 from openai import AsyncOpenAI
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
@@ -160,32 +161,51 @@ class UnifiedLLMManager:
             messages.append({'role': 'system', 'content': system_prompt})
         messages.append({'role': 'user', 'content': user_content})
         try:
+            content = await self._chat_once(provider, self.current_model.model_id, messages, temperature)
+            if content is None:
+                raise RuntimeError("primary provider failed")
+        except Exception as exc:
+            print(f"structured_decision error: {exc}")
+            # fallback across other available models (best-effort)
+            try:
+                others = [m for m in self.available_models if m.available and m.provider != provider]
+                for i, alt in enumerate(others):
+                    await asyncio.sleep(0.25 * (2 ** i))
+                    content = await self._chat_once(alt.provider, alt.model_id, messages, temperature)
+                    if content:
+                        break
+                else:
+                    return None
+            except Exception:
+                return None
+        return self._extract_json_payload(content)
+
+    async def _chat_once(self, provider: str, model_id: str, messages: List[Dict[str, Any]], temperature: float) -> Optional[str]:
+        try:
             if provider in {'openai', 'deepseek'}:
                 client = self.clients.get(provider)
                 if not client:
                     return None
                 response = await client.chat.completions.create(
-                    model=self.current_model.model_id,
+                    model=model_id,
                     messages=messages,
                     temperature=temperature,
                 )
-                content = response.choices[0].message.content or ''
-            elif provider == 'qwen':
+                return (response.choices[0].message.content or '') if response and response.choices else ''
+            if provider == 'qwen':
                 response = dashscope.Generation.call(
-                    model=self.current_model.model_id,
+                    model=model_id,
                     messages=messages,
                     result_format='message',
                     temperature=temperature,
                 )
                 if not (response and getattr(response, 'output', None) and response.output.choices):
                     return None
-                content = response.output.choices[0].message.content or ''
-            else:
-                return None
+                return response.output.choices[0].message.content or ''
         except Exception as exc:
-            print(f"structured_decision error: {exc}")
+            print(f"structured_decision provider {provider} error: {exc}")
             return None
-        return self._extract_json_payload(content)
+        return None
 
 
     def _summarize_history(self, history: Optional[List[Any]]) -> str:

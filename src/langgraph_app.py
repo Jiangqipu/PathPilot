@@ -2672,9 +2672,14 @@ class LangGraphApp:
                 if md.get('skipped') and md.get('skipped_due_to'):
                     continue
                 if md.get('type') == 'hotel_search':
+                    # 仅在用户明确表示不需要住宿时才跳过酒店相关步骤
+                    try:
+                        from src.rules_registry import get_rules_registry
+                        _negs = get_rules_registry().no_accommodation_triggers() or ()
+                    except Exception:
+                        _negs = ()
                     q = self.last_query or ''
-                    if not re.search('酒店|住宿|宾馆', q):
-                        # 移除与酒店无关的搜索步骤
+                    if any(isinstance(kw, str) and kw and kw in q for kw in _negs):
                         continue
             except Exception:
                 pass
