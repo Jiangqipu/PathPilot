@@ -5,6 +5,7 @@ annotated-types==0.7.0
 anyio==4.10.0
 asyncio-mqtt==0.16.2
 attrs==25.3.0
+cachetools==5.3.3
 certifi==2025.8.3
 cffi==1.17.1
 charset-normalizer==3.4.3
@@ -72,7 +73,7 @@ typing-inspection==0.4.1
 typing_extensions==4.15.0
 urllib3==2.5.0
 uvicorn==0.35.0
-uvloop==0.21.0
+# uvloop==0.21.0
 watchfiles==1.1.0
 websocket-client==1.8.0
 websockets==15.0.1

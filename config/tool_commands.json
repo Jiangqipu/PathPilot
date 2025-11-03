@@ -354,6 +354,85 @@
           }
         }
       ]
+    },
+    "ctrip__document_search": {
+      "label": "查询省份住宿标准",
+      "description": "按省份名称搜索相关地区住宿标准详情，返回具体的地区和对应地区的住宿价格标准",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "keyword": {
+            "type": "string",
+            "description": "省份名称，如（河南、河北、北京等）"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "返回结果数量限制",
+            "default": 1,
+            "minimum": 1,
+            "maximum": 50000
+          }
+        },
+        "required": ["keyword"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "search_henan_standard",
+          "arguments": {
+            "keyword": "河南",
+            "limit": 1
+          }
+        }
+      ]
+    },
+    "ctrip__hotel_search": {
+      "label": "搜索酒店信息",
+      "description": "搜索酒店信息，支持按城市、入住退房时间、价格区间、具体地址等条件搜索",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "城市名称"
+          },
+          "check_in": {
+            "type": "string",
+            "description": "入住时间，格式为YYYY/MM/DD"
+          },
+          "check_out": {
+            "type": "string",
+            "description": "退房时间，格式为YYYY/MM/DD"
+          },
+          "address": {
+            "type": "string",
+            "description": "具体地址/机场/火车站/酒店名称等关键词（可选）"
+          },
+          "price_min": {
+            "type": "integer",
+            "description": "最低价格（元）"
+          },
+          "price_max": {
+            "type": "integer",
+            "description": "最高价格（元）"
+          }
+        },
+        "required": ["city", "check_in", "check_out", "price_min", "price_max"],
+        "additionalProperties": false
+      },
+      "examples": [
+        {
+          "name": "search_hotels_in_qufu",
+          "arguments": {
+            "city": "曲阜",
+            "check_in": "2025/01/17",
+            "check_out": "2025/01/18",
+            "address": "三孔景区 游泳池",
+            "price_min": 200,
+            "price_max": 800
+          }
+        }
+      ]
     }
   }
 }

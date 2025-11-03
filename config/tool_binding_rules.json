@@ -99,6 +99,49 @@
         "plan.metadata.id",
         "state.session_ctx.poi_candidates.0.id"
       ]
+    },
+    "ctrip__document_search": {
+      "keyword": [
+        "analysis.slots.destination_city|province",
+        "analysis.slots.city|province",
+        "state.session_ctx.geo_cache.destination.city|province",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city|province"
+      ],
+      "limit": [
+        "plan.args.limit",
+        "1"
+      ]
+    },
+    "ctrip__hotel_search": {
+      "city": [
+        "analysis.slots.destination_city",
+        "analysis.slots.city",
+        "state.session_ctx.geo_cache.destination.city",
+        "state.session_ctx.geo_cache.{analysis.slots.destination_address}.city"
+      ],
+      "check_in": [
+        "analysis.slots.date|format:YYYY/MM/DD|default:tomorrow",
+        "analysis.slots.target_date|format:YYYY/MM/DD|default:tomorrow"
+      ],
+      "check_out": [
+        "analysis.slots.date|format:YYYY/MM/DD|add_days:1|default:day_after_tomorrow",
+        "analysis.slots.target_date|format:YYYY/MM/DD|add_days:1|default:day_after_tomorrow"
+      ],
+      "address": [
+        "analysis.slots.hotel_target",
+        "analysis.slots.destination_address",
+        "plan.args.address"
+      ],
+      "price_min": [
+        "state.session_ctx.ctrip_price_standard.min",
+        "plan.args.price_min",
+        "100"
+      ],
+      "price_max": [
+        "state.session_ctx.ctrip_price_standard.max",
+        "plan.args.price_max",
+        "1000"
+      ]
     }
   }
 }

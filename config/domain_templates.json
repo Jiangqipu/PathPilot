@@ -324,6 +324,82 @@
             }
           }
         ]
+      },
+      {
+        "id": "ctrip_hotel_search_with_price",
+        "conditions": {
+          "category_in": [
+            "hotel_search",
+            "travel_itinerary"
+          ],
+          "any_slots": [
+            "hotel_target",
+            "destination_address",
+            "destination_city"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "ctrip__document_search",
+            "priority": 4.5,
+            "args": {
+              "keyword": "{{ slots.destination_city|fallback:slots.city }}",
+              "limit": 1
+            },
+            "metadata": {
+              "type": "hotel_search",
+              "ctrip_preflight": true,
+              "store_price_standard": true
+            }
+          },
+          {
+            "tool": "ctrip__hotel_search",
+            "priority": 4.2,
+            "args": {
+              "city": "{{ slots.destination_city|city|fallback:slots.city }}",
+              "check_in": "{{ slots.target_date|fallback:2025/01/17 }}",
+              "check_out": "{{ slots.target_date|fallback:2025/01/18 }}",
+              "address": "{{ slots.hotel_target|fallback:slots.destination_address }}",
+              "price_min": "{{ session.ctrip_price_standard.min|fallback:100 }}",
+              "price_max": "{{ session.ctrip_price_standard.max|fallback:1000 }}"
+            },
+            "metadata": {
+              "type": "hotel_search",
+              "source": "ctrip"
+            }
+          }
+        ]
+      },
+      {
+        "id": "ctrip_hotel_search_simple",
+        "conditions": {
+          "category_in": [
+            "hotel_search",
+            "travel_itinerary"
+          ],
+          "any_slots": [
+            "destination_city",
+            "city"
+          ]
+        },
+        "plan": [
+          {
+            "tool": "ctrip__hotel_search",
+            "priority": 4.0,
+            "args": {
+              "city": "{{ slots.destination_city|city|fallback:slots.city }}",
+              "check_in": "{{ slots.target_date|fallback:2025/01/17 }}",
+              "check_out": "{{ slots.target_date|fallback:2025/01/18 }}",
+              "address": "{{ slots.hotel_target|fallback:slots.destination_address }}",
+              "price_min": 100,
+              "price_max": 1000
+            },
+            "metadata": {
+              "type": "hotel_search",
+              "source": "ctrip"
+            }
+          }
+        ]
       }
     ]
   }

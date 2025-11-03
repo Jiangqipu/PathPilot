@@ -37,7 +37,12 @@ class MultiMCPManager:
                 continue
             api_key_env_var = cfg.get('api_key_env_var')
             api_key = os.getenv(api_key_env_var) if api_key_env_var else None
-            if api_key and "key=" not in url:
+            
+            # 检查是否需要Header认证（通过配置中的auth_header字段，或服务器名称判断）
+            use_header_auth = cfg.get('auth_header', False) or server_name == 'ctrip'
+            
+            # 如果使用Header认证，不在URL中添加key；否则保持原有逻辑
+            if api_key and not use_header_auth and "key=" not in url:
                 try:
                     url_parts = list(urlparse(url))
                     query = dict(parse_qsl(url_parts[4]))
@@ -46,7 +51,12 @@ class MultiMCPManager:
                     url = urlunparse(url_parts)
                 except Exception as e:
                     print(f"⚠️ 警告：为 {server_name} 添加 API Key 到 URL 时出错: {e}")
-            processed_configs[server_name] = {"url": url, "description": cfg.get('description', server_name)}
+            
+            processed_configs[server_name] = {
+                "url": url, 
+                "description": cfg.get('description', server_name),
+                "api_key": api_key if use_header_auth else None  # 只在需要Header认证时保存API Key
+            }
             if api_key_env_var and not api_key:
                 print(f"⚠️ 警告：未在 .env 文件中找到 {api_key_env_var} 用于 {server_name} 服务。")
         return processed_configs
@@ -62,7 +72,25 @@ class MultiMCPManager:
             print(f"  -> 正在连接 {config['description']}...")
             parsed_url = urlparse(config['url'])
             print(f"     URL: {parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}")
-            read, write, _ = await exit_stack.enter_async_context(streamablehttp_client(config['url']))
+            
+            # 如果配置中有API Key，使用Header认证
+            api_key = config.get('api_key')
+            headers = None
+            if api_key:
+                # API Key可能已经包含Bearer前缀，如果已经包含则直接使用，否则添加
+                auth_value = api_key if api_key.startswith('Bearer ') else f'Bearer {api_key}'
+                headers = {
+                    'Authorization': auth_value
+                }
+                # 只显示前缀部分，隐藏实际token（最多显示前20个字符）
+                masked_token = (auth_value[:20] + '***') if len(auth_value) > 20 else '***'
+                print(f"     使用 Header 认证（Authorization: {masked_token}）")
+            
+            # streamablehttp_client 支持 headers 参数
+            read, write, _ = await exit_stack.enter_async_context(
+                streamablehttp_client(config['url'], headers=headers)
+            )
+            
             session = await exit_stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
             self.exit_stacks[server_name] = exit_stack

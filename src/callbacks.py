@@ -19,7 +19,9 @@ TOOL_HUMAN_NAMES = {
     "amap__maps_around_search": "搜索周边地点",
     "amap__maps_search_detail": "获取地点详情",
     "amap__maps_direction_driving": "规划驾车路线",
-    "amap__maps_direction_transit_integrated": "规划公共交通路线"
+    "amap__maps_direction_transit_integrated": "规划公共交通路线",
+    "ctrip__document_search": "查询住宿标准",
+    "ctrip__hotel_search": "搜索酒店信息"
 }
 
 class StreamingWebCallbackHandler(AsyncCallbackHandler):

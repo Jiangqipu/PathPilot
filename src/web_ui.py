@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 import uvicorn
 from cachetools import TTLCache # <-- 1. 导入 TTLCache
 
@@ -13,6 +14,12 @@ from src.unified_llm_manager import UnifiedLLMManager
 from src.multi_mcp_manager import MultiMCPManager
 from src.langgraph_app import LangGraphApp
 from langchain_core.messages import BaseMessage
+
+# --- 请求体模型 ---
+class StreamChatRequest(BaseModel):
+    """流式聊天请求体模型"""
+    query: str
+    model: str
 
 # --- 应用设置 ---
 app = FastAPI()
@@ -59,8 +66,9 @@ async def new_session():
     print(f"✨ 新会话已创建: {session_id} (1小时后过期)")
     return {"session_id": session_id}
 
-@app.get("/session_state/{session_id}")
+@app.post("/session_state/{session_id}")
 async def get_session_state(session_id: str):
+    """获取会话状态（已改为 POST 方法）"""
     if session_id not in session_apps: 
         return {"error": "无效或已过期的会话"}
     app_instance = session_apps[session_id]
@@ -71,9 +79,11 @@ async def get_session_state(session_id: str):
         last_message_summary = f"{type(last_message).__name__}: {str(last_message.content)[:50]}..."
     return {"session_id": session_id, "history_length": len(history), "last_message_summary": last_message_summary}
 
-@app.get("/stream/{session_id}")
-async def stream_chat(session_id: str, query: str, model: str, request: Request):
-    """此端点现在接收所有参数并处理所有工作。"""
+@app.post("/stream/{session_id}")
+async def stream_chat(session_id: str, request_body: StreamChatRequest, request: Request):
+    """流式聊天端点（已改为 POST 方法，参数通过请求体传递）"""
+    query = request_body.query
+    model = request_body.model
     if session_id not in session_apps or session_id not in session_queues:
         async def error_generator(): 
             yield f"data: {json.dumps({'type': 'error', 'data': '无效或已过期的会话ID。请开启一个新会话。'})}\n\n"

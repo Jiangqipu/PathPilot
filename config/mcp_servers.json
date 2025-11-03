@@ -12,5 +12,12 @@
     "default_url": "https://mcp.realyn.cn/12306-51c33692/mcp",
     "description": "12306 MCP 本地服务",
     "api_key_env_var": null
+  },
+  {
+    "name": "ctrip",
+    "url_env_var": "CTRIP_MCP_URL",
+    "default_url": "http://192.168.3.70:10086/mcp",
+    "description": "携程 MCP 本地服务",
+    "api_key_env_var": "CTRIP_MCP_TOKEN"
   }
 ]
